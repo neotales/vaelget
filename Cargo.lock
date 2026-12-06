@@ -1311,6 +1311,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "neotales-ospm-aur"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "neotales-ospm-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "neotales-ospm-brew-cli"
 version = "0.0.0-alpha.0"
 dependencies = [
@@ -1325,8 +1335,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "neotales-ospm-chocolatey-cli"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "neotales-ospm-core",
+]
+
+[[package]]
 name = "neotales-ospm-core"
 version = "0.0.0-alpha.0"
+
+[[package]]
+name = "neotales-ospm-dnf-cli"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "neotales-ospm-core",
+]
+
+[[package]]
+name = "neotales-ospm-dotnet-tool"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "neotales-ospm-core",
+]
+
+[[package]]
+name = "neotales-ospm-flatpak-cli"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "neotales-ospm-core",
+]
+
+[[package]]
+name = "neotales-ospm-freebsd-ports-cli"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "neotales-ospm-core",
+]
 
 [[package]]
 name = "neotales-ospm-github"
@@ -1353,6 +1398,13 @@ name = "neotales-ospm-go-cli"
 version = "0.0.0-alpha.0"
 
 [[package]]
+name = "neotales-ospm-macports-cli"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "neotales-ospm-core",
+]
+
+[[package]]
 name = "neotales-ospm-pacman-cli"
 version = "0.0.0-alpha.0"
 dependencies = [
@@ -1369,6 +1421,27 @@ dependencies = [
 [[package]]
 name = "neotales-ospm-release"
 version = "0.0.0-alpha.0"
+
+[[package]]
+name = "neotales-ospm-scoop-cli"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "neotales-ospm-core",
+]
+
+[[package]]
+name = "neotales-ospm-winget-cli"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "neotales-ospm-core",
+]
+
+[[package]]
+name = "neotales-ospm-yum-cli"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "neotales-ospm-core",
+]
 
 [[package]]
 name = "neotales-sprig"
@@ -2954,15 +3027,25 @@ dependencies = [
  "neotales-ospm-apt-cli",
  "neotales-ospm-aqua",
  "neotales-ospm-archive",
+ "neotales-ospm-aur",
  "neotales-ospm-brew-cli",
  "neotales-ospm-cargo-cli",
+ "neotales-ospm-chocolatey-cli",
  "neotales-ospm-core",
+ "neotales-ospm-dnf-cli",
+ "neotales-ospm-dotnet-tool",
+ "neotales-ospm-flatpak-cli",
+ "neotales-ospm-freebsd-ports-cli",
  "neotales-ospm-github",
  "neotales-ospm-gitlab",
  "neotales-ospm-go-cli",
+ "neotales-ospm-macports-cli",
  "neotales-ospm-pacman-cli",
  "neotales-ospm-pnpm-cli",
  "neotales-ospm-release",
+ "neotales-ospm-scoop-cli",
+ "neotales-ospm-winget-cli",
+ "neotales-ospm-yum-cli",
  "serde",
  "serde_json",
  "ureq",
