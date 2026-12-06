@@ -1,13 +1,24 @@
-//! Containment, no-symlink traversal, and atomic file write helpers.
+//! Containment, no-symlink traversal, backup snapshots, and atomic file write helpers.
 
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use tempfile::NamedTempFile;
-use vaelget_core::{CoreError, Outcome, sha256_hex, validate_relative_path};
+use vaelget_core::{CoreError, Outcome, SourceRef, sha256_hex, validate_relative_path};
 
-/// Ensures `root` exists (without crossing symlinks at leaf) and walks `rel`
+/// Snapshot of a pre-existing file replaced during an overwrite so rollback can restore it.
+#[derive(Clone, Debug)]
+pub struct OverwrittenFileBackup {
+    /// Absolute destination path.
+    pub path: PathBuf,
+    /// Original file bytes.
+    pub bytes: Vec<u8>,
+    /// Original executable bit on Unix.
+    pub executable: bool,
+}
+
+/// Ensures `root` exists (without crossing symlinks) and walks `rel`
 /// component-by-component, creating missing directories and appending newly
 /// created directories to `created_dirs` in creation order.
 pub fn ensure_contained_dir(
@@ -50,33 +61,59 @@ pub fn ensure_contained_dir(
     Ok(cur)
 }
 
-/// Ensures `root` itself exists without traversing symlinks in created leaves.
+/// Ensures `root` itself exists without traversing symlinks in created or existing segments.
 pub fn ensure_root_dir(root: &Path, created_dirs: &mut Vec<PathBuf>) -> Outcome<()> {
-    if let Ok(meta) = fs::symlink_metadata(root) {
-        if meta.file_type().is_symlink() {
-            return Err(CoreError::Installer(format!(
-                "refusing symlink root {}",
-                root.display()
-            )));
+    match fs::symlink_metadata(root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::Installer(format!(
+                    "refusing symlink root {}",
+                    root.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(CoreError::Installer(format!(
+                    "root {} exists and is not a directory",
+                    root.display()
+                )));
+            }
+            return Ok(());
         }
-        if !meta.is_dir() {
-            return Err(CoreError::Installer(format!(
-                "root {} exists and is not a directory",
-                root.display()
-            )));
-        }
-        return Ok(());
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(CoreError::Io(e)),
     }
 
-    // Create missing ancestor chain cleanly and record only directories we created.
     let mut missing = Vec::new();
     let mut cur = root;
-    while !cur.exists() {
-        missing.push(cur.to_path_buf());
-        let Some(parent) = cur.parent() else {
-            break;
-        };
-        cur = parent;
+    loop {
+        match fs::symlink_metadata(cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CoreError::Installer(format!(
+                        "refusing to traverse symlink ancestor {}",
+                        cur.display()
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(CoreError::Installer(format!(
+                        "ancestor {} is not a directory",
+                        cur.display()
+                    )));
+                }
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(cur.to_path_buf());
+                let Some(parent) = cur.parent() else {
+                    break;
+                };
+                if parent.as_os_str().is_empty() {
+                    break;
+                }
+                cur = parent;
+            }
+            Err(e) => return Err(CoreError::Io(e)),
+        }
     }
     for dir in missing.into_iter().rev() {
         fs::create_dir(&dir)?;
@@ -114,34 +151,137 @@ pub fn resolve_contained_file(
     Ok(dest)
 }
 
-/// Atomically writes `bytes` to `dest`, returning the SHA-256 hex digest.
+/// Verifies that `target` has no symlink at the leaf or in any ancestor directory
+/// beneath `root` (or on `target` itself when `root` is `None`).
+pub fn verify_no_symlinks_path(root: Option<&Path>, target: &Path) -> Outcome<()> {
+    if let Some(base) = root {
+        let Ok(rel) = target.strip_prefix(base) else {
+            return Err(CoreError::Installer(format!(
+                "path {} escapes root {}",
+                target.display(),
+                base.display()
+            )));
+        };
+        let mut cur = base.to_path_buf();
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return Err(CoreError::Installer(format!(
+                "refusing symlink root {}",
+                cur.display()
+            )));
+        }
+        for comp in rel.components() {
+            cur.push(comp);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(CoreError::Installer(format!(
+                            "refusing to traverse symlink at {}",
+                            cur.display()
+                        )));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(CoreError::Io(e)),
+            }
+        }
+        return Ok(());
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(target)
+        && meta.file_type().is_symlink()
+    {
+        return Err(CoreError::Installer(format!(
+            "refusing symlink target {}",
+            target.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Atomically writes `bytes` to `dest`, returning `(sha256_hex, optional_backup)`.
 pub fn atomic_write_bytes(
     dest: &Path,
     bytes: &[u8],
     executable: bool,
     overwrite: bool,
-) -> Outcome<String> {
-    if dest.exists() && !overwrite {
-        return Err(CoreError::Installer(format!(
-            "destination already exists and overwrite=false: {}",
-            dest.display()
-        )));
+) -> Outcome<(String, Option<OverwrittenFileBackup>)> {
+    let mut backup = None;
+    match fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::Installer(format!(
+                    "refusing to overwrite symlink {}",
+                    dest.display()
+                )));
+            }
+            if !overwrite {
+                return Err(CoreError::Installer(format!(
+                    "destination already exists and overwrite=false: {}",
+                    dest.display()
+                )));
+            }
+            if meta.is_file() {
+                backup = Some(OverwrittenFileBackup {
+                    path: dest.to_path_buf(),
+                    bytes: fs::read(dest)?,
+                    executable: meta_is_executable(&meta),
+                });
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(CoreError::Io(e)),
     }
+
     let parent = dest
         .parent()
         .ok_or_else(|| CoreError::Installer("destination has no parent".to_owned()))?;
     let mut tmp = NamedTempFile::new_in(parent)?;
     tmp.write_all(bytes)?;
     tmp.flush()?;
-    set_permissions(tmp.as_file(), executable)?;
+    set_file_permissions(tmp.as_file(), executable)?;
     tmp.persist(dest).map_err(|e| {
         CoreError::Installer(format!("failed to persist {}: {}", dest.display(), e.error))
     })?;
-    Ok(sha256_hex(bytes))
+    Ok((sha256_hex(bytes), backup))
+}
+
+/// Restores owner read/write/exec on a directory or file (if non-symlink) so removal can proceed.
+pub fn ensure_removable_permissions(path: &Path) -> Outcome<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(CoreError::Io(e)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(CoreError::Installer(format!(
+            "refusing permission change on symlink {}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let current = meta.permissions().mode();
+        let needed = if meta.is_dir() { 0o700 } else { 0o600 };
+        if (current & needed) != needed {
+            fs::set_permissions(path, fs::Permissions::from_mode(current | needed))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            fs::set_permissions(path, perms)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
-fn set_permissions(file: &File, executable: bool) -> Outcome<()> {
+fn set_file_permissions(file: &File, executable: bool) -> Outcome<()> {
     use std::os::unix::fs::PermissionsExt;
     let mode = if executable { 0o755 } else { 0o644 };
     file.set_permissions(fs::Permissions::from_mode(mode))?;
@@ -149,26 +289,41 @@ fn set_permissions(file: &File, executable: bool) -> Outcome<()> {
 }
 
 #[cfg(not(unix))]
-fn set_permissions(_file: &File, _executable: bool) -> Outcome<()> {
-    let _ = executable;
+fn set_file_permissions(_file: &File, _executable: bool) -> Outcome<()> {
+    let _ = _executable;
     Ok(())
 }
 
-/// Reads a regular file from `staging_dir / rel_src`, verifying containment and no symlinks.
-pub fn read_staging_file(staging_dir: &Path, rel_src: &str) -> Outcome<Vec<u8>> {
-    let rel = validate_relative_path(rel_src)?;
-    let mut cur = staging_dir.to_path_buf();
+#[cfg(unix)]
+pub(crate) fn meta_is_executable(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    (meta.permissions().mode() & 0o111) != 0
+}
+
+#[cfg(not(unix))]
+pub(crate) fn meta_is_executable(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+/// Resolves a [`SourceRef`] against `staging_dir` or `tmp_dir` and reads the regular file.
+pub fn read_source_file(
+    staging_dir: &Path,
+    tmp_dir: Option<&Path>,
+    raw_src: &str,
+) -> Outcome<Vec<u8>> {
+    let (base, rel) = resolve_source_base(staging_dir, tmp_dir, raw_src)?;
+    let mut cur = base.to_path_buf();
     for comp in rel.components() {
         let Component::Normal(seg) = comp else {
-            return Err(CoreError::Installer("invalid staging path".to_owned()));
+            return Err(CoreError::Installer("invalid source path".to_owned()));
         };
         cur.push(seg);
         let meta = fs::symlink_metadata(&cur).map_err(|e| {
-            CoreError::Installer(format!("missing staging entry {}: {e}", rel.display()))
+            CoreError::Installer(format!("missing source entry {}: {e}", rel.display()))
         })?;
         if meta.file_type().is_symlink() {
             return Err(CoreError::Installer(format!(
-                "refusing symlink in staging: {}",
+                "refusing symlink in source: {}",
                 cur.display()
             )));
         }
@@ -176,22 +331,27 @@ pub fn read_staging_file(staging_dir: &Path, rel_src: &str) -> Outcome<Vec<u8>> 
     let meta = fs::symlink_metadata(&cur)?;
     if !meta.is_file() {
         return Err(CoreError::Installer(format!(
-            "staging path {} is not a regular file",
+            "source path {} is not a regular file",
             rel.display()
         )));
     }
     Ok(fs::read(&cur)?)
 }
 
-/// Enumerates all regular files beneath `staging_dir / rel_dir` as `(rel_from_dir, bytes)`.
-pub fn collect_staging_dir(staging_dir: &Path, rel_dir: &str) -> Outcome<Vec<(PathBuf, Vec<u8>)>> {
-    let rel = validate_relative_path(rel_dir)?;
-    let root = staging_dir.join(&rel);
+/// Resolves a [`SourceRef`] directory and returns `(rel_path, bytes, executable)` tuples.
+pub fn collect_source_dir(
+    staging_dir: &Path,
+    tmp_dir: Option<&Path>,
+    raw_dir: &str,
+) -> Outcome<Vec<(PathBuf, Vec<u8>, bool)>> {
+    let (base, rel) = resolve_source_base(staging_dir, tmp_dir, raw_dir)?;
+    let root = base.join(&rel);
+    verify_no_symlinks_path(Some(base), &root)?;
     let meta = fs::symlink_metadata(&root)
-        .map_err(|e| CoreError::Installer(format!("missing staging dir {}: {e}", rel.display())))?;
+        .map_err(|e| CoreError::Installer(format!("missing source dir {}: {e}", rel.display())))?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(CoreError::Installer(format!(
-            "staging {} is not a real directory",
+            "source {} is not a real directory",
             rel.display()
         )));
     }
@@ -201,10 +361,39 @@ pub fn collect_staging_dir(staging_dir: &Path, rel_dir: &str) -> Outcome<Vec<(Pa
     Ok(out)
 }
 
+fn resolve_source_base<'a>(
+    staging_dir: &'a Path,
+    tmp_dir: Option<&'a Path>,
+    raw_src: &str,
+) -> Outcome<(&'a Path, PathBuf)> {
+    match SourceRef::parse(raw_src)? {
+        SourceRef::Staging(rel) => Ok((staging_dir, rel)),
+        SourceRef::Tmp(rel) => {
+            let tmp = tmp_dir.ok_or_else(|| {
+                CoreError::Installer("`tmp:` source used without active SafeRoot::Tmp".to_owned())
+            })?;
+            Ok((tmp, rel))
+        }
+    }
+}
+
+/// Validates a regular path under `root / rel` (without crossing symlinks) for `staging` reads.
+pub fn resolve_source_path(
+    staging_dir: &Path,
+    tmp_dir: Option<&Path>,
+    raw_src: &str,
+) -> Outcome<PathBuf> {
+    let (base, rel) = resolve_source_base(staging_dir, tmp_dir, raw_src)?;
+    let candidate = base.join(&rel);
+    verify_no_symlinks_path(Some(base), &candidate)?;
+    let _ = validate_relative_path(&rel.to_string_lossy().replace('\\', "/"))?;
+    Ok(candidate)
+}
+
 fn walk_staging(
     abs_dir: &Path,
     rel_prefix: &Path,
-    out: &mut Vec<(PathBuf, Vec<u8>)>,
+    out: &mut Vec<(PathBuf, Vec<u8>, bool)>,
 ) -> Outcome<()> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(abs_dir)? {
@@ -216,7 +405,7 @@ fn walk_staging(
         let meta = fs::symlink_metadata(&path)?;
         if meta.file_type().is_symlink() {
             return Err(CoreError::Installer(format!(
-                "refusing symlink inside staging directory: {}",
+                "refusing symlink inside source directory: {}",
                 path.display()
             )));
         }
@@ -224,7 +413,7 @@ fn walk_staging(
         if meta.is_dir() {
             walk_staging(&path, &next_rel, out)?;
         } else if meta.is_file() {
-            out.push((next_rel, fs::read(&path)?));
+            out.push((next_rel, fs::read(&path)?, meta_is_executable(&meta)));
         }
     }
     Ok(())

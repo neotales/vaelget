@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize};
 
 pub use checksum::{Checksum, blake3_hex, sha256_hex};
 pub use path_safety::{
-    validate_extension, validate_filename, validate_mime_type, validate_relative_path,
-    validate_safe_label,
+    is_dangerous_file_extension, validate_env_key, validate_exec_ref, validate_extension,
+    validate_filename, validate_mime_type, validate_registry_subkey, validate_relative_path,
+    validate_safe_label, validate_service_name,
 };
 pub use target::{TargetArch, TargetOs, TargetTriple};
 
@@ -84,6 +85,7 @@ impl PackageId {
             || !value.bytes().all(|b| {
                 b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
             })
+            || path_safety::is_windows_reserved_device(&value)
         {
             return Err(CoreError::InvalidIdentity("invalid vaelget package id"));
         }
@@ -272,6 +274,12 @@ pub enum SafeRoot {
     Menu,
     /// MIME / file-extension registration directory.
     Mime,
+    /// Ephemeral per-install temporary scratch directory (`SafeRoot::Tmp`).
+    Tmp,
+    /// OS background service / scheduled task definition root (managed ONLY by `InstallService`).
+    Services,
+    /// Logical Windows Registry target (managed ONLY by `SetRegistryValue`).
+    Registry,
 }
 
 impl SafeRoot {
@@ -288,7 +296,40 @@ impl SafeRoot {
             Self::Desktop => "desktop",
             Self::Menu => "menu",
             Self::Mime => "mime",
+            Self::Tmp => "tmp",
+            Self::Services => "services",
+            Self::Registry => "registry",
         }
+    }
+
+    /// Returns true if this root is isolated to the owning package.
+    pub const fn is_package_private(self) -> bool {
+        matches!(self, Self::App | Self::Data | Self::Config | Self::Cache)
+    }
+}
+
+/// Source path reference for installer actions (`<rel>` in staging or `tmp:<rel>`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SourceRef {
+    /// Relative path inside the unpacked package staging directory.
+    Staging(std::path::PathBuf),
+    /// Relative path inside the current transaction's ephemeral `SafeRoot::Tmp`.
+    Tmp(std::path::PathBuf),
+}
+
+impl SourceRef {
+    /// Parses `<rel>` or `tmp:<rel>` and validates the relative path.
+    pub fn parse(raw: &str) -> Outcome<Self> {
+        if let Some(rest) = raw.strip_prefix("tmp:") {
+            Ok(Self::Tmp(validate_relative_path(rest)?))
+        } else {
+            Ok(Self::Staging(validate_relative_path(raw)?))
+        }
+    }
+
+    /// Returns true if this reference targets `SafeRoot::Tmp`.
+    pub const fn is_tmp(&self) -> bool {
+        matches!(self, Self::Tmp(_))
     }
 }
 

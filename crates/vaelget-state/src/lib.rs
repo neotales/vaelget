@@ -15,7 +15,7 @@ use vaelget_core::{
 const STATE_TABLE_DDL: &[(&str, &str)] = &[
     (
         "schema_migrations",
-        "CREATE TABLE schema_migrations(version INTEGER NOT NULL PRIMARY KEY CHECK(version=1))",
+        "CREATE TABLE schema_migrations(version INTEGER NOT NULL PRIMARY KEY CHECK(version>=1))",
     ),
     (
         "sources",
@@ -38,6 +38,12 @@ const STATE_TABLE_DDL: &[(&str, &str)] = &[
         "CREATE TABLE installed_artifacts(id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,package_id TEXT NOT NULL,scope TEXT NOT NULL,seq INTEGER NOT NULL,kind TEXT NOT NULL,path TEXT NOT NULL,sha256 TEXT,metadata_json TEXT NOT NULL)",
     ),
 ];
+
+const V1_SCHEMA_MIGRATIONS_DDL: &str =
+    "CREATE TABLE schema_migrations(version INTEGER NOT NULL PRIMARY KEY CHECK(version=1))";
+
+const V2_ARTIFACTS_INDEX_DDL: &str =
+    "CREATE INDEX idx_installed_artifacts_pkg ON installed_artifacts(package_id,scope)";
 
 /// SQLite-backed store for sources, exact pins, bundle plans, and installed
 /// package journals.
@@ -585,8 +591,18 @@ pub fn now_epoch_string() -> String {
 fn read_installed_package(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstalledPackage> {
     let scope_str: String = row.get(1)?;
     let scope = match scope_str.as_str() {
+        "user" => InstallScope::User,
         "global" => InstallScope::Global,
-        _ => InstallScope::User,
+        other => {
+            return Err(rusqlite::Error::FromSqlConversionFailure(
+                1,
+                rusqlite::types::Type::Text,
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid install scope in database: {other}"),
+                )),
+            ));
+        }
     };
     Ok(InstalledPackage {
         id: row.get(0)?,
@@ -655,7 +671,9 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
             tx.execute(ddl, [])
                 .map_err(|e| store_error(e, "could not create state table"))?;
         }
-        tx.execute("INSERT INTO schema_migrations(version) VALUES(1)", [])
+        tx.execute(V2_ARTIFACTS_INDEX_DDL, [])
+            .map_err(|e| store_error(e, "could not create state index"))?;
+        tx.execute("INSERT INTO schema_migrations(version) VALUES(2)", [])
             .map_err(|e| store_error(e, "could not record schema migration"))?;
         return tx
             .commit()
@@ -663,14 +681,22 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
     }
 
     let mut tables = BTreeMap::new();
+    let mut indexes = BTreeMap::new();
     for (kind, name, sql) in existing {
-        if kind != "table" {
-            return Err(schema_invalid("unexpected non-table object in state db"));
+        match kind.as_str() {
+            "table" => {
+                let Some(sql) = sql else {
+                    return Err(schema_invalid("missing SQL definition for table"));
+                };
+                tables.insert(name, sql);
+            }
+            "index" => {
+                if let Some(sql) = sql {
+                    indexes.insert(name, sql);
+                }
+            }
+            _ => return Err(schema_invalid("unexpected object type in state db")),
         }
-        let Some(sql) = sql else {
-            return Err(schema_invalid("missing SQL definition for table"));
-        };
-        tables.insert(name, sql);
     }
 
     if !tables.contains_key("schema_migrations") {
@@ -684,8 +710,36 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
         .map_err(|e| store_error(e, "could not query schema_migrations"))?
         .flatten();
     match version {
-        Some(1) => {}
-        Some(v) if v > 1 => {
+        Some(1) => {
+            validate_table_set(&tables, true)?;
+            if !indexes.is_empty() {
+                return Err(schema_invalid("unexpected indexes in v1 state db"));
+            }
+            // Upgrade schema_migrations table constraint from CHECK(version=1) to CHECK(version>=1)
+            // using the exact canonical DDL string so sqlite_master matches fresh v2 databases.
+            tx.execute("DROP TABLE schema_migrations", [])
+                .map_err(|e| store_error(e, "could not drop v1 migration table"))?;
+            tx.execute(STATE_TABLE_DDL[0].1, [])
+                .map_err(|e| store_error(e, "could not recreate v2 migration table"))?;
+            tx.execute(V2_ARTIFACTS_INDEX_DDL, [])
+                .map_err(|e| store_error(e, "could not create v2 artifact index"))?;
+            tx.execute("INSERT INTO schema_migrations(version) VALUES(1)", [])
+                .map_err(|e| store_error(e, "could not preserve v1 migration record"))?;
+            tx.execute("INSERT INTO schema_migrations(version) VALUES(2)", [])
+                .map_err(|e| store_error(e, "could not record v2 migration"))?;
+        }
+        Some(2) => {
+            validate_table_set(&tables, false)?;
+            if indexes.len() != 1
+                || indexes
+                    .get("idx_installed_artifacts_pkg")
+                    .map(String::as_str)
+                    != Some(V2_ARTIFACTS_INDEX_DDL)
+            {
+                return Err(schema_invalid("index mismatch in v2 state db"));
+            }
+        }
+        Some(v) if v > 2 => {
             return Err(CoreError::StateStore {
                 code: "STATE_SCHEMA_FUTURE",
                 message: "state database uses a newer unsupported schema version",
@@ -695,16 +749,25 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
         _ => return Err(schema_invalid("invalid schema_migrations version")),
     }
 
+    tx.commit()
+        .map_err(|e| store_error(e, "could not commit schema validation"))
+}
+
+fn validate_table_set(tables: &BTreeMap<String, String>, is_v1: bool) -> Outcome<()> {
     if tables.len() != STATE_TABLE_DDL.len() {
         return Err(schema_invalid("unexpected table count in state db"));
     }
     for (name, expected_sql) in STATE_TABLE_DDL {
-        if tables.get(*name).map(String::as_str) != Some(*expected_sql) {
+        let actual = tables.get(*name).map(String::as_str);
+        if *name == "schema_migrations" && is_v1 {
+            if actual != Some(V1_SCHEMA_MIGRATIONS_DDL) {
+                return Err(schema_invalid("v1 schema_migrations DDL mismatch"));
+            }
+        } else if actual != Some(*expected_sql) {
             return Err(schema_invalid("table DDL mismatch in state db"));
         }
     }
-    tx.commit()
-        .map_err(|e| store_error(e, "could not commit schema validation"))
+    Ok(())
 }
 
 fn store_error(

@@ -128,7 +128,7 @@ jq = "1.7"
         .output()
         .unwrap();
     assert!(apply_out.status.success());
-    assert!(String::from_utf8_lossy(&apply_out.stdout).contains("apt-get install -y curl"));
+    assert!(String::from_utf8_lossy(&apply_out.stdout).contains("apt-get install -y -- curl"));
 
     // 7. `vpm config check-neoenv` validates native tool-only profile.
     let neoenv_path = tmp.path().join("neoenv.toml");
@@ -163,4 +163,28 @@ asset = "demo-{os}-{arch}.tar.gz"
         .unwrap();
     assert!(comp.status.success());
     assert!(String::from_utf8_lossy(&comp.stdout).contains("vpm"));
+
+    // 9. `flatpak --scope global` & `aur` safety boundary checks.
+    let fp = Command::new(vpm_bin())
+        .args([
+            "--scope",
+            "global",
+            "-D",
+            "flatpak",
+            "install",
+            "org.mozilla.firefox",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(fp.status.success());
+    let fp_out = String::from_utf8_lossy(&fp.stdout);
+    assert!(fp_out.contains("--system"));
+    assert!(fp_out.contains("--noninteractive"));
+
+    let aur_install = Command::new(vpm_bin())
+        .args(["-D", "aur", "install", "yay-bin"])
+        .output()
+        .unwrap();
+    assert!(!aur_install.status.success());
 }

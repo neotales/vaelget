@@ -22,6 +22,8 @@ neotales-ospm-pacman-cli = { path = "../../vendor/rs-ospm/pacman-cli" }
 neotales-ospm-pnpm-cli = { path = "../../vendor/rs-ospm/pnpm" }
 neotales-ospm-release = { path = "../../vendor/rs-ospm/release" }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
 vaelget-core = { path = "../vaelget-core" }
 
 [lints]

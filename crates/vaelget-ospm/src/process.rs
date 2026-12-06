@@ -4,7 +4,7 @@ use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -131,7 +131,7 @@ pub trait ProcessRunner: Send + Sync + std::fmt::Debug {
     }
 }
 
-/// Real OS process runner with bounded output and optional timeout.
+/// Real OS process runner draining stdout & stderr concurrently with bounded output and timeout.
 #[derive(Clone, Debug)]
 pub struct SystemRunner {
     /// Maximum execution duration before terminating child.
@@ -169,80 +169,160 @@ impl ProcessRunner for SystemRunner {
                 )
             })?;
 
-        let mut stdout = child.stdout.take();
-        let mut stderr = child.stderr.take();
-        let start = Instant::now();
-        let mut total_bytes = 0usize;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let total_bytes = Arc::new(AtomicUsize::new(0));
+        let limit_hit = Arc::new(AtomicBool::new(false));
+        let max_bytes = self.max_output_bytes;
 
-        let status = loop {
-            if cancellation.is_cancelled() {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(ProcessError::new(
-                    ProcessErrorKind::Cancelled,
-                    "process cancelled",
-                ));
-            }
-            if start.elapsed() > self.timeout {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(ProcessError::new(
-                    ProcessErrorKind::TimedOut,
-                    "process timed out",
-                ));
-            }
-            if let Some(status) = child
-                .try_wait()
-                .map_err(|e| ProcessError::new(ProcessErrorKind::Io, format!("wait failed: {e}")))?
-            {
-                break status;
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        };
+        let (tx, rx) = std::sync::mpsc::channel::<Result<ProcessEvent, ProcessError>>();
 
-        if let Some(ref mut out) = stdout {
-            total_bytes += drain_pipe(
-                out,
-                self.max_output_bytes.saturating_sub(total_bytes),
-                |s| sink(ProcessEvent::Stdout(s)),
-            )?;
+        let (status, pipe_err) = std::thread::scope(|scope| {
+            if let Some(out) = stdout {
+                let tx_out = tx.clone();
+                let total_out = Arc::clone(&total_bytes);
+                let limit_out = Arc::clone(&limit_hit);
+                scope.spawn(move || {
+                    read_pipe_thread(out, false, max_bytes, &total_out, &limit_out, &tx_out);
+                });
+            }
+            if let Some(err) = stderr {
+                let tx_err = tx.clone();
+                let total_err = Arc::clone(&total_bytes);
+                let limit_err = Arc::clone(&limit_hit);
+                scope.spawn(move || {
+                    read_pipe_thread(err, true, max_bytes, &total_err, &limit_err, &tx_err);
+                });
+            }
+            drop(tx);
+
+            let start = Instant::now();
+            let mut pipe_failure: Option<ProcessError> = None;
+
+            let exit_status = loop {
+                while let Ok(msg) = rx.try_recv() {
+                    match msg {
+                        Ok(ev) => sink(ev),
+                        Err(e) => {
+                            if pipe_failure.is_none() {
+                                pipe_failure = Some(e);
+                            }
+                            let _ = child.kill();
+                        }
+                    }
+                }
+
+                if cancellation.is_cancelled() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return (
+                        Err(ProcessError::new(
+                            ProcessErrorKind::Cancelled,
+                            "process cancelled",
+                        )),
+                        pipe_failure,
+                    );
+                }
+                if start.elapsed() > self.timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return (
+                        Err(ProcessError::new(
+                            ProcessErrorKind::TimedOut,
+                            "process timed out",
+                        )),
+                        pipe_failure,
+                    );
+                }
+                if limit_hit.load(Ordering::SeqCst) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return (
+                        Err(ProcessError::new(
+                            ProcessErrorKind::OutputLimitExceeded,
+                            "process output exceeded limit",
+                        )),
+                        pipe_failure,
+                    );
+                }
+
+                match child.try_wait() {
+                    Ok(Some(status)) => break Ok(status),
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    Err(e) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(ProcessError::new(
+                            ProcessErrorKind::Io,
+                            format!("wait failed: {e}"),
+                        ));
+                    }
+                }
+            };
+
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    Ok(ev) => sink(ev),
+                    Err(e) if pipe_failure.is_none() => pipe_failure = Some(e),
+                    Err(_) => {}
+                }
+            }
+
+            (exit_status, pipe_failure)
+        });
+
+        if let Some(err) = pipe_err {
+            return Err(err);
         }
-        if let Some(ref mut err) = stderr {
-            let _ = drain_pipe(
-                err,
-                self.max_output_bytes.saturating_sub(total_bytes),
-                |s| sink(ProcessEvent::Stderr(s)),
-            )?;
-        }
-
+        let status = status?;
         Ok(status.code().unwrap_or(-1))
     }
 }
 
-fn drain_pipe<R: Read, F: FnMut(String)>(
-    reader: &mut R,
-    remaining_budget: usize,
-    mut emit: F,
-) -> Result<usize, ProcessError> {
+fn read_pipe_thread<R: Read>(
+    mut reader: R,
+    is_stderr: bool,
+    max_bytes: usize,
+    total_bytes: &AtomicUsize,
+    limit_hit: &AtomicBool,
+    tx: &std::sync::mpsc::Sender<Result<ProcessEvent, ProcessError>>,
+) {
     let mut buf = [0u8; 8192];
-    let mut total = 0usize;
     loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| ProcessError::new(ProcessErrorKind::Io, format!("pipe read: {e}")))?;
-        if n == 0 {
+        if limit_hit.load(Ordering::Relaxed) {
             break;
         }
-        total = total.saturating_add(n);
-        if total > remaining_budget {
-            return Err(ProcessError::new(
-                ProcessErrorKind::OutputLimitExceeded,
-                "process output exceeded limit",
-            ));
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let prev = total_bytes.fetch_add(n, Ordering::SeqCst);
+                if prev.saturating_add(n) > max_bytes {
+                    limit_hit.store(true, Ordering::SeqCst);
+                    let _ = tx.send(Err(ProcessError::new(
+                        ProcessErrorKind::OutputLimitExceeded,
+                        "process output exceeded limit",
+                    )));
+                    break;
+                }
+                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let ev = if is_stderr {
+                    ProcessEvent::Stderr(text)
+                } else {
+                    ProcessEvent::Stdout(text)
+                };
+                if tx.send(Ok(ev)).is_err() {
+                    break;
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(Err(ProcessError::new(
+                    ProcessErrorKind::Io,
+                    format!("pipe read: {e}"),
+                )));
+                break;
+            }
         }
-        emit(String::from_utf8_lossy(&buf[..n]).into_owned());
     }
-    Ok(total)
 }
 
 /// Injectable executable availability probe (avoids reading host PATH in tests).
@@ -286,7 +366,6 @@ fn is_exec_file(path: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        let _ = io::ErrorKind::Other;
         true
     }
 }

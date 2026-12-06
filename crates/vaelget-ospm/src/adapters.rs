@@ -1,27 +1,37 @@
 //! Extended cross-platform `neotales_ospm_core` backends (`winget`, `chocolatey`,
-//! `dnf`, `yum`, `scoop`) built with injectable [`ProcessRunner`] so both real
-//! invocations and offline tests work cleanly without a shell.
+//! `dnf`, `yum`, `scoop`, `flatpak`, `aur`) built with injectable [`ProcessRunner`]
+//! and HTTP fetcher so both real invocations and offline tests work cleanly without a shell.
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io::Read;
 use std::sync::Arc;
+use std::time::Duration;
 
 use neotales_ospm_core::{
     Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search, Update,
     UpdateSources,
 };
+use serde::Deserialize;
+use vaelget_core::InstallScope;
 
 use crate::process::{Invocation, ProcessError, ProcessRunner, SystemRunner};
 
-/// Failure returned by extended OSPM CLI adapters.
+const MAX_AUR_JSON_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Failure returned by extended OSPM CLI and RPC adapters.
 #[derive(Debug)]
 pub enum AdapterError {
     /// Process startup, timeout, cancellation, or limit error.
     Process(ProcessError),
-    /// Empty or invalid query input.
+    /// Empty, flag-like, or NUL/metacharacter-containing query input.
     InvalidQuery,
     /// Unsupported query option key.
     UnsupportedOption(String),
+    /// Operation intentionally refused by safety policy (e.g., automated AUR PKGBUILD execution).
+    Unsupported(&'static str),
+    /// HTTP/RPC error (e.g. AUR RPC v5).
+    Http(String),
     /// Manager exited with non-zero status.
     CommandFailed {
         /// Exit code.
@@ -35,8 +45,10 @@ impl fmt::Display for AdapterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Process(e) => write!(f, "{e}"),
-            Self::InvalidQuery => f.write_str("invalid empty or NUL-containing query"),
+            Self::InvalidQuery => f.write_str("invalid, empty, flag-like, or unsafe search query"),
             Self::UnsupportedOption(k) => write!(f, "unsupported query option: {k}"),
+            Self::Unsupported(msg) => write!(f, "unsupported operation: {msg}"),
+            Self::Http(msg) => write!(f, "HTTP error: {msg}"),
             Self::CommandFailed { code, stderr } => {
                 write!(f, "command exited with {code}: {stderr}")
             }
@@ -53,8 +65,42 @@ impl std::error::Error for AdapterError {
     }
 }
 
-fn ensure_clean_query(q: &str) -> Result<(), AdapterError> {
-    if q.contains('\0') {
+/// Validates a non-empty search query (or optional filter) rejecting leading `-`,
+/// NUL/control characters, and Windows `cmd.exe` metacharacters (`&`, `|`, `^`, `%`, `<`, `>`, `"`, `;`).
+pub fn validate_safe_query(q: &str, allow_empty: bool) -> Result<(), AdapterError> {
+    if q.is_empty() {
+        return if allow_empty {
+            Ok(())
+        } else {
+            Err(AdapterError::InvalidQuery)
+        };
+    }
+    if q.len() > 256
+        || q.starts_with('-')
+        || q.chars().any(|c| {
+            c == '\0'
+                || c.is_control()
+                || matches!(c, '&' | '|' | '^' | '%' | '<' | '>' | '"' | ';' | '`' | '$')
+        })
+    {
+        return Err(AdapterError::InvalidQuery);
+    }
+    Ok(())
+}
+
+/// Validates a reverse-DNS Flatpak application ID (e.g. `org.mozilla.firefox`).
+pub fn validate_flatpak_app_id(id: &str) -> Result<(), AdapterError> {
+    if id.is_empty()
+        || id.len() > 255
+        || id.starts_with('-')
+        || !id.contains('.')
+        || id.split('.').any(|seg| {
+            seg.is_empty()
+                || !seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+    {
         return Err(AdapterError::InvalidQuery);
     }
     Ok(())
@@ -112,12 +158,63 @@ fn parse_whitespace_table(
     pkgs
 }
 
-macro_rules! define_cli_adapter {
+fn parse_pipe_delimited(stdout: &str, query: &str) -> Vec<Package> {
+    let q_lower = query.trim().to_ascii_lowercase();
+    let mut pkgs = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((name, ver)) = trimmed.split_once('|') else {
+            continue;
+        };
+        let name = name.trim();
+        let ver = ver.trim();
+        if !q_lower.is_empty() && !name.to_ascii_lowercase().contains(&q_lower) {
+            continue;
+        }
+        pkgs.push(Package {
+            name: name.to_owned(),
+            version: ver.to_owned(),
+            metadata: BTreeMap::new(),
+        });
+    }
+    pkgs
+}
+
+fn parse_tab_delimited(stdout: &str, query: &str) -> Vec<Package> {
+    let q_lower = query.trim().to_ascii_lowercase();
+    let mut pkgs = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut cols = trimmed.split('\t');
+        let Some(name) = cols.next() else {
+            continue;
+        };
+        let version = cols.next().unwrap_or("").trim().to_owned();
+        if !q_lower.is_empty() && !name.to_ascii_lowercase().contains(&q_lower) {
+            continue;
+        }
+        pkgs.push(Package {
+            name: name.trim().to_owned(),
+            version,
+            metadata: BTreeMap::new(),
+        });
+    }
+    pkgs
+}
+
+macro_rules! define_scoped_adapter {
     ($struct_name:ident, $default_bin:literal, $doc:literal) => {
         #[doc = $doc]
         #[derive(Clone, Debug)]
         pub struct $struct_name {
             executable: String,
+            scope: Option<InstallScope>,
             runner: Arc<dyn ProcessRunner>,
         }
 
@@ -132,6 +229,7 @@ macro_rules! define_cli_adapter {
             pub fn new() -> Self {
                 Self {
                     executable: $default_bin.to_owned(),
+                    scope: None,
                     runner: Arc::new(SystemRunner::default()),
                 }
             }
@@ -143,8 +241,15 @@ macro_rules! define_cli_adapter {
             ) -> Self {
                 Self {
                     executable: executable.into(),
+                    scope: None,
                     runner,
                 }
+            }
+
+            /// Sets the target installation scope (`user` vs `global`).
+            pub fn with_scope(mut self, scope: Option<InstallScope>) -> Self {
+                self.scope = scope;
+                self
             }
 
             /// Returns the configured executable name/path.
@@ -155,31 +260,53 @@ macro_rules! define_cli_adapter {
     };
 }
 
-define_cli_adapter!(
+define_scoped_adapter!(
     Winget,
     "winget",
     "Windows Package Manager (`winget`) CLI backend."
 );
-define_cli_adapter!(Chocolatey, "choco", "Chocolatey v2+ (`choco`) CLI backend.");
-define_cli_adapter!(Dnf, "dnf", "Fedora/RHEL `dnf` CLI backend.");
-define_cli_adapter!(Yum, "yum", "Enterprise Linux `yum` CLI backend.");
-define_cli_adapter!(Scoop, "scoop", "Windows user-scoped `scoop` CLI backend.");
+define_scoped_adapter!(Chocolatey, "choco", "Chocolatey v2+ (`choco`) CLI backend.");
+define_scoped_adapter!(Dnf, "dnf", "Fedora/RHEL `dnf` CLI backend.");
+define_scoped_adapter!(Yum, "yum", "Enterprise Linux `yum` CLI backend.");
+define_scoped_adapter!(Scoop, "scoop", "Windows user-scoped `scoop` CLI backend.");
+define_scoped_adapter!(
+    Flatpak,
+    "flatpak",
+    "Linux `flatpak` CLI backend (user/system scoped)."
+);
 
 // --- Winget ---
 
 impl Winget {
-    /// Builds an install invocation for `package`.
-    pub fn install_invocation(&self, package: &PackageName) -> Invocation {
+    /// Builds an install invocation for `package` (respecting scope and optional exact version).
+    pub fn install_invocation(
+        &self,
+        package: &PackageName,
+        exact_version: Option<&str>,
+    ) -> Invocation {
+        let mut args = vec![
+            "install".into(),
+            "--exact".into(),
+            "--id".into(),
+            package.as_str().into(),
+            "--accept-package-agreements".into(),
+            "--accept-source-agreements".into(),
+            "--disable-interactivity".into(),
+        ];
+        if let Some(scope) = self.scope {
+            args.push("--scope".into());
+            args.push(match scope {
+                InstallScope::User => "user".into(),
+                InstallScope::Global => "machine".into(),
+            });
+        }
+        if let Some(ver) = exact_version {
+            args.push("--version".into());
+            args.push(ver.into());
+        }
         Invocation {
             program: self.executable.clone(),
-            args: vec![
-                "install".into(),
-                "--exact".into(),
-                "--id".into(),
-                package.as_str().into(),
-                "--accept-package-agreements".into(),
-                "--accept-source-agreements".into(),
-            ],
+            args,
         }
     }
 }
@@ -187,7 +314,11 @@ impl Winget {
 impl Install for Winget {
     type Error = AdapterError;
     fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
-        run_checked(self.runner.as_ref(), &self.install_invocation(package)).map(|_| ())
+        run_checked(
+            self.runner.as_ref(),
+            &self.install_invocation(package, None),
+        )
+        .map(|_| ())
     }
 }
 
@@ -201,6 +332,7 @@ impl Remove for Winget {
                 "--exact".into(),
                 "--id".into(),
                 package.as_str().into(),
+                "--disable-interactivity".into(),
             ],
         };
         run_checked(self.runner.as_ref(), &inv).map(|_| ())
@@ -219,6 +351,7 @@ impl Update for Winget {
                 package.as_str().into(),
                 "--accept-package-agreements".into(),
                 "--accept-source-agreements".into(),
+                "--disable-interactivity".into(),
             ],
         };
         run_checked(self.runner.as_ref(), &inv).map(|_| ())
@@ -228,9 +361,9 @@ impl Update for Winget {
 impl List for Winget {
     type Error = AdapterError;
     fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
-        ensure_clean_query(query)?;
+        validate_safe_query(query, true)?;
         reject_unknown_options(options)?;
-        let mut args = vec!["list".into()];
+        let mut args = vec!["list".into(), "--accept-source-agreements".into()];
         if !query.is_empty() {
             args.push("--query".into());
             args.push(query.into());
@@ -249,16 +382,17 @@ impl List for Winget {
 impl Search for Winget {
     type Error = AdapterError;
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
-        ensure_clean_query(query)?;
+        validate_safe_query(query, false)?;
         reject_unknown_options(options)?;
-        if query.trim().is_empty() {
-            return Err(AdapterError::InvalidQuery);
-        }
         let stdout = run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec!["search".into(), query.into()],
+                args: vec![
+                    "search".into(),
+                    query.into(),
+                    "--accept-source-agreements".into(),
+                ],
             },
         )?;
         Ok(parse_whitespace_table(&stdout, query, &["Name "]))
@@ -268,8 +402,20 @@ impl Search for Winget {
 impl IsInstalled for Winget {
     type Error = AdapterError;
     fn is_installed(&self, package: &PackageName) -> Result<bool, Self::Error> {
-        let pkgs = self.list(package.as_str(), &QueryOptions::default())?;
-        Ok(pkgs.iter().any(|p| p.name == package.as_str()))
+        let out = run_checked(
+            self.runner.as_ref(),
+            &Invocation {
+                program: self.executable.clone(),
+                args: vec![
+                    "list".into(),
+                    "--exact".into(),
+                    "--id".into(),
+                    package.as_str().into(),
+                    "--accept-source-agreements".into(),
+                ],
+            },
+        )?;
+        Ok(out.lines().any(|l| l.contains(package.as_str())))
     }
 }
 
@@ -287,7 +433,7 @@ impl UpdateSources for Winget {
     }
 }
 
-// --- Chocolatey (v2+: `choco list` without `--local-only`) ---
+// --- Chocolatey (v2+: `choco list -r` without `--local-only`) ---
 
 impl Install for Chocolatey {
     type Error = AdapterError;
@@ -334,10 +480,10 @@ impl Update for Chocolatey {
 impl List for Chocolatey {
     type Error = AdapterError;
     fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
-        ensure_clean_query(query)?;
+        validate_safe_query(query, true)?;
         reject_unknown_options(options)?;
-        // Chocolatey v2+ removed `--local-only`; `choco list` queries local packages directly.
-        let mut args = vec!["list".into()];
+        // Chocolatey v2+ removed `--local-only`; `-r` emits machine-readable `name|version`.
+        let mut args = vec!["list".into(), "-r".into()];
         if !query.is_empty() {
             args.push(query.into());
         }
@@ -348,30 +494,23 @@ impl List for Chocolatey {
                 args,
             },
         )?;
-        Ok(parse_whitespace_table(
-            &stdout,
-            query,
-            &["Chocolatey v", "1 packages", "0 packages"],
-        ))
+        Ok(parse_pipe_delimited(&stdout, query))
     }
 }
 
 impl Search for Chocolatey {
     type Error = AdapterError;
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
-        ensure_clean_query(query)?;
+        validate_safe_query(query, false)?;
         reject_unknown_options(options)?;
-        if query.trim().is_empty() {
-            return Err(AdapterError::InvalidQuery);
-        }
         let stdout = run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec!["search".into(), query.into()],
+                args: vec!["search".into(), "-r".into(), query.into()],
             },
         )?;
-        Ok(parse_whitespace_table(&stdout, query, &["Chocolatey v"]))
+        Ok(parse_pipe_delimited(&stdout, query))
     }
 }
 
@@ -379,7 +518,9 @@ impl IsInstalled for Chocolatey {
     type Error = AdapterError;
     fn is_installed(&self, package: &PackageName) -> Result<bool, Self::Error> {
         let pkgs = self.list(package.as_str(), &QueryOptions::default())?;
-        Ok(pkgs.iter().any(|p| p.name == package.as_str()))
+        Ok(pkgs
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(package.as_str())))
     }
 }
 
@@ -392,7 +533,12 @@ impl Install for Dnf {
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec!["install".into(), "-y".into(), package.as_str().into()],
+                args: vec![
+                    "install".into(),
+                    "-y".into(),
+                    "--".into(),
+                    package.as_str().into(),
+                ],
             },
         )
         .map(|_| ())
@@ -406,7 +552,12 @@ impl Remove for Dnf {
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec!["remove".into(), "-y".into(), package.as_str().into()],
+                args: vec![
+                    "remove".into(),
+                    "-y".into(),
+                    "--".into(),
+                    package.as_str().into(),
+                ],
             },
         )
         .map(|_| ())
@@ -420,7 +571,12 @@ impl Update for Dnf {
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec!["upgrade".into(), "-y".into(), package.as_str().into()],
+                args: vec![
+                    "upgrade".into(),
+                    "-y".into(),
+                    "--".into(),
+                    package.as_str().into(),
+                ],
             },
         )
         .map(|_| ())
@@ -430,10 +586,11 @@ impl Update for Dnf {
 impl List for Dnf {
     type Error = AdapterError;
     fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
-        ensure_clean_query(query)?;
+        validate_safe_query(query, true)?;
         reject_unknown_options(options)?;
         let mut args = vec!["list".into(), "--installed".into()];
         if !query.is_empty() {
+            args.push("--".into());
             args.push(query.into());
         }
         let stdout = run_checked(
@@ -446,7 +603,7 @@ impl List for Dnf {
         Ok(parse_whitespace_table(
             &stdout,
             query,
-            &["Installed Packages", "Updating"],
+            &["Installed Packages", "Installed packages", "Updating"],
         ))
     }
 }
@@ -454,19 +611,20 @@ impl List for Dnf {
 impl Search for Dnf {
     type Error = AdapterError;
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
-        ensure_clean_query(query)?;
+        validate_safe_query(query, false)?;
         reject_unknown_options(options)?;
-        if query.trim().is_empty() {
-            return Err(AdapterError::InvalidQuery);
-        }
         let stdout = run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec!["search".into(), query.into()],
+                args: vec!["search".into(), "--".into(), query.into()],
             },
         )?;
-        Ok(parse_whitespace_table(&stdout, query, &["===", "Updating"]))
+        Ok(parse_whitespace_table(
+            &stdout,
+            query,
+            &["===", "Updating", "Matched"],
+        ))
     }
 }
 
@@ -503,7 +661,12 @@ impl Install for Yum {
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec!["install".into(), "-y".into(), package.as_str().into()],
+                args: vec![
+                    "install".into(),
+                    "-y".into(),
+                    "--".into(),
+                    package.as_str().into(),
+                ],
             },
         )
         .map(|_| ())
@@ -517,7 +680,12 @@ impl Remove for Yum {
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec!["remove".into(), "-y".into(), package.as_str().into()],
+                args: vec![
+                    "remove".into(),
+                    "-y".into(),
+                    "--".into(),
+                    package.as_str().into(),
+                ],
             },
         )
         .map(|_| ())
@@ -531,7 +699,12 @@ impl Update for Yum {
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec!["update".into(), "-y".into(), package.as_str().into()],
+                args: vec![
+                    "update".into(),
+                    "-y".into(),
+                    "--".into(),
+                    package.as_str().into(),
+                ],
             },
         )
         .map(|_| ())
@@ -541,10 +714,11 @@ impl Update for Yum {
 impl List for Yum {
     type Error = AdapterError;
     fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
-        ensure_clean_query(query)?;
+        validate_safe_query(query, true)?;
         reject_unknown_options(options)?;
         let mut args = vec!["list".into(), "installed".into()];
         if !query.is_empty() {
+            args.push("--".into());
             args.push(query.into());
         }
         let stdout = run_checked(
@@ -565,16 +739,13 @@ impl List for Yum {
 impl Search for Yum {
     type Error = AdapterError;
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
-        ensure_clean_query(query)?;
+        validate_safe_query(query, false)?;
         reject_unknown_options(options)?;
-        if query.trim().is_empty() {
-            return Err(AdapterError::InvalidQuery);
-        }
         let stdout = run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec!["search".into(), query.into()],
+                args: vec!["search".into(), "--".into(), query.into()],
             },
         )?;
         Ok(parse_whitespace_table(
@@ -614,11 +785,16 @@ impl UpdateSources for Yum {
 impl Install for Scoop {
     type Error = AdapterError;
     fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
+        let mut args = vec!["install".into()];
+        if self.scope == Some(InstallScope::Global) {
+            args.push("--global".into());
+        }
+        args.push(package.as_str().into());
         run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec!["install".into(), package.as_str().into()],
+                args,
             },
         )
         .map(|_| ())
@@ -628,11 +804,16 @@ impl Install for Scoop {
 impl Remove for Scoop {
     type Error = AdapterError;
     fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
+        let mut args = vec!["uninstall".into()];
+        if self.scope == Some(InstallScope::Global) {
+            args.push("--global".into());
+        }
+        args.push(package.as_str().into());
         run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec!["uninstall".into(), package.as_str().into()],
+                args,
             },
         )
         .map(|_| ())
@@ -642,11 +823,16 @@ impl Remove for Scoop {
 impl Update for Scoop {
     type Error = AdapterError;
     fn update(&self, package: &PackageName) -> Result<(), Self::Error> {
+        let mut args = vec!["update".into()];
+        if self.scope == Some(InstallScope::Global) {
+            args.push("--global".into());
+        }
+        args.push(package.as_str().into());
         run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec!["update".into(), package.as_str().into()],
+                args,
             },
         )
         .map(|_| ())
@@ -656,7 +842,7 @@ impl Update for Scoop {
 impl List for Scoop {
     type Error = AdapterError;
     fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
-        ensure_clean_query(query)?;
+        validate_safe_query(query, true)?;
         reject_unknown_options(options)?;
         let mut args = vec!["list".into()];
         if !query.is_empty() {
@@ -680,11 +866,8 @@ impl List for Scoop {
 impl Search for Scoop {
     type Error = AdapterError;
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
-        ensure_clean_query(query)?;
+        validate_safe_query(query, false)?;
         reject_unknown_options(options)?;
-        if query.trim().is_empty() {
-            return Err(AdapterError::InvalidQuery);
-        }
         let stdout = run_checked(
             self.runner.as_ref(),
             &Invocation {
@@ -704,7 +887,9 @@ impl IsInstalled for Scoop {
     type Error = AdapterError;
     fn is_installed(&self, package: &PackageName) -> Result<bool, Self::Error> {
         let pkgs = self.list(package.as_str(), &QueryOptions::default())?;
-        Ok(pkgs.iter().any(|p| p.name == package.as_str()))
+        Ok(pkgs
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(package.as_str())))
     }
 }
 
@@ -719,5 +904,343 @@ impl UpdateSources for Scoop {
             },
         )
         .map(|_| ())
+    }
+}
+
+// --- Flatpak ---
+
+impl Flatpak {
+    fn scope_flag(&self) -> &'static str {
+        match self.scope {
+            Some(InstallScope::Global) => "--system",
+            Some(InstallScope::User) | None => "--user",
+        }
+    }
+}
+
+impl Install for Flatpak {
+    type Error = AdapterError;
+    fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
+        validate_flatpak_app_id(package.as_str())?;
+        run_checked(
+            self.runner.as_ref(),
+            &Invocation {
+                program: self.executable.clone(),
+                args: vec![
+                    "install".into(),
+                    self.scope_flag().into(),
+                    "--noninteractive".into(),
+                    "--".into(),
+                    package.as_str().into(),
+                ],
+            },
+        )
+        .map(|_| ())
+    }
+}
+
+impl Remove for Flatpak {
+    type Error = AdapterError;
+    fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
+        validate_flatpak_app_id(package.as_str())?;
+        run_checked(
+            self.runner.as_ref(),
+            &Invocation {
+                program: self.executable.clone(),
+                args: vec![
+                    "uninstall".into(),
+                    self.scope_flag().into(),
+                    "--noninteractive".into(),
+                    "--".into(),
+                    package.as_str().into(),
+                ],
+            },
+        )
+        .map(|_| ())
+    }
+}
+
+impl Update for Flatpak {
+    type Error = AdapterError;
+    fn update(&self, package: &PackageName) -> Result<(), Self::Error> {
+        validate_flatpak_app_id(package.as_str())?;
+        run_checked(
+            self.runner.as_ref(),
+            &Invocation {
+                program: self.executable.clone(),
+                args: vec![
+                    "update".into(),
+                    self.scope_flag().into(),
+                    "--noninteractive".into(),
+                    "--".into(),
+                    package.as_str().into(),
+                ],
+            },
+        )
+        .map(|_| ())
+    }
+}
+
+impl List for Flatpak {
+    type Error = AdapterError;
+    fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
+        validate_safe_query(query, true)?;
+        reject_unknown_options(options)?;
+        let stdout = run_checked(
+            self.runner.as_ref(),
+            &Invocation {
+                program: self.executable.clone(),
+                args: vec![
+                    "list".into(),
+                    self.scope_flag().into(),
+                    "--app".into(),
+                    "--columns=application,version".into(),
+                ],
+            },
+        )?;
+        Ok(parse_tab_delimited(&stdout, query))
+    }
+}
+
+impl Search for Flatpak {
+    type Error = AdapterError;
+    fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
+        validate_safe_query(query, false)?;
+        reject_unknown_options(options)?;
+        let stdout = run_checked(
+            self.runner.as_ref(),
+            &Invocation {
+                program: self.executable.clone(),
+                args: vec![
+                    "search".into(),
+                    "--columns=application,version".into(),
+                    "--".into(),
+                    query.into(),
+                ],
+            },
+        )?;
+        Ok(parse_tab_delimited(&stdout, query))
+    }
+}
+
+impl IsInstalled for Flatpak {
+    type Error = AdapterError;
+    fn is_installed(&self, package: &PackageName) -> Result<bool, Self::Error> {
+        validate_flatpak_app_id(package.as_str())?;
+        let pkgs = self.list(package.as_str(), &QueryOptions::default())?;
+        Ok(pkgs.iter().any(|p| p.name == package.as_str()))
+    }
+}
+
+impl UpdateSources for Flatpak {
+    type Error = AdapterError;
+    fn update_sources(&self) -> Result<(), Self::Error> {
+        run_checked(
+            self.runner.as_ref(),
+            &Invocation {
+                program: self.executable.clone(),
+                args: vec![
+                    "update".into(),
+                    self.scope_flag().into(),
+                    "--appstream".into(),
+                    "--noninteractive".into(),
+                ],
+            },
+        )
+        .map(|_| ())
+    }
+}
+
+// --- AUR (Read-only RPC v5 search + `pacman -Qm` list + explicit PKGBUILD-safety boundary) ---
+
+/// Injectable HTTPS JSON fetcher for AUR RPC v5 (enables deterministic offline tests).
+pub trait AurRpcTransport: Send + Sync + std::fmt::Debug {
+    /// Performs an HTTPS GET and returns response body UTF-8 text.
+    fn get_json(&self, url: &str) -> Result<String, AdapterError>;
+}
+
+/// Real `ureq` HTTPS client for `aur.archlinux.org`.
+#[derive(Clone, Debug, Default)]
+pub struct UreqAurTransport;
+
+impl AurRpcTransport for UreqAurTransport {
+    fn get_json(&self, url: &str) -> Result<String, AdapterError> {
+        if !url.starts_with("https://aur.archlinux.org/") {
+            return Err(AdapterError::Http("refusing non-AUR HTTPS URL".to_owned()));
+        }
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(20))
+            .redirects(0)
+            .build();
+        let resp = agent
+            .get(url)
+            .call()
+            .map_err(|e| AdapterError::Http(format!("AUR RPC failed: {e}")))?;
+        let mut buf = Vec::new();
+        resp.into_reader()
+            .take(MAX_AUR_JSON_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| AdapterError::Http(format!("AUR RPC read failed: {e}")))?;
+        if buf.len() as u64 > MAX_AUR_JSON_BYTES {
+            return Err(AdapterError::Http(
+                "AUR RPC response exceeded 4 MiB".to_owned(),
+            ));
+        }
+        String::from_utf8(buf).map_err(|_| AdapterError::Http("AUR RPC non-UTF8 JSON".to_owned()))
+    }
+}
+
+/// Arch User Repository (`aur`) read-only RPC v5 + `pacman -Qm` backend.
+///
+/// Automated `install` and `update` are intentionally disabled because AUR
+/// `PKGBUILD` and `.install` files are unreviewed shell scripts.
+#[derive(Clone, Debug)]
+pub struct Aur {
+    pacman_executable: String,
+    runner: Arc<dyn ProcessRunner>,
+    rpc: Arc<dyn AurRpcTransport>,
+}
+
+impl Default for Aur {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Aur {
+    /// Creates an AUR adapter using `pacman` from `PATH` and HTTPS RPC v5.
+    pub fn new() -> Self {
+        Self {
+            pacman_executable: "pacman".to_owned(),
+            runner: Arc::new(SystemRunner::default()),
+            rpc: Arc::new(UreqAurTransport),
+        }
+    }
+
+    /// Creates an AUR adapter with an injectable process runner and RPC transport.
+    pub fn with_backends(
+        pacman_executable: impl Into<String>,
+        runner: Arc<dyn ProcessRunner>,
+        rpc: Arc<dyn AurRpcTransport>,
+    ) -> Self {
+        Self {
+            pacman_executable: pacman_executable.into(),
+            runner,
+            rpc,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct AurRpcResponse {
+    #[serde(default)]
+    results: Vec<AurRpcPackage>,
+}
+
+#[derive(Deserialize)]
+struct AurRpcPackage {
+    #[serde(rename = "Name")]
+    name: String,
+    #[serde(rename = "Version")]
+    version: String,
+    #[serde(rename = "Description", default)]
+    description: Option<String>,
+}
+
+impl Install for Aur {
+    type Error = AdapterError;
+    fn install(&self, _package: &PackageName) -> Result<(), Self::Error> {
+        Err(AdapterError::Unsupported(
+            "AUR automated install is disabled: PKGBUILDs are unreviewed scripts; inspect and build manually",
+        ))
+    }
+}
+
+impl Update for Aur {
+    type Error = AdapterError;
+    fn update(&self, _package: &PackageName) -> Result<(), Self::Error> {
+        Err(AdapterError::Unsupported(
+            "AUR automated upgrade is disabled: PKGBUILDs are unreviewed scripts; inspect and build manually",
+        ))
+    }
+}
+
+impl Remove for Aur {
+    type Error = AdapterError;
+    fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
+        run_checked(
+            self.runner.as_ref(),
+            &Invocation {
+                program: self.pacman_executable.clone(),
+                args: vec![
+                    "-R".into(),
+                    "--noconfirm".into(),
+                    "--".into(),
+                    package.as_str().into(),
+                ],
+            },
+        )
+        .map(|_| ())
+    }
+}
+
+impl List for Aur {
+    type Error = AdapterError;
+    fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
+        validate_safe_query(query, true)?;
+        reject_unknown_options(options)?;
+        let stdout = run_checked(
+            self.runner.as_ref(),
+            &Invocation {
+                program: self.pacman_executable.clone(),
+                args: vec!["-Qm".into()],
+            },
+        )?;
+        Ok(parse_whitespace_table(&stdout, query, &[]))
+    }
+}
+
+impl Search for Aur {
+    type Error = AdapterError;
+    fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
+        validate_safe_query(query, false)?;
+        reject_unknown_options(options)?;
+        let encoded: String = query
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect();
+        let url = format!("https://aur.archlinux.org/rpc/v5/search/{encoded}");
+        let body = self.rpc.get_json(&url)?;
+        let parsed: AurRpcResponse = serde_json::from_str(&body)
+            .map_err(|e| AdapterError::Http(format!("invalid AUR RPC JSON: {e}")))?;
+        Ok(parsed
+            .results
+            .into_iter()
+            .map(|p| {
+                let mut metadata = BTreeMap::new();
+                if let Some(desc) = p.description {
+                    metadata.insert("description".to_owned(), desc);
+                }
+                Package {
+                    name: p.name,
+                    version: p.version,
+                    metadata,
+                }
+            })
+            .collect())
+    }
+}
+
+impl IsInstalled for Aur {
+    type Error = AdapterError;
+    fn is_installed(&self, package: &PackageName) -> Result<bool, Self::Error> {
+        let pkgs = self.list(package.as_str(), &QueryOptions::default())?;
+        Ok(pkgs.iter().any(|p| p.name == package.as_str()))
     }
 }

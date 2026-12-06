@@ -89,3 +89,37 @@ fn installed_package_journal_and_cleanup() {
             .is_empty()
     );
 }
+
+#[test]
+fn migrates_v1_database_to_v2_without_losing_data() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("legacy-v1.sqlite");
+
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        for ddl in [
+            "CREATE TABLE schema_migrations(version INTEGER NOT NULL PRIMARY KEY CHECK(version=1))",
+            "CREATE TABLE sources(driver TEXT NOT NULL,scope TEXT NOT NULL,name TEXT NOT NULL,location TEXT NOT NULL,PRIMARY KEY(driver,scope,name))",
+            "CREATE TABLE pins(driver TEXT NOT NULL,name TEXT NOT NULL,version TEXT NOT NULL,PRIMARY KEY(driver,name))",
+            "CREATE TABLE bundle_plans(digest TEXT NOT NULL PRIMARY KEY,intents BLOB NOT NULL)",
+            "CREATE TABLE installed_packages(id TEXT NOT NULL,scope TEXT NOT NULL,version TEXT NOT NULL,kind TEXT NOT NULL,source TEXT NOT NULL,manifest_sha256 TEXT NOT NULL,installed_at TEXT NOT NULL,PRIMARY KEY(id,scope))",
+            "CREATE TABLE installed_artifacts(id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,package_id TEXT NOT NULL,scope TEXT NOT NULL,seq INTEGER NOT NULL,kind TEXT NOT NULL,path TEXT NOT NULL,sha256 TEXT,metadata_json TEXT NOT NULL)",
+        ] {
+            conn.execute(ddl, []).unwrap();
+        }
+        conn.execute("INSERT INTO schema_migrations(version) VALUES(1)", [])
+            .unwrap();
+        conn.execute("INSERT INTO pins VALUES('apt','git','2.45')", [])
+            .unwrap();
+    }
+
+    let store = StateStore::open(&db).unwrap();
+    let pins = store.pins().unwrap();
+    assert_eq!(pins.len(), 1);
+    assert_eq!(pins[0].name, "git");
+    drop(store);
+
+    // Reopening migrated v2 database succeeds cleanly.
+    let reopened = StateStore::open(&db).unwrap();
+    assert_eq!(reopened.pins().unwrap().len(), 1);
+}

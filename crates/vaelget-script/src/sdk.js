@@ -1,20 +1,45 @@
 import { readTextFile } from "vael:fs";
 
-const rawContext = readTextFile("/vaelget/context.json");
-const parsedContext = JSON.parse(rawContext);
+// Capture primordials before any package script executes to resist prototype pollution.
+const hasOwn = Object.hasOwn;
+const freeze = Object.freeze;
+const createNull = () => Object.create(null);
+const isArray = Array.isArray;
+const jsonStringify = JSON.stringify;
+const jsonParse = JSON.parse;
+const pushArray = Array.prototype.push;
+const mapArray = Array.prototype.map;
 
-export const context = Object.freeze({
+const rawContext = readTextFile("/vaelget/context.json");
+const parsedContext = jsonParse(rawContext);
+
+const frozenVars = createNull();
+if (parsedContext.vars && typeof parsedContext.vars === "object") {
+  for (const key of Object.keys(parsedContext.vars)) {
+    frozenVars[key] = String(parsedContext.vars[key]);
+  }
+}
+
+export const context = freeze({
   packageId: parsedContext.package_id,
   version: parsedContext.version,
   name: parsedContext.name,
   os: parsedContext.os,
   arch: parsedContext.arch,
   scope: parsedContext.scope,
-  stagingFiles: Object.freeze([...(parsedContext.staging_files ?? [])]),
-  vars: Object.freeze({ ...(parsedContext.vars ?? {}) }),
+  stagingFiles: freeze(
+    isArray(parsedContext.staging_files)
+      ? mapArray.call(parsedContext.staging_files, (v) => String(v))
+      : [],
+  ),
+  vars: freeze(frozenVars),
 });
 
 const actions = [];
+
+function own(obj, key) {
+  return obj !== null && typeof obj === "object" && hasOwn(obj, key) ? obj[key] : undefined;
+}
 
 function assertString(value, field) {
   if (typeof value !== "string" || value.length === 0) {
@@ -23,129 +48,297 @@ function assertString(value, field) {
   return value;
 }
 
+function stringList(val) {
+  if (!isArray(val)) return [];
+  return mapArray.call(val, (v) => String(v));
+}
+
+function record(obj) {
+  pushArray.call(actions, freeze(obj));
+}
+
 export function mkdir(root, path) {
-  actions.push({
+  record({
     action: "create_dir",
     root: assertString(root, "root"),
     path: assertString(path, "path"),
   });
 }
 
-export function copyFile(src, root, dest, opts = {}) {
-  actions.push({
+export function copyFile(src, root, dest, opts) {
+  record({
     action: "copy_file",
     src: assertString(src, "src"),
     root: assertString(root, "root"),
     dest: assertString(dest, "dest"),
-    executable: Boolean(opts.executable),
-    overwrite: Boolean(opts.overwrite),
+    executable: Boolean(own(opts, "executable")),
+    overwrite: Boolean(own(opts, "overwrite")),
   });
 }
 
-export function copyDir(src, root, dest, opts = {}) {
-  actions.push({
+export function copyDir(src, root, dest, opts) {
+  record({
     action: "copy_dir",
     src: assertString(src, "src"),
     root: assertString(root, "root"),
     dest: assertString(dest, "dest"),
-    overwrite: Boolean(opts.overwrite),
+    overwrite: Boolean(own(opts, "overwrite")),
   });
 }
 
-export function writeFile(root, dest, content, opts = {}) {
+export function writeFile(root, dest, content, opts) {
   if (typeof content !== "string") {
     throw new TypeError("content must be a string");
   }
-  actions.push({
+  record({
     action: "write_file",
     root: assertString(root, "root"),
     dest: assertString(dest, "dest"),
     content,
-    executable: Boolean(opts.executable),
-    overwrite: Boolean(opts.overwrite),
+    executable: Boolean(own(opts, "executable")),
+    overwrite: Boolean(own(opts, "overwrite")),
   });
 }
 
-export function writeConfig(dest, content, opts = {}) {
+export function writeConfig(dest, content, opts) {
   writeFile("config", dest, content, opts);
 }
 
 export function installBin(src, name) {
-  actions.push({
+  const entry = {
     action: "install_bin",
     src: assertString(src, "src"),
-    ...(name !== undefined && name !== null ? { name: assertString(name, "name") } : {}),
-  });
+  };
+  if (name !== undefined && name !== null) {
+    entry.name = assertString(name, "name");
+  }
+  record(entry);
 }
 
 export function installFont(src, name) {
-  actions.push({
+  const entry = {
     action: "install_font",
     src: assertString(src, "src"),
-    ...(name !== undefined && name !== null ? { name: assertString(name, "name") } : {}),
-  });
+  };
+  if (name !== undefined && name !== null) {
+    entry.name = assertString(name, "name");
+  }
+  record(entry);
 }
 
 export function installIcon(src, name, size) {
-  actions.push({
+  const entry = {
     action: "install_icon",
     src: assertString(src, "src"),
     name: assertString(name, "name"),
-    ...(size !== undefined && size !== null ? { size: assertString(size, "size") } : {}),
-  });
+  };
+  if (size !== undefined && size !== null) {
+    entry.size = assertString(size, "size");
+  }
+  record(entry);
 }
 
 export function installDesktopIcon(opts) {
   if (!opts || typeof opts !== "object") {
     throw new TypeError("installDesktopIcon requires an options object");
   }
-  actions.push({
+  const entry = {
     action: "install_desktop_icon",
-    name: assertString(opts.name, "name"),
-    exec: assertString(opts.exec, "exec"),
-    ...(opts.icon ? { icon: assertString(opts.icon, "icon") } : {}),
-    ...(opts.comment ? { comment: assertString(opts.comment, "comment") } : {}),
-    categories: Array.isArray(opts.categories) ? opts.categories.map(String) : [],
-    terminal: Boolean(opts.terminal),
-  });
+    name: assertString(own(opts, "name"), "name"),
+    exec: assertString(own(opts, "exec"), "exec"),
+    categories: stringList(own(opts, "categories")),
+    terminal: Boolean(own(opts, "terminal")),
+  };
+  const icon = own(opts, "icon");
+  if (icon !== undefined && icon !== null) entry.icon = assertString(icon, "icon");
+  const comment = own(opts, "comment");
+  if (comment !== undefined && comment !== null) entry.comment = assertString(comment, "comment");
+  record(entry);
 }
 
 export function installMenuEntry(opts) {
   if (!opts || typeof opts !== "object") {
     throw new TypeError("installMenuEntry requires an options object");
   }
-  actions.push({
+  const entry = {
     action: "install_menu_entry",
-    name: assertString(opts.name, "name"),
-    exec: assertString(opts.exec, "exec"),
-    ...(opts.icon ? { icon: assertString(opts.icon, "icon") } : {}),
-    ...(opts.comment ? { comment: assertString(opts.comment, "comment") } : {}),
-    categories: Array.isArray(opts.categories) ? opts.categories.map(String) : [],
-    terminal: Boolean(opts.terminal),
-    mime_types: Array.isArray(opts.mimeTypes) ? opts.mimeTypes.map(String) : [],
-  });
+    name: assertString(own(opts, "name"), "name"),
+    exec: assertString(own(opts, "exec"), "exec"),
+    categories: stringList(own(opts, "categories")),
+    terminal: Boolean(own(opts, "terminal")),
+    mime_types: stringList(own(opts, "mimeTypes")),
+  };
+  const icon = own(opts, "icon");
+  if (icon !== undefined && icon !== null) entry.icon = assertString(icon, "icon");
+  const comment = own(opts, "comment");
+  if (comment !== undefined && comment !== null) entry.comment = assertString(comment, "comment");
+  record(entry);
 }
 
 export function registerFileExtension(opts) {
   if (!opts || typeof opts !== "object") {
     throw new TypeError("registerFileExtension requires an options object");
   }
-  actions.push({
+  const entry = {
     action: "register_file_extension",
-    extension: assertString(opts.extension, "extension"),
-    mime_type: assertString(opts.mimeType, "mimeType"),
-    app_name: assertString(opts.appName, "appName"),
-    exec: assertString(opts.exec, "exec"),
-    ...(opts.icon ? { icon: assertString(opts.icon, "icon") } : {}),
-    ...(opts.description ? { description: assertString(opts.description, "description") } : {}),
+    extension: assertString(own(opts, "extension"), "extension"),
+    mime_type: assertString(own(opts, "mimeType"), "mimeType"),
+    app_name: assertString(own(opts, "appName"), "appName"),
+    exec: assertString(own(opts, "exec"), "exec"),
+  };
+  const icon = own(opts, "icon");
+  if (icon !== undefined && icon !== null) entry.icon = assertString(icon, "icon");
+  const description = own(opts, "description");
+  if (description !== undefined && description !== null) {
+    entry.description = assertString(description, "description");
+  }
+  record(entry);
+}
+
+export function extractArchive(opts) {
+  if (!opts || typeof opts !== "object") {
+    throw new TypeError("extractArchive requires an options object");
+  }
+  const strip = own(opts, "stripComponents");
+  const entry = {
+    action: "extract_archive",
+    src: assertString(own(opts, "src"), "src"),
+    format: assertString(own(opts, "format"), "format"),
+    root: assertString(own(opts, "root"), "root"),
+    dest: assertString(own(opts, "dest"), "dest"),
+    strip_components: typeof strip === "number" ? strip : 0,
+    members: stringList(own(opts, "members")),
+    overwrite: Boolean(own(opts, "overwrite")),
+  };
+  const sha = own(opts, "sha256");
+  if (sha !== undefined && sha !== null) entry.sha256 = assertString(sha, "sha256");
+  record(entry);
+}
+
+export function setPermissions(opts) {
+  if (!opts || typeof opts !== "object") {
+    throw new TypeError("setPermissions requires an options object");
+  }
+  const entry = {
+    action: "set_permissions",
+    root: assertString(own(opts, "root"), "root"),
+    path: assertString(own(opts, "path"), "path"),
+    recursive: Boolean(own(opts, "recursive")),
+  };
+  const preset = own(opts, "preset");
+  if (preset !== undefined && preset !== null) entry.preset = assertString(preset, "preset");
+  const unixMode = own(opts, "unixMode");
+  if (typeof unixMode === "number") entry.unix_mode = unixMode;
+  const winAcl = own(opts, "windowsAcl");
+  if (winAcl && typeof winAcl === "object") {
+    const rawGrants = own(winAcl, "grants");
+    const grants = isArray(rawGrants)
+      ? mapArray.call(rawGrants, (g) => ({
+          principal: assertString(own(g, "principal"), "principal"),
+          access: assertString(own(g, "access"), "access"),
+        }))
+      : [];
+    entry.windows_acl = {
+      protected: Boolean(own(winAcl, "protected")),
+      grants,
+    };
+  }
+  record(entry);
+}
+
+export function installService(opts) {
+  if (!opts || typeof opts !== "object") {
+    throw new TypeError("installService requires an options object");
+  }
+  const rawEnv = own(opts, "env");
+  const env = createNull();
+  if (rawEnv && typeof rawEnv === "object") {
+    for (const k of Object.keys(rawEnv)) {
+      env[k] = String(rawEnv[k]);
+    }
+  }
+  const trigger = own(opts, "trigger");
+  if (!trigger || typeof trigger !== "object") {
+    throw new TypeError("installService requires trigger");
+  }
+  const kind = assertString(own(trigger, "kind"), "trigger.kind");
+  let cleanTrigger;
+  if (kind === "always") {
+    cleanTrigger = { kind: "always", keep_alive: Boolean(own(trigger, "keepAlive")) };
+  } else if (kind === "interval") {
+    cleanTrigger = { kind: "interval", seconds: Number(own(trigger, "seconds")) };
+  } else if (kind === "daily") {
+    cleanTrigger = {
+      kind: "daily",
+      hour: Number(own(trigger, "hour")),
+      minute: Number(own(trigger, "minute")),
+    };
+  } else {
+    throw new TypeError(`unsupported service trigger kind: ${kind}`);
+  }
+  const entry = {
+    action: "install_service",
+    name: assertString(own(opts, "name"), "name"),
+    description: assertString(own(opts, "description"), "description"),
+    exec: assertString(own(opts, "exec"), "exec"),
+    args: stringList(own(opts, "args")),
+    env,
+    trigger: cleanTrigger,
+    enable: own(opts, "enable") === undefined ? true : Boolean(own(opts, "enable")),
+    start_now: Boolean(own(opts, "startNow")),
+  };
+  const wd = own(opts, "workingDir");
+  if (wd !== undefined && wd !== null) entry.working_dir = assertString(wd, "workingDir");
+  record(entry);
+}
+
+export function setRegistryValue(opts) {
+  if (!opts || typeof opts !== "object") {
+    throw new TypeError("setRegistryValue requires an options object");
+  }
+  const val = own(opts, "value");
+  if (!val || typeof val !== "object") {
+    throw new TypeError("setRegistryValue requires value");
+  }
+  const valType = assertString(own(val, "type"), "value.type");
+  const rawData = own(val, "data");
+  let cleanVal;
+  if (valType === "string" || valType === "expand_string") {
+    cleanVal = { type: valType, data: String(rawData ?? "") };
+  } else if (valType === "dword" || valType === "qword") {
+    cleanVal = { type: valType, data: Number(rawData) };
+  } else if (valType === "multi_string") {
+    cleanVal = { type: valType, data: stringList(rawData) };
+  } else if (valType === "binary") {
+    cleanVal = {
+      type: valType,
+      data: isArray(rawData) ? mapArray.call(rawData, (n) => Number(n)) : [],
+    };
+  } else {
+    throw new TypeError(`unsupported registry value type: ${valType}`);
+  }
+
+  const name = own(opts, "name");
+  record({
+    action: "set_registry_value",
+    hive: assertString(own(opts, "hive"), "hive"),
+    subkey: assertString(own(opts, "subkey"), "subkey"),
+    name: typeof name === "string" ? name : "",
+    value: cleanVal,
+    overwrite: Boolean(own(opts, "overwrite")),
   });
 }
 
 export function getActions() {
-  return actions.map((entry) => ({ ...entry }));
+  return mapArray.call(actions, (entry) => entry);
 }
 
-export const sdk = Object.freeze({
+export function __serializeActions() {
+  // Clone through null-prototype objects without invoking custom `toJSON` hooks.
+  return jsonStringify(actions);
+}
+
+export const sdk = freeze({
   context,
   mkdir,
   copyFile,
@@ -158,6 +351,10 @@ export const sdk = Object.freeze({
   installDesktopIcon,
   installMenuEntry,
   registerFileExtension,
+  extractArchive,
+  setPermissions,
+  installService,
+  setRegistryValue,
   getActions,
 });
 

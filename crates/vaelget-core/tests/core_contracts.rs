@@ -3,9 +3,10 @@
 use std::io::Write;
 use tempfile::NamedTempFile;
 use vaelget_core::{
-    Checksum, PackageId, PackageTarget, ProviderId, TargetArch, TargetOs, TargetTriple, sha256_hex,
-    validate_extension, validate_filename, validate_mime_type, validate_relative_path,
-    validate_safe_label,
+    Checksum, PackageId, PackageTarget, ProviderId, SourceRef, TargetArch, TargetOs, TargetTriple,
+    is_dangerous_file_extension, sha256_hex, validate_env_key, validate_exec_ref,
+    validate_extension, validate_filename, validate_mime_type, validate_registry_subkey,
+    validate_relative_path, validate_safe_label, validate_service_name,
 };
 
 #[test]
@@ -28,6 +29,36 @@ fn package_id_validation() {
     assert!(PackageId::new("-dash").is_err());
     assert!(PackageId::new("a..b").is_err());
     assert!(PackageId::new("BadCase").is_err());
+    assert!(PackageId::new("con").is_err());
+    assert!(PackageId::new("nul").is_err());
+}
+
+#[test]
+fn validates_exec_refs_services_env_and_registry_subkeys() {
+    assert!(SourceRef::parse("tmp:bin/tool").unwrap().is_tmp());
+    assert!(!SourceRef::parse("bin/tool").unwrap().is_tmp());
+    assert!(SourceRef::parse("tmp:../escape").is_err());
+
+    assert!(validate_exec_ref("hello-vpkg").is_ok());
+    assert!(validate_exec_ref("bin:hello").is_ok());
+    assert!(validate_exec_ref("app:bin/helper").is_ok());
+    assert!(validate_exec_ref("foo\" & calc.exe").is_err());
+    assert!(validate_exec_ref("sh -c id").is_err());
+
+    assert!(validate_service_name("worker-1").is_ok());
+    assert!(validate_service_name("-bad").is_err());
+
+    assert!(validate_env_key("VAELGET_PORT").is_ok());
+    assert!(validate_env_key("LD_PRELOAD").is_err());
+    assert!(validate_env_key("PATH").is_err());
+
+    assert!(validate_registry_subkey(r"Software\NeoTales\Hello").is_ok());
+    assert!(validate_registry_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run").is_err());
+    assert!(validate_registry_subkey(r"Software\Classes\exefile").is_err());
+    assert!(validate_registry_subkey(r"SYSTEM\CurrentControlSet").is_err());
+
+    assert!(is_dangerous_file_extension(".exe"));
+    assert!(!is_dangerous_file_extension(".vhello"));
 }
 
 #[test]

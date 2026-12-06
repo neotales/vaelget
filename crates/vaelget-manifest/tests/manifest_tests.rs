@@ -2,9 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use vaelget_core::{SafeRoot, TargetArch, TargetOs, TargetTriple};
+use vaelget_core::{InstallScope, SafeRoot, TargetArch, TargetOs, TargetTriple};
 use vaelget_manifest::{
-    InstallAction, ManifestFormat, PackageKind, VaelManifest, compile_declarative_actions,
+    InstallAction, ManifestDemands, ManifestFormat, PackageKind, RegistryHive, RegistryValueData,
+    VaelManifest, compile_declarative_actions, validate_action_with_demands,
 };
 
 #[test]
@@ -136,4 +137,39 @@ template = true
             overwrite: false,
         }
     );
+}
+
+#[test]
+fn demands_gate_enforces_tmp_folders_services_and_registry() {
+    let empty_demands = ManifestDemands::default();
+
+    let tmp_action = InstallAction::CopyFile {
+        src: "tmp:bin/tool".into(),
+        root: SafeRoot::Bin,
+        dest: "tool".into(),
+        executable: true,
+        overwrite: false,
+    };
+    assert!(validate_action_with_demands(&tmp_action, InstallScope::User, &empty_demands).is_err());
+
+    let reg_action = InstallAction::SetRegistryValue {
+        hive: RegistryHive::Hkcu,
+        subkey: r"Software\NeoTales\Hello".into(),
+        name: "Version".into(),
+        value: RegistryValueData::String("1.0.0".into()),
+        overwrite: true,
+    };
+    assert!(validate_action_with_demands(&reg_action, InstallScope::User, &empty_demands).is_err());
+
+    let mut reg_demands = ManifestDemands::default();
+    reg_demands
+        .win_registry
+        .push(r"Software\NeoTales\Hello".into());
+    assert!(validate_action_with_demands(&reg_action, InstallScope::User, &reg_demands).is_ok());
+    // Cross-hive HKCU in Global scope must fail closed!
+    assert!(validate_action_with_demands(&reg_action, InstallScope::Global, &reg_demands).is_err());
+
+    // Unknown fields in InstallAction JSON must fail closed.
+    let unknown_field_json = r#"{"action":"create_dir","root":"data","path":"sub","extra":123}"#;
+    assert!(serde_json::from_str::<InstallAction>(unknown_field_json).is_err());
 }

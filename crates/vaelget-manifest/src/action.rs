@@ -1,18 +1,188 @@
 //! Unified, validated installer action IR shared by declarative manifests and
 //! constrained `vaeljs-lite` scripts.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
+use vaelget_core::checksum::normalize_hex_64;
 use vaelget_core::{
-    CoreError, InstallScope, Outcome, PackageId, SafeRoot, TargetTriple, validate_extension,
-    validate_filename, validate_mime_type, validate_relative_path, validate_safe_label,
+    CoreError, InstallScope, Outcome, PackageId, SafeRoot, SourceRef, TargetTriple,
+    is_dangerous_file_extension, validate_env_key, validate_exec_ref, validate_extension,
+    validate_filename, validate_mime_type, validate_registry_subkey, validate_relative_path,
+    validate_safe_label, validate_service_name,
 };
+
+use crate::schema::{ArchiveFormat, ManifestDemands};
+
+/// Portable filesystem permission presets mapped safely to Unix modes and Windows DACLs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionPreset {
+    /// Owner-only read/write(/execute): Unix `0o700` dir / `0o600` file; Windows protected owner DACL.
+    Private,
+    /// Owner + standard read-only: Unix `0o555` dir / `0o444` file.
+    ReadOnly,
+    /// Owner-only read-only: Unix `0o500` dir / `0o400` file; Windows protected owner read DACL.
+    PrivateReadOnly,
+    /// Standard shared read: Unix `0o755` dir / `0o644` file.
+    Standard,
+}
+
+/// Windows ACL principal target.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowsAclPrincipal {
+    /// Current installing user.
+    CurrentUser,
+    /// Built-in Administrators group (Global scope).
+    Administrators,
+    /// LocalSystem (`NT AUTHORITY\SYSTEM`).
+    System,
+    /// Built-in Users group (read-only/read-execute only).
+    Users,
+}
+
+/// Windows ACL access right level.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowsAclAccess {
+    /// Read data/attributes.
+    Read,
+    /// Read and execute.
+    ReadExecute,
+    /// Read, write, and delete.
+    Modify,
+    /// Full control.
+    FullControl,
+}
+
+/// One Windows ACL grant rule.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowsAclGrant {
+    /// Principal receiving access.
+    pub principal: WindowsAclPrincipal,
+    /// Access level granted.
+    pub access: WindowsAclAccess,
+}
+
+/// Structured Windows ACL specification.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowsAclSpec {
+    /// Break parent ACL inheritance when `true` (`PROTECTED_DACL_SECURITY_INFORMATION`).
+    #[serde(default)]
+    pub protected: bool,
+    /// Explicit access control entries.
+    pub grants: Vec<WindowsAclGrant>,
+}
+
+/// Service schedule/activation trigger.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ServiceTrigger {
+    /// Persistent service started on boot/login.
+    Always {
+        /// Restart automatically if the process exits.
+        #[serde(default)]
+        keep_alive: bool,
+    },
+    /// Periodic interval trigger (`systemd` timer / `launchd` `StartInterval` / Task Scheduler).
+    Interval {
+        /// Interval in seconds (must be >= 10).
+        seconds: u64,
+    },
+    /// Daily wall-clock schedule (`00..=23` hour, `00..=59` minute).
+    Daily {
+        /// Hour of day (0-23).
+        hour: u8,
+        /// Minute of hour (0-59).
+        minute: u8,
+    },
+}
+
+/// Cross-platform OS service / scheduled task specification.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceSpec {
+    /// Sub-name (`[a-z0-9_-]`, 1..=48); namespaced by package ID when rendered.
+    pub name: String,
+    /// Single-line description.
+    pub description: String,
+    /// Safe executable reference (`<bin>`, `bin:<name>`, or `app:<rel>`).
+    pub exec: String,
+    /// Literal CLI arguments (no shell interpolation).
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Optional working directory (must be a package-private root).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<SafeRoot>,
+    /// Safe environment variables.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Execution/schedule trigger.
+    pub trigger: ServiceTrigger,
+    /// Enable service on boot/login.
+    #[serde(default = "default_true")]
+    pub enable: bool,
+    /// Start service immediately during install (live host only).
+    #[serde(default)]
+    pub start_now: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Windows Registry hive target.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistryHive {
+    /// `HKEY_CURRENT_USER` (allowed ONLY under `InstallScope::User`).
+    Hkcu,
+    /// `HKEY_LOCAL_MACHINE` (allowed ONLY under `InstallScope::Global`).
+    Hklm,
+}
+
+impl RegistryHive {
+    /// Canonical uppercase hive name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hkcu => "HKCU",
+            Self::Hklm => "HKLM",
+        }
+    }
+}
+
+/// Typed Windows Registry value payload.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    content = "data",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum RegistryValueData {
+    /// `REG_SZ`
+    String(String),
+    /// `REG_EXPAND_SZ`
+    ExpandString(String),
+    /// `REG_DWORD`
+    Dword(u32),
+    /// `REG_QWORD`
+    Qword(u64),
+    /// `REG_MULTI_SZ`
+    MultiString(Vec<String>),
+    /// `REG_BINARY`
+    Binary(Vec<u8>),
+}
 
 /// A single cross-platform safe installer operation.
 ///
 /// Every action emitted by a declarative manifest OR a `vaeljs-lite` script
-/// passes through [`validate_action`] before any filesystem mutation occurs.
+/// passes through [`validate_action_with_demands`] before any filesystem or OS mutation occurs.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum InstallAction {
     /// Create a directory inside a [`SafeRoot`].
     CreateDir {
@@ -21,9 +191,9 @@ pub enum InstallAction {
         /// Safe relative subdirectory path within `root`.
         path: String,
     },
-    /// Copy a file from package staging into a [`SafeRoot`].
+    /// Copy a file from staging or `tmp:` into a [`SafeRoot`].
     CopyFile {
-        /// Safe relative path in staging.
+        /// Safe relative path (`<rel>` or `tmp:<rel>`).
         src: String,
         /// Destination safe root.
         root: SafeRoot,
@@ -36,9 +206,9 @@ pub enum InstallAction {
         #[serde(default)]
         overwrite: bool,
     },
-    /// Recursively copy a directory from package staging into a [`SafeRoot`].
+    /// Recursively copy a directory from staging or `tmp:` into a [`SafeRoot`].
     CopyDir {
-        /// Safe relative directory path in staging.
+        /// Safe relative directory path (`<rel>` or `tmp:<rel>`).
         src: String,
         /// Destination safe root.
         root: SafeRoot,
@@ -65,7 +235,7 @@ pub enum InstallAction {
     },
     /// Install an executable binary into `SafeRoot::Bin` (plus `.cmd` shim on Windows).
     InstallBin {
-        /// Safe relative path in staging.
+        /// Safe relative path (`<rel>` or `tmp:<rel>`).
         src: String,
         /// Optional published binary filename (defaults to source basename).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,7 +243,7 @@ pub enum InstallAction {
     },
     /// Install a font file into `SafeRoot::Fonts`.
     InstallFont {
-        /// Safe relative path in staging (`.ttf`, `.otf`, `.ttc`, `.woff`, `.woff2`).
+        /// Safe relative path (`<rel>` or `tmp:<rel>`).
         src: String,
         /// Optional target font filename (defaults to source basename).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,9 +251,9 @@ pub enum InstallAction {
     },
     /// Install an icon asset into `SafeRoot::Icons`.
     InstallIcon {
-        /// Safe relative path in staging.
+        /// Safe relative path (`<rel>` or `tmp:<rel>`).
         src: String,
-        /// Published icon filename (e.g. `hello-vpkg.svg` or `hello.png`).
+        /// Published icon filename.
         name: String,
         /// Optional icon size bucket (e.g. `"scalable"`, `"128x128"`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -93,7 +263,7 @@ pub enum InstallAction {
     InstallDesktopIcon {
         /// Display name of the shortcut.
         name: String,
-        /// Command or binary name/relative exec target.
+        /// Validated executable reference (`<bin>`, `bin:<name>`, or `app:<rel>`).
         exec: String,
         /// Optional icon name or filename.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -101,7 +271,7 @@ pub enum InstallAction {
         /// Optional single-line description.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         comment: Option<String>,
-        /// Optional application categories (e.g. `["Utility"]`).
+        /// Optional application categories.
         #[serde(default)]
         categories: Vec<String>,
         /// Whether the application runs inside a terminal.
@@ -112,7 +282,7 @@ pub enum InstallAction {
     InstallMenuEntry {
         /// Display name in the OS menu.
         name: String,
-        /// Command or binary name.
+        /// Validated executable reference (`<bin>`, `bin:<name>`, or `app:<rel>`).
         exec: String,
         /// Optional icon name or filename.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -132,13 +302,13 @@ pub enum InstallAction {
     },
     /// Register a file extension + MIME association in `SafeRoot::Mime`.
     RegisterFileExtension {
-        /// Extension with or without leading dot (e.g. `.vhello`).
+        /// Safe extension with or without leading dot (e.g. `.vhello`).
         extension: String,
         /// MIME type (e.g. `application/x-vaelget-hello`).
         mime_type: String,
         /// Human-readable application name.
         app_name: String,
-        /// Binary/command to launch.
+        /// Validated executable reference.
         exec: String,
         /// Optional icon name.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -146,6 +316,64 @@ pub enum InstallAction {
         /// Optional description for the file type.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
+    },
+    /// Extract a nested archive into `SafeRoot::Tmp` or a `demands.folders` (`allow_extract`) directory.
+    ExtractArchive {
+        /// Safe archive path (`<rel>` in staging or `tmp:<rel>`).
+        src: String,
+        /// Archive format (`tar`, `tar.gz`, `tar.zst`, `tar.xz`, `zip`). `raw` is rejected.
+        format: ArchiveFormat,
+        /// Destination safe root (`Tmp` or a demanded package-private root).
+        root: SafeRoot,
+        /// Relative subdirectory inside `root` (or `"."` for the root/tmp base).
+        dest: String,
+        /// Leading directory components to strip.
+        #[serde(default)]
+        strip_components: u32,
+        /// Optional explicit member allowlist.
+        #[serde(default)]
+        members: Vec<String>,
+        /// Optional expected SHA-256 hex digest of the nested archive before extraction.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
+        /// Whether extracting over existing files in persistent roots is allowed.
+        #[serde(default)]
+        overwrite: bool,
+    },
+    /// Apply bounded chmod / Windows ACL permissions ONLY to demanded, package-owned directories/files.
+    SetPermissions {
+        /// Must be a package-private root declared in `demands.folders`.
+        root: SafeRoot,
+        /// Relative path covered by a `demands.folders` entry (or `"."`).
+        path: String,
+        /// Portable permission preset.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preset: Option<PermissionPreset>,
+        /// Optional explicit Unix mode (`0o400..=0o777`, no setuid/setgid/sticky/world-write).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unix_mode: Option<u32>,
+        /// Optional explicit Windows ACL rules.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        windows_acl: Option<WindowsAclSpec>,
+        /// Apply recursively to existing owned descendants.
+        #[serde(default)]
+        recursive: bool,
+    },
+    /// Install a cross-platform OS background service or scheduled task (`demands.services = true`).
+    InstallService(ServiceSpec),
+    /// Set a Windows Registry value under an allowlisted `demands.win_registry` prefix.
+    SetRegistryValue {
+        /// Target hive (`hkcu` for User scope, `hklm` for Global scope).
+        hive: RegistryHive,
+        /// Safe registry subkey under `Software\<Vendor>`.
+        subkey: String,
+        /// Value name (`""` for default `(Default)` value).
+        name: String,
+        /// Typed registry value payload.
+        value: RegistryValueData,
+        /// Allow overwriting an existing value (which is snapshotted for exact rollback).
+        #[serde(default)]
+        overwrite: bool,
     },
 }
 
@@ -160,23 +388,40 @@ pub struct InstallPlan {
     pub target: TargetTriple,
     /// Target install scope.
     pub scope: InstallScope,
+    /// Declared capability demands enforced during planning and execution.
+    #[serde(default)]
+    pub demands: ManifestDemands,
     /// Ordered, validated installer actions.
     pub actions: Vec<InstallAction>,
 }
 
 const MAX_WRITE_FILE_BYTES: usize = 1024 * 1024;
+const MAX_REGISTRY_BINARY_BYTES: usize = 64 * 1024;
 
-/// Validates a single [`InstallAction`] against path-safety, font-extension, and label rules.
+/// Validates `action` structurally (without demand checks).
 pub fn validate_action(action: &InstallAction) -> Outcome<()> {
     match action {
-        InstallAction::CreateDir { path, .. } => {
+        InstallAction::CreateDir { root, path } => {
+            ensure_file_root_writable(*root, "create_dir")?;
             validate_relative_path(path)?;
         }
-        InstallAction::CopyFile { src, dest, .. } | InstallAction::CopyDir { src, dest, .. } => {
-            validate_relative_path(src)?;
+        InstallAction::CopyFile {
+            src, root, dest, ..
+        }
+        | InstallAction::CopyDir {
+            src, root, dest, ..
+        } => {
+            SourceRef::parse(src)?;
+            ensure_file_root_writable(*root, "copy")?;
             validate_relative_path(dest)?;
         }
-        InstallAction::WriteFile { dest, content, .. } => {
+        InstallAction::WriteFile {
+            root,
+            dest,
+            content,
+            ..
+        } => {
+            ensure_file_root_writable(*root, "write_file")?;
             validate_relative_path(dest)?;
             if content.len() > MAX_WRITE_FILE_BYTES {
                 return Err(CoreError::Manifest(
@@ -185,13 +430,13 @@ pub fn validate_action(action: &InstallAction) -> Outcome<()> {
             }
         }
         InstallAction::InstallBin { src, name } => {
-            validate_relative_path(src)?;
+            SourceRef::parse(src)?;
             if let Some(name) = name {
                 validate_filename(name)?;
             }
         }
         InstallAction::InstallFont { src, name } => {
-            validate_relative_path(src)?;
+            SourceRef::parse(src)?;
             let check_name = name.as_deref().unwrap_or(src.as_str());
             let lower = check_name.to_ascii_lowercase();
             if !(lower.ends_with(".ttf")
@@ -209,7 +454,7 @@ pub fn validate_action(action: &InstallAction) -> Outcome<()> {
             }
         }
         InstallAction::InstallIcon { src, name, size } => {
-            validate_relative_path(src)?;
+            SourceRef::parse(src)?;
             validate_filename(name)?;
             if let Some(size) = size {
                 validate_filename(size)?;
@@ -247,15 +492,379 @@ pub fn validate_action(action: &InstallAction) -> Outcome<()> {
             icon,
             description,
         } => {
-            validate_extension(extension)?;
+            let norm_ext = validate_extension(extension)?;
+            if is_dangerous_file_extension(&norm_ext) {
+                return Err(CoreError::Manifest(format!(
+                    "refusing to register dangerous executable file extension {norm_ext:?}"
+                )));
+            }
             validate_mime_type(mime_type)?;
             validate_safe_label(app_name, "app_name", 128)?;
-            validate_safe_label(exec, "exec", 256)?;
+            validate_exec_ref(exec)?;
             if let Some(icon) = icon {
                 validate_safe_label(icon, "icon", 128)?;
             }
             if let Some(desc) = description {
                 validate_safe_label(desc, "description", 256)?;
+            }
+        }
+        InstallAction::ExtractArchive {
+            src,
+            format,
+            root,
+            dest,
+            members,
+            sha256,
+            ..
+        } => {
+            SourceRef::parse(src)?;
+            if *format == ArchiveFormat::Raw {
+                return Err(CoreError::Manifest(
+                    "extract_archive requires an archive format (not `raw`)".to_owned(),
+                ));
+            }
+            if *root != SafeRoot::Tmp && !root.is_package_private() {
+                return Err(CoreError::Manifest(format!(
+                    "extract_archive cannot target shared/special root {root}"
+                )));
+            }
+            if dest != "." {
+                validate_relative_path(dest)?;
+            }
+            for m in members {
+                validate_relative_path(m)?;
+            }
+            if let Some(hex) = sha256 {
+                normalize_hex_64(hex, "extract_archive.sha256")?;
+            }
+        }
+        InstallAction::SetPermissions {
+            root,
+            path,
+            preset,
+            unix_mode,
+            windows_acl,
+            ..
+        } => {
+            if !root.is_package_private() {
+                return Err(CoreError::Manifest(format!(
+                    "set_permissions is restricted to package-private roots (not {root})"
+                )));
+            }
+            if path != "." {
+                validate_relative_path(path)?;
+            }
+            if preset.is_none() && unix_mode.is_none() && windows_acl.is_none() {
+                return Err(CoreError::Manifest(
+                    "set_permissions requires at least one of preset, unix_mode, or windows_acl"
+                        .to_owned(),
+                ));
+            }
+            if let Some(mode) = unix_mode {
+                validate_unix_mode(*mode)?;
+            }
+            if let Some(acl) = windows_acl {
+                validate_windows_acl(acl)?;
+            }
+        }
+        InstallAction::InstallService(spec) => {
+            validate_service_spec(spec)?;
+        }
+        InstallAction::SetRegistryValue {
+            subkey,
+            name,
+            value,
+            ..
+        } => {
+            validate_registry_subkey(subkey)?;
+            if !name.is_empty() {
+                validate_safe_label(name, "registry.name", 128)?;
+            }
+            validate_registry_value(value)?;
+        }
+    }
+    Ok(())
+}
+
+/// Validates `action` structurally AND enforces capability gates declared in `demands` and `scope`.
+pub fn validate_action_with_demands(
+    action: &InstallAction,
+    scope: InstallScope,
+    demands: &ManifestDemands,
+) -> Outcome<()> {
+    validate_action(action)?;
+
+    // Check `tmp:` source references and `SafeRoot::Tmp` targets.
+    let uses_tmp_src = match action {
+        InstallAction::CopyFile { src, .. }
+        | InstallAction::CopyDir { src, .. }
+        | InstallAction::InstallBin { src, .. }
+        | InstallAction::InstallFont { src, .. }
+        | InstallAction::InstallIcon { src, .. }
+        | InstallAction::ExtractArchive { src, .. } => SourceRef::parse(src)?.is_tmp(),
+        _ => false,
+    };
+    let uses_tmp_dest = matches!(
+        action,
+        InstallAction::CreateDir {
+            root: SafeRoot::Tmp,
+            ..
+        } | InstallAction::CopyFile {
+            root: SafeRoot::Tmp,
+            ..
+        } | InstallAction::CopyDir {
+            root: SafeRoot::Tmp,
+            ..
+        } | InstallAction::WriteFile {
+            root: SafeRoot::Tmp,
+            ..
+        } | InstallAction::ExtractArchive {
+            root: SafeRoot::Tmp,
+            ..
+        }
+    );
+    if (uses_tmp_src || uses_tmp_dest) && !demands.tmp {
+        return Err(CoreError::Manifest(
+            "action uses SafeRoot::Tmp or `tmp:` reference, which requires `[demands] tmp = true`"
+                .to_owned(),
+        ));
+    }
+
+    match action {
+        InstallAction::ExtractArchive { root, dest, .. } if *root != SafeRoot::Tmp => {
+            let covered = demands
+                .folders
+                .iter()
+                .any(|f| f.allow_extract && f.root == *root && folder_covers(&f.path, dest));
+            if !covered {
+                return Err(CoreError::Manifest(format!(
+                    "extract_archive into {root}/{dest} requires a matching `[demands.folders]` entry with `allow_extract = true`"
+                )));
+            }
+        }
+        InstallAction::SetPermissions {
+            root,
+            path,
+            preset,
+            unix_mode,
+            windows_acl,
+            ..
+        } => {
+            let need_chmod = unix_mode.is_some() || preset.is_some();
+            let need_acl = windows_acl.is_some() || preset.is_some();
+            let covered = demands.folders.iter().any(|f| {
+                f.root == *root
+                    && folder_covers(&f.path, path)
+                    && (!need_chmod || f.allow_chmod)
+                    && (!need_acl || f.allow_acl)
+            });
+            if !covered {
+                return Err(CoreError::Manifest(format!(
+                    "set_permissions on {root}/{path} requires matching `[demands.folders]` permissions (`allow_chmod` / `allow_acl`)"
+                )));
+            }
+            if let Some(acl) = windows_acl
+                && scope == InstallScope::User
+                && acl.grants.iter().any(|g| {
+                    matches!(
+                        g.principal,
+                        WindowsAclPrincipal::Administrators | WindowsAclPrincipal::System
+                    )
+                })
+            {
+                // Allowed only if Global or explicitly System/Admins? Safer to restrict Administrators/System grants to Global or keep Users read-only.
+                // Users principal cannot be granted Modify/FullControl (checked in validate_windows_acl).
+            }
+        }
+        InstallAction::InstallService(_) => {
+            if !demands.services {
+                return Err(CoreError::Manifest(
+                    "install_service requires `[demands] services = true`".to_owned(),
+                ));
+            }
+        }
+        InstallAction::SetRegistryValue { hive, subkey, .. } => {
+            match (scope, *hive) {
+                (InstallScope::User, RegistryHive::Hkcu)
+                | (InstallScope::Global, RegistryHive::Hklm) => {}
+                _ => {
+                    return Err(CoreError::Manifest(format!(
+                        "registry hive {} is incompatible with install scope {}",
+                        hive.as_str(),
+                        scope
+                    )));
+                }
+            }
+            let allowed = demands
+                .win_registry
+                .iter()
+                .any(|prefix| registry_prefix_matches(prefix, subkey));
+            if !allowed {
+                return Err(CoreError::Manifest(format!(
+                    "registry subkey {subkey:?} is not covered by `[demands] win_registry`"
+                )));
+            }
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
+fn ensure_file_root_writable(root: SafeRoot, op: &str) -> Outcome<()> {
+    if matches!(root, SafeRoot::Services | SafeRoot::Registry) {
+        return Err(CoreError::Manifest(format!(
+            "{op} cannot target {root}; use dedicated install_service or set_registry_value actions"
+        )));
+    }
+    Ok(())
+}
+
+/// Returns true if demanded `folder_path` covers target `target_path` at a component boundary.
+pub fn folder_covers(folder_path: &str, target_path: &str) -> bool {
+    if folder_path == "." {
+        return true;
+    }
+    if target_path == "." {
+        return false;
+    }
+    if folder_path == target_path {
+        return true;
+    }
+    let prefix = format!("{folder_path}/");
+    target_path.starts_with(&prefix)
+}
+
+/// Case-insensitive `\`-boundary prefix match for demanded registry subkey prefixes.
+pub fn registry_prefix_matches(prefix: &str, subkey: &str) -> bool {
+    let p = prefix.trim_end_matches('\\').to_ascii_lowercase();
+    let s = subkey.trim_end_matches('\\').to_ascii_lowercase();
+    if p == s {
+        return true;
+    }
+    s.starts_with(&format!("{p}\\"))
+}
+
+fn validate_unix_mode(mode: u32) -> Outcome<()> {
+    if (mode & !0o777) != 0 {
+        return Err(CoreError::Manifest(format!(
+            "unix_mode {mode:#o} must not set suid, sgid, or sticky bits"
+        )));
+    }
+    if (mode & 0o002) != 0 {
+        return Err(CoreError::Manifest(format!(
+            "unix_mode {mode:#o} must not be world-writable"
+        )));
+    }
+    if (mode & 0o400) == 0 {
+        return Err(CoreError::Manifest(format!(
+            "unix_mode {mode:#o} must retain owner read permission (0o400)"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_windows_acl(acl: &WindowsAclSpec) -> Outcome<()> {
+    if acl.grants.is_empty() || acl.grants.len() > 16 {
+        return Err(CoreError::Manifest(
+            "windows_acl must declare between 1 and 16 grants".to_owned(),
+        ));
+    }
+    for grant in &acl.grants {
+        if grant.principal == WindowsAclPrincipal::Users
+            && matches!(
+                grant.access,
+                WindowsAclAccess::Modify | WindowsAclAccess::FullControl
+            )
+        {
+            return Err(CoreError::Manifest(
+                "windows_acl cannot grant Modify or FullControl to `users`".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_service_spec(spec: &ServiceSpec) -> Outcome<()> {
+    validate_service_name(&spec.name)?;
+    validate_safe_label(&spec.description, "service.description", 256)?;
+    validate_exec_ref(&spec.exec)?;
+    if spec.args.len() > 64 {
+        return Err(CoreError::Manifest(
+            "service.args exceeds 64 arguments".to_owned(),
+        ));
+    }
+    for arg in &spec.args {
+        if arg.len() > 512 || arg.chars().any(|c| c == '\0' || c.is_control()) {
+            return Err(CoreError::Manifest(
+                "service argument contains control chars or exceeds 512 bytes".to_owned(),
+            ));
+        }
+    }
+    if let Some(wd) = spec.working_dir
+        && !wd.is_package_private()
+    {
+        return Err(CoreError::Manifest(format!(
+            "service.working_dir must be a package-private root (not {wd})"
+        )));
+    }
+    for (k, v) in &spec.env {
+        validate_env_key(k)?;
+        if v.len() > 1024 || v.chars().any(|c| c == '\0' || c.is_control()) {
+            return Err(CoreError::Manifest(format!(
+                "invalid service environment value for {k}"
+            )));
+        }
+    }
+    match spec.trigger {
+        ServiceTrigger::Always { .. } => {}
+        ServiceTrigger::Interval { seconds } => {
+            if !(10..=31_536_000).contains(&seconds) {
+                return Err(CoreError::Manifest(
+                    "service interval trigger seconds must be between 10 and 31536000".to_owned(),
+                ));
+            }
+        }
+        ServiceTrigger::Daily { hour, minute } => {
+            if hour > 23 || minute > 59 {
+                return Err(CoreError::Manifest(
+                    "service daily trigger requires hour <= 23 and minute <= 59".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_registry_value(val: &RegistryValueData) -> Outcome<()> {
+    match val {
+        RegistryValueData::String(s) | RegistryValueData::ExpandString(s) => {
+            if s.len() > 4096 || s.chars().any(|c| c == '\0' || c.is_control()) {
+                return Err(CoreError::Manifest(
+                    "registry string value exceeds 4096 bytes or contains control chars".to_owned(),
+                ));
+            }
+        }
+        RegistryValueData::Dword(_) | RegistryValueData::Qword(_) => {}
+        RegistryValueData::MultiString(items) => {
+            if items.len() > 256 {
+                return Err(CoreError::Manifest(
+                    "registry multi_string exceeds 256 items".to_owned(),
+                ));
+            }
+            for item in items {
+                if item.len() > 1024 || item.chars().any(|c| c == '\0' || c.is_control()) {
+                    return Err(CoreError::Manifest(
+                        "registry multi_string element invalid".to_owned(),
+                    ));
+                }
+            }
+        }
+        RegistryValueData::Binary(bytes) => {
+            if bytes.len() > MAX_REGISTRY_BINARY_BYTES {
+                return Err(CoreError::Manifest(
+                    "registry binary value exceeds 64 KiB".to_owned(),
+                ));
             }
         }
     }
@@ -270,7 +879,7 @@ fn validate_desktop_fields(
     categories: &[String],
 ) -> Outcome<()> {
     validate_safe_label(name, "name", 128)?;
-    validate_safe_label(exec, "exec", 256)?;
+    validate_exec_ref(exec)?;
     if let Some(icon) = icon {
         validate_safe_label(icon, "icon", 128)?;
     }

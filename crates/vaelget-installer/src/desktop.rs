@@ -1,5 +1,5 @@
 //! Cross-platform desktop shortcut, OS menu entry, and file-extension
-//! registration renderers.
+//! registration renderers with strict escaping.
 
 use vaelget_core::TargetOs;
 
@@ -12,7 +12,7 @@ pub struct LauncherEntry<'a> {
     pub package_id: &'a str,
     /// Display name.
     pub name: &'a str,
-    /// Executable command or binary name.
+    /// Validated executable reference (`<bin>`, `bin:<name>`, or `app:<rel>`).
     pub exec: &'a str,
     /// Optional icon name.
     pub icon: Option<&'a str>,
@@ -39,7 +39,7 @@ pub struct FileExtensionEntry<'a> {
     pub mime_type: &'a str,
     /// Human-readable application name.
     pub app_name: &'a str,
-    /// Binary or command to invoke.
+    /// Validated executable reference.
     pub exec: &'a str,
     /// Optional icon name.
     pub icon: Option<&'a str>,
@@ -47,11 +47,14 @@ pub struct FileExtensionEntry<'a> {
     pub description: Option<&'a str>,
 }
 
-/// Renders a cross-platform desktop shortcut / OS menu entry artifact.
-///
-/// Returns `(relative_filename, content_bytes, executable)`.
-pub fn render_launcher_entry(entry: &LauncherEntry<'_>) -> (String, Vec<u8>, bool) {
+/// Rendered launcher files `(relative_path, content_bytes, executable)`.
+pub fn render_launcher_files(entry: &LauncherEntry<'_>) -> Vec<(String, Vec<u8>, bool)> {
     let slug = slugify(entry.name);
+    let exec_target = entry
+        .exec
+        .strip_prefix("bin:")
+        .or_else(|| entry.exec.strip_prefix("app:"))
+        .unwrap_or(entry.exec);
     match entry.os {
         TargetOs::Linux | TargetOs::Any => {
             let mut out = String::new();
@@ -59,7 +62,7 @@ pub fn render_launcher_entry(entry: &LauncherEntry<'_>) -> (String, Vec<u8>, boo
             out.push_str("Type=Application\n");
             out.push_str("Version=1.0\n");
             out.push_str(&format!("Name={}\n", entry.name));
-            out.push_str(&format!("Exec={}\n", entry.exec));
+            out.push_str(&format!("Exec={exec_target}\n"));
             if let Some(icon) = entry.icon {
                 out.push_str(&format!("Icon={icon}\n"));
             }
@@ -76,11 +79,11 @@ pub fn render_launcher_entry(entry: &LauncherEntry<'_>) -> (String, Vec<u8>, boo
             if !entry.mime_types.is_empty() {
                 out.push_str(&format!("MimeType={};\n", entry.mime_types.join(";")));
             }
-            (
+            vec![(
                 format!("{}-{slug}.desktop", entry.package_id),
                 out.into_bytes(),
                 false,
-            )
+            )]
         }
         TargetOs::Macos => {
             let plist = format!(
@@ -93,7 +96,7 @@ pub fn render_launcher_entry(entry: &LauncherEntry<'_>) -> (String, Vec<u8>, boo
   <key>CFBundleIdentifier</key>
   <string>org.vaelget.{package_id}.{slug}</string>
   <key>CFBundleExecutable</key>
-  <string>{exec}</string>
+  <string>{slug}</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
 </dict>
@@ -101,21 +104,32 @@ pub fn render_launcher_entry(entry: &LauncherEntry<'_>) -> (String, Vec<u8>, boo
 "#,
                 package_id = entry.package_id,
                 name = xml_escape(entry.name),
-                exec = xml_escape(entry.exec),
             );
-            (
-                format!("{}-{slug}.app/Contents/Info.plist", entry.package_id),
-                plist.into_bytes(),
-                false,
-            )
+            let launcher = format!(
+                "#!/bin/sh\nexec \"{}\" \"$@\"\n",
+                exec_target.replace('"', "")
+            );
+            vec![
+                (
+                    format!("{}-{slug}.app/Contents/Info.plist", entry.package_id),
+                    plist.into_bytes(),
+                    false,
+                ),
+                (
+                    format!("{}-{slug}.app/Contents/MacOS/{slug}", entry.package_id),
+                    launcher.into_bytes(),
+                    true,
+                ),
+            ]
         }
         TargetOs::Windows => {
-            let cmd = format!("@echo off\r\nstart \"\" \"{}\" %*\r\n", entry.exec);
-            (
+            let escaped = escape_cmd_literal(exec_target);
+            let cmd = format!("@echo off\r\nstart \"\" \"{escaped}\" %*\r\n");
+            vec![(
                 format!("{}-{slug}.cmd", entry.package_id),
                 cmd.into_bytes(),
                 false,
-            )
+            )]
         }
     }
 }
@@ -126,6 +140,12 @@ pub fn render_launcher_entry(entry: &LauncherEntry<'_>) -> (String, Vec<u8>, boo
 pub fn render_file_extension(entry: &FileExtensionEntry<'_>) -> (String, Vec<u8>) {
     let ext_no_dot = entry.extension.strip_prefix('.').unwrap_or(entry.extension);
     let desc = entry.description.unwrap_or(entry.app_name);
+    let exec_target = entry
+        .exec
+        .strip_prefix("bin:")
+        .or_else(|| entry.exec.strip_prefix("app:"))
+        .unwrap_or(entry.exec);
+
     match entry.os {
         TargetOs::Linux | TargetOs::Any => {
             let icon_tag = entry
@@ -192,11 +212,12 @@ pub fn render_file_extension(entry: &FileExtensionEntry<'_>) -> (String, Vec<u8>
                  @=\"{prog_id}\"\r\n\
                  \"Content Type\"=\"{mime_type}\"\r\n\r\n\
                  [HKEY_CURRENT_USER\\Software\\Classes\\{prog_id}]\r\n\
-                 @=\"{desc}\"\r\n\r\n\
+                 @=\"{desc_esc}\"\r\n\r\n\
                  [HKEY_CURRENT_USER\\Software\\Classes\\{prog_id}\\shell\\open\\command]\r\n\
-                 @=\"\\\"{exec}\\\" \\\"%1\\\"\"\r\n",
-                mime_type = entry.mime_type,
-                exec = entry.exec,
+                 @=\"\\\"{exec_esc}\\\" \\\"%1\\\"\"\r\n",
+                mime_type = escape_reg_string(entry.mime_type),
+                desc_esc = escape_reg_string(desc),
+                exec_esc = escape_reg_string(exec_target),
             );
             (
                 format!("{}-{ext_no_dot}.reg", entry.package_id),
@@ -221,6 +242,14 @@ fn slugify(input: &str) -> String {
     } else {
         trimmed.to_owned()
     }
+}
+
+fn escape_cmd_literal(input: &str) -> String {
+    input.replace('%', "%%").replace('"', "")
+}
+
+fn escape_reg_string(input: &str) -> String {
+    input.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn xml_escape(input: &str) -> String {

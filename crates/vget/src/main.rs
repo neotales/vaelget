@@ -10,16 +10,19 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use tempfile::tempdir;
 use vaelget_config::{PlatformEnvBases, PlatformRoots};
-use vaelget_core::{CoreError, InstallScope, Outcome, PackageId, TargetTriple, sha256_hex};
-use vaelget_installer::download::fetch_and_extract_external;
+use vaelget_core::{
+    CoreError, InstallScope, Outcome, PackageId, TargetOs, TargetTriple, sha256_hex,
+};
+use vaelget_installer::download::{download_to_path, fetch_and_extract_external};
 use vaelget_installer::{InstallOptions, execute_plan, uninstall_package, verify_package};
 use vaelget_manifest::{
     InstallAction, InstallPlan, PackageKind, VaelManifest, compile_declarative_actions,
+    validate_action_with_demands,
 };
 use vaelget_registry::{
     RegistryClient, ResolvedArtifact, init_registry, publish_manifest, publish_vpkg,
 };
-use vaelget_script::{ScriptContext, ScriptOptions, run_install_script};
+use vaelget_script::{ScriptContext, ScriptOptions, run_install_script_with_demands};
 use vaelget_state::StateStore;
 use vaelget_vpkg::{inspect, pack, verify_and_extract};
 
@@ -244,11 +247,15 @@ fn run(cli: Cli) -> Outcome<()> {
                 );
             } else {
                 println!(
-                    "{} {} ({:?})\narchive sha256: {}\nentries ({}):",
+                    "{} {} ({:?})\narchive sha256: {}\ndemands: tmp={}, services={}, folders={}, win_registry={}\nentries ({}):",
                     info.manifest.package.id,
                     info.manifest.package.version,
                     info.manifest.package.kind,
                     info.archive_sha256,
+                    info.manifest.demands.tmp,
+                    info.manifest.demands.services,
+                    info.manifest.demands.folders.len(),
+                    info.manifest.demands.win_registry.len(),
                     info.entries.len()
                 );
                 for e in &info.entries {
@@ -293,11 +300,15 @@ fn run(cli: Cli) -> Outcome<()> {
                 );
             } else {
                 println!(
-                    "plan for {} {} ({}): {} actions",
+                    "plan for {} {} ({}): {} actions (demands: tmp={}, services={}, folders={}, win_registry={})",
                     compiled.plan.package_id,
                     compiled.plan.version,
                     compiled.plan.target,
-                    compiled.plan.actions.len()
+                    compiled.plan.actions.len(),
+                    compiled.plan.demands.tmp,
+                    compiled.plan.demands.services,
+                    compiled.plan.demands.folders.len(),
+                    compiled.plan.demands.win_registry.len(),
                 );
                 for (i, act) in compiled.plan.actions.iter().enumerate() {
                     println!("  {}. {:?}", i + 1, act);
@@ -306,6 +317,13 @@ fn run(cli: Cli) -> Outcome<()> {
             Ok(())
         }
         Commands::Install { target: tgt } => {
+            if cli.root.is_none() && target.os != TargetOs::current() && !cli.dry_run {
+                return Err(CoreError::Installer(format!(
+                    "refusing cross-OS install for {} on host {} without `--root <sandbox>`",
+                    target.os,
+                    TargetOs::current()
+                )));
+            }
             let staging = tempdir()?;
             let compiled = prepare_target(
                 tgt,
@@ -358,6 +376,8 @@ fn run(cli: Cli) -> Outcome<()> {
                     source_label: compiled.source_label,
                     manifest_sha256: compiled.manifest_sha256,
                     force_overwrite: cli.force,
+                    sandboxed: cli.root.is_some(),
+                    demands: compiled.plan.demands.clone(),
                 },
             )?;
             if cli.json {
@@ -608,13 +628,26 @@ fn prepare_target(
     match resolved {
         ResolvedArtifact::Vpkg {
             location, sha256, ..
-        } => compile_from_vpkg(
-            Path::new(&location),
-            Some(&sha256),
-            scope,
-            target,
-            staging_dir,
-        ),
+        } => {
+            if location.starts_with("https://") || location.starts_with("file://") {
+                let downloaded = staging_dir.join(".downloaded.vpkg");
+                download_to_path(&location, &downloaded, allow_file_urls)?;
+                compile_from_vpkg(&downloaded, Some(&sha256), scope, target, staging_dir)
+            } else {
+                compile_from_vpkg(
+                    Path::new(&location),
+                    Some(&sha256),
+                    scope,
+                    target,
+                    staging_dir,
+                )
+            }
+        }
+        ResolvedArtifact::VpkgUrl { url, sha256, .. } => {
+            let downloaded = staging_dir.join(".downloaded.vpkg");
+            download_to_path(&url, &downloaded, allow_file_urls)?;
+            compile_from_vpkg(&downloaded, Some(&sha256), scope, target, staging_dir)
+        }
         ResolvedArtifact::External {
             manifest, source, ..
         } => {
@@ -626,6 +659,7 @@ fn prepare_target(
                     version: manifest.package.version,
                     target: target.clone(),
                     scope,
+                    demands: manifest.demands,
                     actions,
                 },
                 package_kind: "external".to_owned(),
@@ -636,9 +670,6 @@ fn prepare_target(
         ResolvedArtifact::Ospm { ospm, .. } => Err(CoreError::Registry(format!(
             "package {} resolves to OS package manager {}:{} — run `vpm install {}:{}`",
             pkg_id, ospm.provider, ospm.package, ospm.provider, ospm.package
-        ))),
-        ResolvedArtifact::VpkgUrl { url, sha256, .. } => Err(CoreError::Registry(format!(
-            "direct remote .vpkg URL ({url}, sha256={sha256}) should be downloaded and passed to `vget install <file.vpkg>`"
         ))),
     }
 }
@@ -665,6 +696,7 @@ fn compile_from_vpkg(
             version: unpacked.manifest.package.version,
             target: target.clone(),
             scope,
+            demands: unpacked.manifest.demands,
             actions,
         },
         package_kind: "package".to_owned(),
@@ -706,7 +738,11 @@ fn compile_from_manifest(
             let p1 = manifest_dir.join(rel);
             let p2 = manifest_dir.join("scripts").join(rel);
             let chosen = if p1.is_file() { p1 } else { p2 };
-            Some((rel.clone(), fs::read(chosen)?))
+            let norm_rel = rel
+                .strip_prefix("scripts/")
+                .unwrap_or(rel.as_str())
+                .to_owned();
+            Some((norm_rel, fs::read(chosen)?))
         }
         None => None,
     };
@@ -726,6 +762,7 @@ fn compile_from_manifest(
             version: manifest.package.version.clone(),
             target: target.clone(),
             scope,
+            demands: manifest.demands.clone(),
             actions,
         },
         package_kind: manifest.package.kind.as_str().to_owned(),
@@ -765,14 +802,20 @@ fn compile_actions(
             staging_files: staging_files.to_vec(),
             vars,
         };
-        let out = run_install_script(
+        let out = run_install_script_with_demands(
             script_rel,
             script_bytes,
             script_modules,
             &ctx,
             &ScriptOptions::default(),
+            scope,
+            &manifest.demands,
         )?;
         actions.extend(out.actions);
+    }
+
+    for action in &actions {
+        validate_action_with_demands(action, scope, &manifest.demands)?;
     }
 
     Ok(actions)
@@ -821,20 +864,42 @@ fn resolve_state_db_path(
     if let Some(root) = sandbox_root {
         return Ok(root.join(scope.as_str()).join("state.sqlite"));
     }
-    let base = bases
-        .xdg_data_home
-        .clone()
-        .or_else(|| bases.home.as_ref().map(|h| h.join(".local/share")))
-        .or_else(|| bases.local_app_data.clone())
-        .ok_or_else(|| {
-            CoreError::Installer(
-                "cannot determine state directory; pass --root <dir> explicitly".to_owned(),
-            )
-        })?;
-    Ok(base
-        .join("vaelget")
-        .join(scope.as_str())
-        .join("state.sqlite"))
+    match (TargetOs::current(), scope) {
+        (TargetOs::Linux | TargetOs::Any, InstallScope::Global) => {
+            Ok(PathBuf::from("/var/lib/vaelget/state.sqlite"))
+        }
+        (TargetOs::Macos, InstallScope::Global) => Ok(PathBuf::from(
+            "/Library/Application Support/vaelget/state.sqlite",
+        )),
+        (TargetOs::Windows, InstallScope::Global) => {
+            let prog = bases.program_data.as_ref().ok_or_else(|| {
+                CoreError::Installer(
+                    "PROGRAMDATA missing for global state db; pass --root <dir>".to_owned(),
+                )
+            })?;
+            Ok(prog.join("Vaelget/state.sqlite"))
+        }
+        (TargetOs::Windows, InstallScope::User) => {
+            let local = bases.local_app_data.as_ref().ok_or_else(|| {
+                CoreError::Installer(
+                    "LOCALAPPDATA missing for user state db; pass --root <dir>".to_owned(),
+                )
+            })?;
+            Ok(local.join("Vaelget/user/state.sqlite"))
+        }
+        (_, InstallScope::User) => {
+            let base = bases
+                .xdg_data_home
+                .clone()
+                .or_else(|| bases.home.as_ref().map(|h| h.join(".local/share")))
+                .ok_or_else(|| {
+                    CoreError::Installer(
+                        "cannot determine user state directory; pass --root <dir>".to_owned(),
+                    )
+                })?;
+            Ok(base.join("vaelget/user/state.sqlite"))
+        }
+    }
 }
 
 fn completion_text(shell: ShellArg) -> &'static str {

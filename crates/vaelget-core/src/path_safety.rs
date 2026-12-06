@@ -1,4 +1,4 @@
-//! Cross-platform path, filename, extension, and metadata label safety checks.
+//! Cross-platform path, filename, extension, registry, service, and metadata label safety checks.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -11,6 +11,33 @@ const WINDOWS_RESERVED_DEVICES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
+
+const DANGEROUS_FILE_EXTENSIONS: &[&str] = &[
+    ".exe", ".bat", ".cmd", ".com", ".msi", ".msp", ".ps1", ".psm1", ".psd1", ".vbs", ".vbe",
+    ".js", ".jse", ".wsf", ".wsh", ".lnk", ".scr", ".pif", ".dll", ".cpl", ".reg", ".hta", ".inf",
+    ".sct",
+];
+
+const BLOCKED_ENV_KEYS: &[&str] = &["PATH", "IFS", "BASH_ENV", "ENV", "COMSPEC", "PATHEXT"];
+
+/// Returns true if `name` (or its stem before `.`) is a Windows reserved device name.
+pub fn is_windows_reserved_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    WINDOWS_RESERVED_DEVICES
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+}
+
+/// Returns true if `ext` (normalized with leading `.`) is a dangerous Windows/script executable extension.
+pub fn is_dangerous_file_extension(ext: &str) -> bool {
+    let norm = ext.trim().to_ascii_lowercase();
+    let dotted = if norm.starts_with('.') {
+        norm
+    } else {
+        format!(".{norm}")
+    };
+    DANGEROUS_FILE_EXTENSIONS.contains(&dotted.as_str())
+}
 
 /// Validates a relative path across POSIX and Windows safety rules.
 ///
@@ -45,7 +72,6 @@ pub fn validate_relative_path(raw: &str) -> Outcome<PathBuf> {
         return Err(CoreError::InvalidPath("empty relative path".to_owned()));
     }
 
-    // Double-check via std::path::Path components so platform quirks cannot slip through.
     for comp in Path::new(raw).components() {
         if !matches!(comp, Component::Normal(_)) {
             return Err(CoreError::InvalidPath(format!(
@@ -87,11 +113,7 @@ fn validate_segment(segment: &str) -> Outcome<()> {
             "unsafe path segment: {segment:?}"
         )));
     }
-    let stem = segment.split('.').next().unwrap_or(segment);
-    if WINDOWS_RESERVED_DEVICES
-        .iter()
-        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
-    {
+    if is_windows_reserved_device(segment) {
         return Err(CoreError::InvalidPath(format!(
             "reserved device name in segment: {segment:?}"
         )));
@@ -143,9 +165,6 @@ fn is_mime_token(s: &str) -> bool {
 }
 
 /// Validates a single-line human-readable label (for `.desktop`, `.plist`, registry entries).
-///
-/// Rejects control characters, newlines, and excessive length so INI/XML/plist
-/// injection is impossible.
 pub fn validate_safe_label(raw: &str, field: &str, max_len: usize) -> Outcome<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -157,4 +176,144 @@ pub fn validate_safe_label(raw: &str, field: &str, max_len: usize) -> Outcome<St
         )));
     }
     Ok(trimmed.to_owned())
+}
+
+/// Validates an executable reference used in desktop entries, menu entries,
+/// file associations, and OS services.
+///
+/// Accepts:
+/// - `<filename>` (published binary name in `SafeRoot::Bin`)
+/// - `bin:<filename>` (explicit binary in `SafeRoot::Bin`)
+/// - `app:<rel_path>` (relative path inside `SafeRoot::App`)
+///
+/// Rejects shell metacharacters, quotes, whitespace, control characters, and traversal.
+pub fn validate_exec_ref(raw: &str) -> Outcome<String> {
+    if raw.is_empty()
+        || raw.len() > 256
+        || raw.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(
+                    c,
+                    '"' | '\'' | '&' | '|' | ';' | '$' | '`' | '%' | '^' | '<' | '>' | '(' | ')'
+                )
+        })
+    {
+        return Err(CoreError::InvalidPath(format!(
+            "unsafe executable reference {raw:?}: shell metacharacters, quotes, and whitespace are forbidden"
+        )));
+    }
+    if let Some(bin_name) = raw.strip_prefix("bin:") {
+        validate_filename(bin_name)?;
+        return Ok(raw.to_owned());
+    }
+    if let Some(app_rel) = raw.strip_prefix("app:") {
+        validate_relative_path(app_rel)?;
+        return Ok(raw.to_owned());
+    }
+    validate_filename(raw)?;
+    Ok(raw.to_owned())
+}
+
+/// Validates a service sub-name (`[a-z0-9_-]`, 1..=48 bytes, starting with ASCII alphanumeric).
+pub fn validate_service_name(raw: &str) -> Outcome<String> {
+    if raw.is_empty()
+        || raw.len() > 48
+        || !raw
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        return Err(CoreError::InvalidPath(format!(
+            "invalid service name {raw:?}: expected [a-z0-9][a-z0-9_-]* (max 48 chars)"
+        )));
+    }
+    Ok(raw.to_owned())
+}
+
+/// Validates a service environment variable key, rejecting linker/shell-hijacking variables.
+pub fn validate_env_key(raw: &str) -> Outcome<String> {
+    if raw.is_empty()
+        || raw.len() > 64
+        || !raw
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_uppercase() || b == b'_')
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(CoreError::InvalidPath(format!(
+            "invalid environment variable name {raw:?}"
+        )));
+    }
+    if raw.starts_with("LD_") || raw.starts_with("DYLD_") || BLOCKED_ENV_KEYS.contains(&raw) {
+        return Err(CoreError::InvalidPath(format!(
+            "forbidden security-sensitive environment variable {raw:?}"
+        )));
+    }
+    Ok(raw.to_owned())
+}
+
+/// Validates a Windows Registry subkey path against traversal and persistence blocklists.
+///
+/// Requires `\` separators, no `/` or `..`, starts with `Software\`, and blocks
+/// system/Microsoft/Classes/Run persistence locations.
+pub fn validate_registry_subkey(raw: &str) -> Outcome<String> {
+    if raw.is_empty()
+        || raw.len() > 256
+        || raw.starts_with('\\')
+        || raw.ends_with('\\')
+        || raw.contains('/')
+        || raw.chars().any(|c| c == '\0' || c.is_control())
+    {
+        return Err(CoreError::InvalidPath(format!(
+            "invalid Windows registry subkey: {raw:?}"
+        )));
+    }
+
+    let segments: Vec<&str> = raw.split('\\').collect();
+    if segments
+        .iter()
+        .any(|s| s.is_empty() || *s == "." || *s == "..")
+    {
+        return Err(CoreError::InvalidPath(format!(
+            "unsafe segment in registry subkey: {raw:?}"
+        )));
+    }
+
+    let lower = raw.to_ascii_lowercase();
+    if !lower.starts_with("software\\") || segments.len() < 2 {
+        return Err(CoreError::InvalidPath(format!(
+            "registry subkey must live under Software\\<Vendor>: {raw:?}"
+        )));
+    }
+
+    let second = segments[1].to_ascii_lowercase();
+    if matches!(
+        second.as_str(),
+        "microsoft" | "policies" | "classes" | "clients" | "registeredapplications" | "wow6432node"
+    ) {
+        return Err(CoreError::InvalidPath(format!(
+            "registry subkey {raw:?} targets a protected Windows system/persistence namespace"
+        )));
+    }
+
+    for blocked in [
+        "\\currentversion\\run",
+        "\\image file execution options",
+        "\\command processor",
+        "\\winlogon",
+    ] {
+        if lower.contains(blocked) {
+            return Err(CoreError::InvalidPath(format!(
+                "registry subkey {raw:?} matches blocked persistence pattern"
+            )));
+        }
+    }
+
+    Ok(raw.to_owned())
 }

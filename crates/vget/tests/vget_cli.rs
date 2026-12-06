@@ -303,3 +303,87 @@ fn validates_example_external_manifest_and_plans_hello_vpkg_without_side_effects
     assert!(text.contains("InstallBin"));
     assert!(text.contains("RegisterFileExtension"));
 }
+
+#[test]
+fn packs_installs_verifies_and_uninstalls_advanced_vpkg_with_demands() {
+    let tmp = tempdir().unwrap();
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+
+    let adv_src = repo_root.join("examples/advanced-vpkg");
+    let vpkg_out = tmp.path().join("advanced-vpkg-0.1.0.vpkg");
+    let install_root = tmp.path().join("adv-root");
+
+    assert!(
+        Command::new(vget_bin())
+            .args(["pack"])
+            .arg(&adv_src)
+            .arg("-o")
+            .arg(&vpkg_out)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    assert!(
+        Command::new(vget_bin())
+            .arg("--root")
+            .arg(&install_root)
+            .args(["--os", "linux", "--arch", "x86_64", "install"])
+            .arg(&vpkg_out)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    assert!(install_root.join("user/bin/adv-daemon").is_file());
+    assert!(
+        install_root
+            .join("user/data/advanced-vpkg/secrets/token.txt")
+            .is_file()
+    );
+    assert!(
+        install_root
+            .join("user/services/vaelget-advanced-vpkg-daemon.service")
+            .is_file()
+    );
+    assert!(
+        install_root
+            .join("user/services/vaelget-advanced-vpkg-daemon.timer")
+            .is_file()
+    );
+
+    assert!(
+        Command::new(vget_bin())
+            .arg("--root")
+            .arg(&install_root)
+            .args(["verify", "advanced-vpkg"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    assert!(
+        Command::new(vget_bin())
+            .arg("--root")
+            .arg(&install_root)
+            .args(["uninstall", "advanced-vpkg"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    assert!(!install_root.join("user/bin/adv-daemon").exists());
+    assert!(
+        !install_root
+            .join("user/data/advanced-vpkg/secrets")
+            .exists()
+    );
+    assert!(
+        !install_root
+            .join("user/services/vaelget-advanced-vpkg-daemon.service")
+            .exists()
+    );
+}

@@ -2,8 +2,8 @@
 //!
 //! Runs package install scripts strictly inside an in-memory `VirtualFs` with
 //! bounded memory, stack, and CPU tick budgets. Host filesystem (`vael:fs` real),
-//! shell/process execution (`vael:exec`), HTTP fetch (`vael:fetch`), SSH, OS
-//! probes, and Node compat modules are compiled out at the Cargo feature level.
+//! shell/process execution (`vael:exec`), HTTP fetch (`vael:fetch`), archive I/O,
+//! SSH, OS probes, and Node compat modules are compiled out at the Cargo feature level.
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
@@ -11,8 +11,8 @@ use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use vaelget_core::{CoreError, Outcome, validate_relative_path};
-use vaelget_manifest::{InstallAction, validate_action};
+use vaelget_core::{CoreError, InstallScope, Outcome, validate_relative_path};
+use vaelget_manifest::{InstallAction, ManifestDemands, validate_action_with_demands};
 use vaeljs_lite_core::{Runtime, RuntimeOptions};
 
 const SDK_JS: &str = include_str!("sdk.js");
@@ -96,14 +96,39 @@ fn read_buffer(buf: &Arc<Mutex<BoundedWriter>>) -> String {
     String::from_utf8_lossy(&guard.0).into_owned()
 }
 
-/// Executes a constrained JS/TS install script inside an isolated QuickJS `VirtualFs`
-/// and returns validated [`InstallAction`] items.
+/// Executes a constrained JS/TS install script with empty [`ManifestDemands`] (`User` scope).
 pub fn run_install_script(
     script_rel_path: &str,
     script_source: &[u8],
     extra_pkg_files: &BTreeMap<String, Vec<u8>>,
     context: &ScriptContext,
     options: &ScriptOptions,
+) -> Outcome<ScriptOutput> {
+    let scope = match context.scope.as_str() {
+        "global" => InstallScope::Global,
+        _ => InstallScope::User,
+    };
+    run_install_script_with_demands(
+        script_rel_path,
+        script_source,
+        extra_pkg_files,
+        context,
+        options,
+        scope,
+        &ManifestDemands::default(),
+    )
+}
+
+/// Executes a constrained JS/TS install script inside an isolated QuickJS `VirtualFs`
+/// and enforces `demands` + `scope` on every emitted [`InstallAction`].
+pub fn run_install_script_with_demands(
+    script_rel_path: &str,
+    script_source: &[u8],
+    extra_pkg_files: &BTreeMap<String, Vec<u8>>,
+    context: &ScriptContext,
+    options: &ScriptOptions,
+    scope: InstallScope,
+    demands: &ManifestDemands,
 ) -> Outcome<ScriptOutput> {
     let normalized_script = normalize_script_path(script_rel_path)?;
     let context_json = serde_json::to_vec_pretty(context)
@@ -121,7 +146,7 @@ pub fn run_install_script(
 
     let runner_js = format!(
         r#"import {{ writeTextFile }} from "vael:fs";
-import sdk from "/vaelget/sdk.js";
+import sdk, {{ __serializeActions }} from "/vaelget/sdk.js";
 import * as pkgMod from "/pkg/{normalized_script}";
 
 const entry = typeof pkgMod.install === "function"
@@ -133,7 +158,7 @@ if (!entry) {{
 }}
 
 await entry(sdk);
-writeTextFile("/vaelget/actions.json", JSON.stringify(sdk.getActions()));
+writeTextFile("/vaelget/actions.json", __serializeActions());
 "#
     );
     vfs.insert("/vaelget/runner.js".to_owned(), runner_js.into_bytes());
@@ -174,7 +199,7 @@ writeTextFile("/vaelget/actions.json", JSON.stringify(sdk.getActions()));
     let actions: Vec<InstallAction> = serde_json::from_slice(raw_actions)
         .map_err(|e| CoreError::Script(format!("invalid actions emitted by script: {e}")))?;
     for action in &actions {
-        validate_action(action)?;
+        validate_action_with_demands(action, scope, demands)?;
     }
 
     Ok(ScriptOutput {
