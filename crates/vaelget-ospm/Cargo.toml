@@ -9,14 +9,8 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
-neotales-ospm-archives = { path = "../../vendor/rs-ospm/bundles/archives", features = ["all"] }
-neotales-ospm-brew-cli = { path = "../../vendor/rs-ospm/brew" }
+neotales-ospm = { path = "../../vendor/rs-ospm/ospm", features = ["all"] }
 neotales-ospm-core = { path = "../../vendor/rs-ospm/core" }
-neotales-ospm-freebsd-ports-cli = { path = "../../vendor/rs-ospm/freebsd-ports" }
-neotales-ospm-lang-tools = { path = "../../vendor/rs-ospm/bundles/lang-tools", features = ["all"] }
-neotales-ospm-linux = { path = "../../vendor/rs-ospm/bundles/linux", features = ["all"] }
-neotales-ospm-macos = { path = "../../vendor/rs-ospm/bundles/macos", features = ["all"] }
-neotales-ospm-windows = { path = "../../vendor/rs-ospm/bundles/windows", features = ["all"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }

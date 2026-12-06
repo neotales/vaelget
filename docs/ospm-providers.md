@@ -1,53 +1,55 @@
 # OSPM Providers in `vendor/rs-ospm` and `vaelget-ospm`
 
-All **25** universal `vpm` provider drivers are implemented upstream in [`vendor/rs-ospm`](../vendor/rs-ospm/)
-and consumed by `vaelget-ospm` through feature-gated MIT umbrella bundles.
+All **25** universal `vpm` provider drivers are implemented upstream in [`vendor/rs-ospm`](../vendor/rs-ospm/),
+which is consolidated into **8 publishable crates** (+ 1 unpublished `e2e` crate) consumed by `vaelget-ospm`
+through `neotales-ospm` (`vendor/rs-ospm/ospm`).
 
-## 1. Upstream Provider Matrix (25 Drivers)
+## 1. Consolidated `vendor/rs-ospm` Crate Topology (8 Publishable Crates)
 
-| `vpm` Driver | Aliases | Upstream Crate | Interface / Scope | Platform |
+| Crate | Licence | Feature Modules (`default = []`) |
+| --- | --- | --- |
+| `neotales-ospm-core` (`core/`) | MIT | Zero-dep traits (`Install`, `Remove`, `Update`, `List`, `Search`, …) & `PackageName` |
+| `neotales-ospm-linux` (`linux/`) | MIT | `apt-cli`, `pacman-cli`, `dnf-cli`, `yum-cli`, `flatpak-cli`, `aur`, plus dynamic MIT clients (`apt-native`, `pacman-native`, `rpm-native`, `flatpak-native`) |
+| `neotales-ospm-linux-shims` (`linux-shims/`) | LGPL-2.1-or-later | Isolated `cdylib` C ABI shims (`apt-native`, `pacman`, `rpm`, `flatpak`) |
+| `neotales-ospm-windows` (`windows/`) | MIT | `winget-native` (`ole32`/`combase` COM FFI), `winget-cli`, `chocolatey-cli`, `scoop-cli`, `installers-local`, `installers-https` (`win-installer`) |
+| `neotales-ospm-unix` (`unix/`) | MIT | `brew`, `macports-cli`, `freebsd-ports` |
+| `neotales-ospm-lang-tools` (`lang-tools/`) | MIT | `bun`, `cabal`, `cargo`, `composer`, `dotnet`, `gem`, `go`, `jbang`, `luarocks`, `mint`, `mix`, `pnpm`, `rv`, `uv` (`js` & `ruby` presets) |
+| `neotales-ospm-archives` (`archives/`) | MIT | `release`, `archive`, `github`, `gitlab`, `aqua` |
+| `neotales-ospm` (`ospm/`) | MIT | Top-level facade re-exporting all MIT domain crates (never links LGPL shims) |
+
+## 2. Upstream Provider Matrix (25 `vpm` Drivers)
+
+| `vpm` Driver | Aliases | Consolidated Module | Interface / Scope | Platform |
 | --- | --- | --- | --- | --- |
-| `apt` | — | `neotales-ospm-apt-cli` + `apt` / `apt-shim` | CLI + LGPL `libapt-pkg` C ABI shim | Linux |
-| `pacman` | — | `neotales-ospm-pacman-cli` + `pacman` / `pacman-shim` | CLI + LGPL `libalpm` C ABI shim | Linux |
-| `dnf` | — | `neotales-ospm-dnf-cli` + `rpm` / `rpm-shim` | DNF4/DNF5 CLI + LGPL `librpm` query shim | Linux |
-| `yum` | — | `neotales-ospm-yum-cli` + `rpm` / `rpm-shim` | YUM CLI + LGPL `librpm` query shim | Linux |
-| `aur` | — | `neotales-ospm-aur` | Read-only AUR RPC v5 JSON + `pacman -Qm/-R` | Linux |
-| `flatpak` | — | `neotales-ospm-flatpak-cli` + `flatpak` / `flatpak-shim` | CLI + LGPL `libflatpak` query shim (`--user`/`--system`) | Linux |
-| `winget` | — | `neotales-ospm-winget-cli` + `neotales-ospm-winget` | CLI + MIT `ole32`/`combase` COM/WinRT FFI | Windows |
-| `chocolatey` | `choco` | `neotales-ospm-chocolatey-cli` | Chocolatey v2+ CLI | Windows |
-| `scoop` | — | `neotales-ospm-scoop-cli` | Scoop CLI (`--global` support) | Windows |
-| `brew` | — | `neotales-ospm-brew-cli` | Homebrew formulae/casks CLI | Linux, macOS |
-| `macports` | — | `neotales-ospm-macports-cli` | MacPorts (`port`) CLI | macOS |
-| `ports` | `freebsd-ports` | `neotales-ospm-freebsd-ports-cli` | FreeBSD Ports `make` build + `pkg info -ao` | FreeBSD |
-| `cargo` | — | `neotales-ospm-cargo-cli` | `cargo install` / `uninstall` / `search` | Cross-platform |
-| `go` | — | `neotales-ospm-go-cli` | `go install <module>@<ver>` | Cross-platform |
-| `dotnet` | `dotnet-tool` | `neotales-ospm-dotnet-tool` | `dotnet tool` (`--global`/`--tool-path`/`--local`) | Cross-platform |
-| `pnpm` | — | `neotales-ospm-pnpm-cli` | `pnpm add -g` / `remove -g` / `list -g --json` | Cross-platform |
-| `uv` | `uv-tool` | `neotales-ospm-uv-tool` | `uv tool` (PEP 503 matching) | Cross-platform |
-| `gem` | `ruby` | `neotales-ospm-gem-cli` | RubyGems `gem` CLI (`--user-install`) | Cross-platform |
-| `rv` | `spinel` | `neotales-ospm-rv-tool` | Spinel Cooperative `rv tool` (`--format json` + table fallback) | Cross-platform |
-| `mint` | `swift` | `neotales-ospm-mint-cli` | Swift `mint` (`owner/repo[@ver]`) | macOS, Linux |
-| `composer` | `php` | `neotales-ospm-composer-cli` | PHP `composer global` (`vendor/package`) | Cross-platform |
-| `jbang` | — | `neotales-ospm-jbang-cli` | Java `jbang app` (plain list & `name = ref`) | Cross-platform |
-| `mix` | `elixir`, `mix-escript` | `neotales-ospm-mix-escript` | Elixir `mix escript` | Cross-platform |
-| `cabal` | `haskell` | `neotales-ospm-cabal-cli` | Haskell `cabal` (`--installdir`, `list`) | Cross-platform |
-| `luarocks` | `lua` | `neotales-ospm-luarocks-cli` | LuaRocks (`--local` support) | Cross-platform |
+| `apt` | — | `linux::{apt_cli, apt}` + `linux-shims::apt` | CLI + LGPL `libapt-pkg` C ABI shim | Linux |
+| `pacman` | — | `linux::{pacman_cli, pacman}` + `linux-shims::pacman` | CLI + LGPL `libalpm` C ABI shim | Linux |
+| `dnf` | — | `linux::{dnf_cli, rpm}` + `linux-shims::rpm` | DNF4/DNF5 CLI + LGPL `librpm` query shim | Linux |
+| `yum` | — | `linux::{yum_cli, rpm}` + `linux-shims::rpm` | YUM CLI + LGPL `librpm` query shim | Linux |
+| `aur` | — | `linux::aur` | Read-only AUR RPC v5 JSON + `pacman -Qm/-R` | Linux |
+| `flatpak` | — | `linux::{flatpak_cli, flatpak}` + `linux-shims::flatpak` | CLI + LGPL `libflatpak` query shim (`--user`/`--system`) | Linux |
+| `winget` | — | `windows::{winget_cli, winget}` | CLI + MIT `ole32`/`combase` COM/WinRT FFI | Windows |
+| `chocolatey` | `choco` | `windows::chocolatey_cli` | Chocolatey v2+ CLI | Windows |
+| `scoop` | — | `windows::scoop_cli` | Scoop CLI (`--global` support) | Windows |
+| `brew` | — | `unix::brew` | Homebrew formulae/casks CLI | Linux, macOS |
+| `macports` | — | `unix::macports_cli` | MacPorts (`port`) CLI | macOS |
+| `ports` | `freebsd-ports` | `unix::freebsd_ports` | FreeBSD Ports `make` build + `pkg info -ao` | FreeBSD |
+| `cargo` | — | `lang_tools::cargo` | `cargo install` / `uninstall` / `search` | Cross-platform |
+| `go` | — | `lang_tools::go` | `go install <module>@<ver>` | Cross-platform |
+| `dotnet` | `dotnet-tool` | `lang_tools::dotnet` | `dotnet tool` (`--global`/`--tool-path`/`--local`) | Cross-platform |
+| `pnpm` | — | `lang_tools::pnpm` | `pnpm add -g` / `remove -g` / `list -g --json` | Cross-platform |
+| `uv` | `uv-tool` | `lang_tools::uv` | `uv tool` (PEP 503 matching) | Cross-platform |
+| `gem` | `ruby` | `lang_tools::gem` | RubyGems `gem` CLI (`--user-install`) | Cross-platform |
+| `rv` | `spinel` | `lang_tools::rv` | Spinel Cooperative `rv tool` (`--format json` + table fallback) | Cross-platform |
+| `mint` | `swift` | `lang_tools::mint` | Swift `mint` (`owner/repo[@ver]`) | macOS, Linux |
+| `composer` | `php` | `lang_tools::composer` | PHP `composer global` (`vendor/package`) | Cross-platform |
+| `jbang` | — | `lang_tools::jbang` | Java `jbang app` (plain list & `name = ref`) | Cross-platform |
+| `mix` | `elixir`, `mix-escript` | `lang_tools::mix` | Elixir `mix escript` | Cross-platform |
+| `cabal` | `haskell` | `lang_tools::cabal` | Haskell `cabal` (`--installdir`, `list`) | Cross-platform |
+| `luarocks` | `lua` | `lang_tools::luarocks` | LuaRocks (`--local` support) | Cross-platform |
 
-## 2. Native FFI Clients, LGPL Shims & Bundle Crates
+## 3. Windows Installer Runner (`neotales-ospm-windows::win_installer`)
 
-- **MIT Native COM FFI (`neotales-ospm-winget`)**: dynamically loads `ole32.dll` and `combase.dll` on Windows using `libloading` rather than depending on a multi-megabyte WinRT metadata crate.
-- **LGPL C ABI Shims (`apt-shim`, `pacman-shim`, `rpm-shim`, `flatpak-shim`)**: build standalone `cdylib` libraries encapsulating GPL/LGPL C/C++ libraries (`libapt-pkg`, `libalpm`, `librpm`, `libflatpak`). MIT client crates (`apt`, `pacman`, `rpm`, `flatpak`) load the shims dynamically at runtime and are included in `neotales-ospm-linux`.
-- **Feature-Gated MIT Bundles (`vendor/rs-ospm/bundles/*`)**:
-  - `neotales-ospm-linux` (`linux`)
-  - `neotales-ospm-windows` (`windows`)
-  - `neotales-ospm-macos` (`macos`)
-  - `neotales-ospm-lang-tools` (`lang-tools`)
-  - `neotales-ospm-archives` (`archives`)
-  All default to `default = []` so unused backends are compiled/stripped out cleanly.
-
-## 3. Windows Installer Runner & Portable Extraction (`neotales-ospm-win-installer`)
-
-Verified HTTPS/local Windows installer automation modeled after `neotales-ospm-github` / `neotales-ospm-archive`:
+Supports both `installers-local` (zero TLS/HTTP deps) and `installers-https` (verified downloads):
 - **MSI**: silent `/i ... /qn /norestart`, user/machine scope, target directory property overrides, `/x` uninstall, and **`/a` Administrative Portable Extraction** (`msiexec /a <msi> /qn TARGETDIR=<abs_dir>`).
 - **MSIX / AppX**: `Add-AppxPackage` / `Add-AppxProvisionedPackage` and safe OPC ZIP portable extraction (`zip-slip` protected, skips signature/blockmap metadata).
 - **NSIS**: `/S` with validated unquoted trailing `/D=<abs_dir>`.
