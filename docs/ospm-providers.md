@@ -1,52 +1,62 @@
-# OSPM Providers (`vpm`)
+# OSPM Providers in `vendor/rs-ospm` and `vaelget-ospm`
 
-`vpm` delegates OS, ports, and language-tool package operations through `vaelget-ospm`, backed by upstream `vendor/rs-ospm` crates.
+All **25** universal `vpm` provider drivers are implemented upstream in [`vendor/rs-ospm`](../vendor/rs-ospm/)
+and consumed by `vaelget-ospm` through feature-gated MIT umbrella bundles.
 
-## Upstream Provider Matrix (16)
+## 1. Upstream Provider Matrix (25 Drivers)
 
-| Provider | Aliases | Upstream Crate | Operations | Notes |
+| `vpm` Driver | Aliases | Upstream Crate | Interface / Scope | Platform |
 | --- | --- | --- | --- | --- |
-| `apt` | — | `vendor/rs-ospm/apt-cli` | install, remove, update, list, search, refresh | Explicit `apt-get` / `dpkg-query` / `apt-cache` |
-| `pacman` | — | `vendor/rs-ospm/pacman-cli` | install, remove, update, list, search, refresh | Explicit `pacman` CLI |
-| `dnf` | — | `vendor/rs-ospm/dnf-cli` | install, remove, update, list, search, refresh | Passes `-y --` before targets; `LC_ALL=C` queries |
-| `yum` | — | `vendor/rs-ospm/yum-cli` | install, remove, update, list, search, refresh | Distinct from DNF (`yum update`, `yum list installed`) |
-| `aur` | — | `vendor/rs-ospm/aur` | search (RPC v5), list (`pacman -Qm`), remove | Read-only search/info (`Aur::info`, `snapshot_url`); automated install/update disabled (`PKGBUILD` safety) |
-| `flatpak` | — | `vendor/rs-ospm/flatpak-cli` | install, remove, update, list, search, refresh | `--user` / `--system`, `--noninteractive`, reverse-DNS app IDs |
-| `winget` | — | `vendor/rs-ospm/winget-cli` | install, remove, update, list, search, refresh | `--exact --id`, `--scope user\|machine`, `--version`, `--disable-interactivity` |
-| `chocolatey` | `choco` | `vendor/rs-ospm/chocolatey-cli` | install, remove, update, list, search | Chocolatey v2+ (`choco list -r` without `--local-only`) |
-| `scoop` | — | `vendor/rs-ospm/scoop-cli` | install, remove, update, list, search, refresh | `--global` scope, `cmd.exe` metacharacter query guard |
-| `brew` | — | `vendor/rs-ospm/brew` | install, remove, update, list, search, refresh | macOS & Linux Homebrew formulae/casks |
-| `macports` | — | `vendor/rs-ospm/macports-cli` | install, remove, update, list, search, refresh | macOS `port` CLI (`install`, `uninstall`, `upgrade`, `installed`, `search --line`, `selfupdate`) |
-| `ports` | `freebsd-ports` | `vendor/rs-ospm/freebsd-ports` | install, remove, list (`pkg info -ao`), search (`quicksearch`) | Explicit `<category>/<port>` builds (`make -C /usr/ports/<cat>/<port> BATCH=yes install clean`) |
-| `cargo` | — | `vendor/rs-ospm/cargo-tool` | install, remove, list, search | Rust executable crates |
-| `go` | — | `vendor/rs-ospm/go-tool` | install | Validated `module@version` commands |
-| `dotnet` | `dotnet-tool` | `vendor/rs-ospm/dotnet-tool` | install, remove, update, list, search | `.NET` CLI tools (`dotnet tool` — `--global`, `--tool-path`, `--local`) |
-| `pnpm` | — | `vendor/rs-ospm/pnpm` | install, remove, update, list | Global packages (`-g`), including `@scope/pkg` |
+| `apt` | — | `neotales-ospm-apt-cli` + `apt` / `apt-shim` | CLI + LGPL `libapt-pkg` C ABI shim | Linux |
+| `pacman` | — | `neotales-ospm-pacman-cli` + `pacman` / `pacman-shim` | CLI + LGPL `libalpm` C ABI shim | Linux |
+| `dnf` | — | `neotales-ospm-dnf-cli` + `rpm` / `rpm-shim` | DNF4/DNF5 CLI + LGPL `librpm` query shim | Linux |
+| `yum` | — | `neotales-ospm-yum-cli` + `rpm` / `rpm-shim` | YUM CLI + LGPL `librpm` query shim | Linux |
+| `aur` | — | `neotales-ospm-aur` | Read-only AUR RPC v5 JSON + `pacman -Qm/-R` | Linux |
+| `flatpak` | — | `neotales-ospm-flatpak-cli` + `flatpak` / `flatpak-shim` | CLI + LGPL `libflatpak` query shim (`--user`/`--system`) | Linux |
+| `winget` | — | `neotales-ospm-winget-cli` + `neotales-ospm-winget` | CLI + MIT `ole32`/`combase` COM/WinRT FFI | Windows |
+| `chocolatey` | `choco` | `neotales-ospm-chocolatey-cli` | Chocolatey v2+ CLI | Windows |
+| `scoop` | — | `neotales-ospm-scoop-cli` | Scoop CLI (`--global` support) | Windows |
+| `brew` | — | `neotales-ospm-brew-cli` | Homebrew formulae/casks CLI | Linux, macOS |
+| `macports` | — | `neotales-ospm-macports-cli` | MacPorts (`port`) CLI | macOS |
+| `ports` | `freebsd-ports` | `neotales-ospm-freebsd-ports-cli` | FreeBSD Ports `make` build + `pkg info -ao` | FreeBSD |
+| `cargo` | — | `neotales-ospm-cargo-cli` | `cargo install` / `uninstall` / `search` | Cross-platform |
+| `go` | — | `neotales-ospm-go-cli` | `go install <module>@<ver>` | Cross-platform |
+| `dotnet` | `dotnet-tool` | `neotales-ospm-dotnet-tool` | `dotnet tool` (`--global`/`--tool-path`/`--local`) | Cross-platform |
+| `pnpm` | — | `neotales-ospm-pnpm-cli` | `pnpm add -g` / `remove -g` / `list -g --json` | Cross-platform |
+| `uv` | `uv-tool` | `neotales-ospm-uv-tool` | `uv tool` (PEP 503 matching) | Cross-platform |
+| `gem` | `ruby` | `neotales-ospm-gem-cli` | RubyGems `gem` CLI (`--user-install`) | Cross-platform |
+| `rv` | `spinel` | `neotales-ospm-rv-tool` | Spinel Cooperative `rv tool` (`--format json` + table fallback) | Cross-platform |
+| `mint` | `swift` | `neotales-ospm-mint-cli` | Swift `mint` (`owner/repo[@ver]`) | macOS, Linux |
+| `composer` | `php` | `neotales-ospm-composer-cli` | PHP `composer global` (`vendor/package`) | Cross-platform |
+| `jbang` | — | `neotales-ospm-jbang-cli` | Java `jbang app` (plain list & `name = ref`) | Cross-platform |
+| `mix` | `elixir`, `mix-escript` | `neotales-ospm-mix-escript` | Elixir `mix escript` | Cross-platform |
+| `cabal` | `haskell` | `neotales-ospm-cabal-cli` | Haskell `cabal` (`--installdir`, `list`) | Cross-platform |
+| `luarocks` | `lua` | `neotales-ospm-luarocks-cli` | LuaRocks (`--local` support) | Cross-platform |
 
-*(Plus reusable upstream libraries in `vendor/rs-ospm`: `aqua`, `github`, `gitlab`, `archive`, `release`, `bun`, `deno`, `npm`.)*
+## 2. Native FFI Clients, LGPL Shims & Bundle Crates
 
-## Other Language Tool Installers (Candidates Beyond `cargo`, `go`, `dotnet`, `pnpm`)
+- **MIT Native COM FFI (`neotales-ospm-winget`)**: dynamically loads `ole32.dll` and `combase.dll` on Windows using `libloading` rather than depending on a multi-megabyte WinRT metadata crate.
+- **LGPL C ABI Shims (`apt-shim`, `pacman-shim`, `rpm-shim`, `flatpak-shim`)**: build standalone `cdylib` libraries encapsulating GPL/LGPL C/C++ libraries (`libapt-pkg`, `libalpm`, `librpm`, `libflatpak`). MIT client crates (`apt`, `pacman`, `rpm`, `flatpak`) load the shims dynamically at runtime and are included in `neotales-ospm-linux`.
+- **Feature-Gated MIT Bundles (`vendor/rs-ospm/bundles/*`)**:
+  - `neotales-ospm-linux` (`linux`)
+  - `neotales-ospm-windows` (`windows`)
+  - `neotales-ospm-macos` (`macos`)
+  - `neotales-ospm-lang-tools` (`lang-tools`)
+  - `neotales-ospm-archives` (`archives`)
+  All default to `default = []` so unused backends are compiled/stripped out cleanly.
 
-Like `cargo install`, `go install`, and `dotnet tool install`, these ecosystems separate **installing standalone CLI tools** from **managing project dependencies** or **switching runtimes**:
+## 3. Windows Installer Runner & Portable Extraction (`neotales-ospm-win-installer`)
 
-| Ecosystem | CLI Tool Installer Command | Existing / Proposed Upstream Status | Primary Notes |
-| --- | --- | --- | --- |
-| **JavaScript / TS (Node)** | `npm install -g <pkg>` | `vendor/rs-ospm/npm` | Distinct from project `npm install` & runtime manager |
-| **JavaScript / TS (Bun)** | `bun add -g <pkg>` / `bunx` | `vendor/rs-ospm/bun` | Scoped global binaries (`~/.bun/bin`) |
-| **TypeScript / JS (Deno)** | `deno install -g <url\|pkg>` | `vendor/rs-ospm/deno` | Explicit capability flags (`--allow-*`) |
-| **Python (`uv`)** | `uv tool install <pkg>` | Candidate (`uv-tool`) | Isolated per-tool venvs, replaces `pipx` cleanly, `uv tool list`/`upgrade`/`uninstall` |
-| **Python (`pipx`)** | `pipx install <pkg>` | Candidate (`pipx`) | Isolated PyPI CLI app environments (`list`, `upgrade`, `uninstall`) |
-| **Ruby** | `gem install <gem>` / `bundle` | Candidate (`gem-cli`) | User/system gem executables (`gem list`, `gem uninstall`, `gem search`) |
-| **PHP** | `composer global require <pkg>` | Candidate (`composer-cli`) | Global vendor binaries (`composer global remove/update/show`) |
-| **JVM (Java / Kotlin)** | `jbang app install <script\|coord>` | Candidate (`jbang`) | Single-command Java/Maven CLI apps (`jbang app list/uninstall`) |
-| **Scala / JVM** | `cs install <app>` (Coursier) | Candidate (`coursier`) | Native/JAR CLI app channel installs (`cs list`, `cs update`, `cs uninstall`) |
-| **Elixir / Erlang** | `mix escript.install hex <pkg>` | Candidate (`mix-escript`) | Builds portable BEAM escripts (`mix escript.uninstall`) |
-| **Haskell** | `cabal install <pkg>` / `stack install` | Candidate (`cabal-cli`) | Symlinks/copies compiled executables into `~/.cabal/bin` |
-| **Dart / Flutter** | `dart pub global activate <pkg>` | Candidate (`dart-pub`) | Global pub executables (`list`, `deactivate`) |
-| **Lua** | `luarocks install <rock>` | Candidate (`luarocks`) | Supports `--local` vs system rock trees (`list`, `remove`, `search`) |
-| **Perl** | `cpanm <module>` | Candidate (`cpanm`) | CLI tools & modules into `local::lib` |
-| **Swift** | `mint install <repo>` | Candidate (`mint`) | SwiftPM CLI tool installer (`mint list`, `mint uninstall`) |
-| **Nim** | `nimble install <pkg>` | Candidate (`nimble`) | Installs executables to `~/.nimble/bin` (`list -i`, `uninstall`) |
-| **OCaml** | `opam install <pkg>` | Candidate (`opam`) | Switch-isolated CLI binaries (`opam list`, `opam remove`, `opam upgrade`) |
-| **Raku** | `zef install <dist>` | Candidate (`zef`) | Installs CLI scripts from zef ecosystem (`list`, `uninstall`, `search`) |
-| **Clojure** | `clj -Ttools install <lib>` | Candidate (`clojure-tools`) | Named Clojure CLI tools (`-Ttools list/remove`) |
+Verified HTTPS/local Windows installer automation modeled after `neotales-ospm-github` / `neotales-ospm-archive`:
+- **MSI**: silent `/i ... /qn /norestart`, user/machine scope, target directory property overrides, `/x` uninstall, and **`/a` Administrative Portable Extraction** (`msiexec /a <msi> /qn TARGETDIR=<abs_dir>`).
+- **MSIX / AppX**: `Add-AppxPackage` / `Add-AppxProvisionedPackage` and safe OPC ZIP portable extraction (`zip-slip` protected, skips signature/blockmap metadata).
+- **NSIS**: `/S` with validated unquoted trailing `/D=<abs_dir>`.
+- **Inno Setup**: `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-` plus portable `/CURRENTUSER /NOICONS /DIR=<dir>`.
+- **Squirrel**: `--silent`, `Update.exe --uninstall -s`, and `.nupkg` portable `lib/<tfm>/` extraction.
+- **WiX Burn**: `/install /quiet /norestart`, `/uninstall`, and bundle variables.
+- **Exit Code Classification**: distinguishes `0`, `3010` (`RebootRequired`), `1641` (`RebootInitiated`), Inno `8`, user cancel (`1602`, Inno `2`/`5`, NSIS `1`), `1603`, `1618`, `1619`, `1625`, `1638`.
+
+## 4. Live E2E Testing
+
+- **Linux Disposable Docker Containers (`NEOTALES_OSPM_E2E=1`)**: `neotales-ospm-e2e` verifies live container lifecycles across `debian:12-slim` (`apt`), `fedora:41` (`dnf5`), `ghcr.io/astral-sh/uv:python3.12-bookworm-slim` (`uv`), `ruby:3.3-slim` (`gem`), `ubuntu:24.04` + CRuby 3.4 (`rv`), `composer:2` (`composer`), `alpine:3.21` (`luarocks`), `mcr.microsoft.com/dotnet/sdk:9.0-alpine` (`dotnet`), `eclipse-temurin:21-jdk` (`jbang`), `elixir:1.18-otp-27-slim` (`mix`), and `haskell:9.6-slim` (`cabal`).
+- **Windows / macOS Host Runners (`NEOTALES_OSPM_HOST_E2E=1`)**: `tests/host_runners.rs` runs read-only checks on GitHub Actions `windows-latest` (`choco`, `winget`, `WingetNative::connect()`) and `macos-latest` (`port`).
