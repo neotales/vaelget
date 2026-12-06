@@ -1,0 +1,14 @@
+schema_version = 1
+
+[package]
+id = "hello-vpkg"
+name = "Hello Vpkg"
+version = "0.1.0"
+kind = "package"
+description = "Sample cross-platform .vpkg package using constrained vaeljs-lite install scripting"
+license = "MIT"
+authors = ["NeoTales"]
+tags = ["example", "demo"]
+
+[install]
+script = "scripts/install.js"

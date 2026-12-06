@@ -1,0 +1,35 @@
+schema_version = 1
+
+[package]
+id = "hello"
+name = "Hello Metapackage"
+version = "0.1.0"
+kind = "meta"
+description = "Cross-platform metapackage resolving OS/arch concrete packages or ospm fallbacks"
+license = "MIT"
+tags = ["example", "meta"]
+
+[[targets]]
+os = "linux"
+arch = "x86_64"
+package = "hello-vpkg"
+version = "^0.1.0"
+
+[[targets]]
+os = "linux"
+arch = "aarch64"
+package = "hello-vpkg"
+version = "^0.1.0"
+
+[[targets]]
+os = "macos"
+arch = "aarch64"
+package = "hello-vpkg"
+version = "^0.1.0"
+
+[[targets]]
+os = "windows"
+arch = "x86_64"
+[targets.ospm]
+provider = "winget"
+package = "NeoTales.HelloVpkg"

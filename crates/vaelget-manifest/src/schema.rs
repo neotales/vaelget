@@ -1,0 +1,787 @@
+//! Cross-platform `VaelManifest` schema, parsing, and strict validation.
+
+use std::path::Path;
+
+use semver::{Version, VersionReq};
+use serde::{Deserialize, Serialize};
+use vaelget_core::checksum::normalize_hex_64;
+use vaelget_core::{
+    CoreError, Outcome, PackageId, ProviderId, SafeRoot, TargetArch, TargetOs, validate_filename,
+    validate_relative_path, validate_safe_label,
+};
+
+use crate::action::{InstallAction, validate_action};
+
+const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+
+/// Supported manifest serialization formats.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ManifestFormat {
+    /// TOML (`.toml`).
+    Toml,
+    /// YAML (`.yaml`, `.yml`).
+    Yaml,
+    /// JSON (`.json`).
+    Json,
+}
+
+impl ManifestFormat {
+    /// Infers format strictly from a path's extension.
+    pub fn from_path(path: &Path) -> Outcome<Self> {
+        match path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("toml") => Ok(Self::Toml),
+            Some("yaml" | "yml") => Ok(Self::Yaml),
+            Some("json") => Ok(Self::Json),
+            _ => Err(CoreError::Manifest(format!(
+                "unsupported manifest extension on {}",
+                path.display()
+            ))),
+        }
+    }
+}
+
+/// Package classification in a [`VaelManifest`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PackageKind {
+    /// Native `.vpkg` payload + declarative/scripted install actions.
+    #[default]
+    Package,
+    /// Metapackage resolving to platform/arch-specific packages, URLs, or `ospm` targets.
+    Meta,
+    /// Manifest-only installer for existing upstream software (URL + mandatory checksum).
+    External,
+}
+
+impl PackageKind {
+    /// Returns canonical lowercase string representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Package => "package",
+            Self::Meta => "meta",
+            Self::External => "external",
+        }
+    }
+}
+
+/// Top-level cross-platform Vaelget manifest (`schema_version = 1`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaelManifest {
+    /// Schema version (must equal `1`).
+    pub schema_version: u32,
+    /// Package identity & metadata.
+    pub package: PackageMetadata,
+    /// Optional dependencies filtered by OS/arch.
+    #[serde(default)]
+    pub dependencies: Vec<DependencySpec>,
+    /// Platform/arch targets when `package.kind == PackageKind::Meta`.
+    #[serde(default)]
+    pub targets: Vec<MetaTarget>,
+    /// Upstream software sources when `package.kind == PackageKind::External`.
+    #[serde(default)]
+    pub sources: Vec<ExternalSource>,
+    /// Declarative installer actions and optional constrained `vaeljs-lite` script.
+    #[serde(default)]
+    pub install: InstallSpec,
+}
+
+/// Package identity and descriptive metadata.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackageMetadata {
+    /// Canonical lowercase package identifier.
+    pub id: PackageId,
+    /// Human-readable display name.
+    pub name: String,
+    /// SemVer 2.0 version string.
+    pub version: String,
+    /// Package kind (`package`, `meta`, or `external`).
+    #[serde(default)]
+    pub kind: PackageKind,
+    /// Short description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Homepage URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homepage: Option<String>,
+    /// SPDX license expression.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    /// Authors list.
+    #[serde(default)]
+    pub authors: Vec<String>,
+    /// Search tags.
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// Conditional cross-platform dependency declaration.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DependencySpec {
+    /// Dependent package ID.
+    pub id: PackageId,
+    /// Optional SemVer requirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_req: Option<String>,
+    /// Optional OS allow-list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<Vec<TargetOs>>,
+    /// Optional architecture allow-list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<Vec<TargetArch>>,
+    /// Whether installation can continue if omitted/optional.
+    #[serde(default)]
+    pub optional: bool,
+}
+
+/// Metapackage platform/architecture mapping target.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetaTarget {
+    /// Target OS (`linux`, `macos`, `windows`, `any`).
+    pub os: TargetOs,
+    /// Target architecture (`x86_64`, `aarch64`, `any`, ...).
+    pub arch: TargetArch,
+    /// Optional ABI qualifier (`gnu`, `musl`, `msvc`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abi: Option<String>,
+    /// Target a Vaelget registry package ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<PackageId>,
+    /// Optional version requirement for the target registry package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Direct `.vpkg` HTTPS/file URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Mandatory SHA-256 hex digest when `url` is specified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Fallback OS package manager reference (`apt`, `winget`, `chocolatey`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ospm: Option<OspmTarget>,
+}
+
+/// OS package manager package mapping used inside a metapackage target.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OspmTarget {
+    /// Provider ID (`apt`, `pacman`, `winget`, `chocolatey`, `dnf`, `yum`, `scoop`, `brew`).
+    pub provider: ProviderId,
+    /// Provider-native package name.
+    pub package: String,
+    /// Optional exact version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+/// Archive format for external upstream software downloads.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArchiveFormat {
+    /// Single raw file or binary (no archive extraction).
+    #[default]
+    Raw,
+    /// Gzipped tar archive (`.tar.gz` / `.tgz`).
+    #[serde(rename = "tar.gz", alias = "tgz")]
+    TarGz,
+    /// Zstandard-compressed tar archive (`.tar.zst` / `.tzst`).
+    #[serde(rename = "tar.zst", alias = "tzst")]
+    TarZst,
+    /// XZ-compressed tar archive (`.tar.xz`).
+    #[serde(rename = "tar.xz")]
+    TarXz,
+    /// ZIP archive (`.zip`).
+    Zip,
+}
+
+/// External upstream software download + mandatory checksum verification source.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalSource {
+    /// Target OS.
+    pub os: TargetOs,
+    /// Target CPU architecture.
+    pub arch: TargetArch,
+    /// Optional ABI qualifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abi: Option<String>,
+    /// Direct download URL (`https://...`, or `file://...` when allowed by policy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// GitHub release asset coordinates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<GithubReleaseRef>,
+    /// Mandatory 64-hex SHA-256 digest of the downloaded artifact.
+    pub sha256: String,
+    /// Optional additional 64-hex BLAKE3 digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blake3: Option<String>,
+    /// Download format (`raw`, `tar.gz`, `tar.zst`, `tar.xz`, `zip`).
+    #[serde(default)]
+    pub format: ArchiveFormat,
+    /// Number of leading directory components to strip when extracting archives.
+    #[serde(default)]
+    pub strip_components: u32,
+    /// Optional relative path allowlist of members to extract.
+    #[serde(default)]
+    pub members: Vec<String>,
+    /// Optional relative path within staging verified to exist after extraction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_bin: Option<String>,
+}
+
+/// Explicit GitHub release download reference for external software manifests.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GithubReleaseRef {
+    /// `owner/repo` slug.
+    pub repo: String,
+    /// Exact release tag.
+    pub tag: String,
+    /// Exact asset filename.
+    pub asset: String,
+}
+
+/// Declarative installer actions and optional constrained `vaeljs-lite` script.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallSpec {
+    /// Optional relative path to a constrained `vaeljs-lite` JS/TS install script.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+    /// Optional relative path to a constrained `vaeljs-lite` JS/TS uninstall hook.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uninstall_script: Option<String>,
+    /// Directories to create inside safe roots.
+    #[serde(default)]
+    pub dirs: Vec<DirSpec>,
+    /// Individual files to copy into safe roots.
+    #[serde(default)]
+    pub files: Vec<FileCopySpec>,
+    /// Directories to recursively copy into safe roots.
+    #[serde(default)]
+    pub copy_dirs: Vec<DirCopySpec>,
+    /// Executable binaries to publish into `SafeRoot::Bin`.
+    #[serde(default)]
+    pub bins: Vec<BinSpec>,
+    /// Font files to install into `SafeRoot::Fonts`.
+    #[serde(default)]
+    pub fonts: Vec<FontSpec>,
+    /// Icon assets to install into `SafeRoot::Icons`.
+    #[serde(default)]
+    pub icons: Vec<IconSpec>,
+    /// Desktop shortcuts to install into `SafeRoot::Desktop`.
+    #[serde(default)]
+    pub desktop_icons: Vec<DesktopEntrySpec>,
+    /// OS menu entries to install into `SafeRoot::Menu`.
+    #[serde(default)]
+    pub menu_entries: Vec<MenuEntrySpec>,
+    /// File extensions & MIME associations to register in `SafeRoot::Mime`.
+    #[serde(default)]
+    pub file_extensions: Vec<FileExtensionSpec>,
+    /// Generated configuration files (with optional safe `{{key}}` templating).
+    #[serde(default)]
+    pub configs: Vec<ConfigFileSpec>,
+}
+
+/// Declarative directory creation item.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirSpec {
+    /// Destination safe root.
+    pub root: SafeRoot,
+    /// Relative directory path.
+    pub path: String,
+}
+
+/// Declarative file copy item.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileCopySpec {
+    /// Relative source path in staging.
+    pub src: String,
+    /// Destination safe root.
+    pub root: SafeRoot,
+    /// Relative destination path.
+    pub dest: String,
+    /// Set executable permissions on Unix.
+    #[serde(default)]
+    pub executable: bool,
+    /// Overwrite unmanaged destination if present.
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+/// Declarative recursive directory copy item.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirCopySpec {
+    /// Relative source directory in staging.
+    pub src: String,
+    /// Destination safe root.
+    pub root: SafeRoot,
+    /// Relative destination directory.
+    pub dest: String,
+    /// Overwrite unmanaged files if present.
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+/// Declarative binary install item.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BinSpec {
+    /// Relative source binary path in staging.
+    pub src: String,
+    /// Optional target binary filename.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Declarative font install item.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FontSpec {
+    /// Relative source font path in staging.
+    pub src: String,
+    /// Optional target font filename.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Declarative icon install item.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IconSpec {
+    /// Relative source icon path in staging.
+    pub src: String,
+    /// Target icon filename.
+    pub name: String,
+    /// Optional size category (e.g. `"scalable"`, `"64x64"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+}
+
+/// Declarative desktop shortcut item.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopEntrySpec {
+    /// Shortcut display name.
+    pub name: String,
+    /// Executable command or binary name.
+    pub exec: String,
+    /// Optional icon name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Optional comment/description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    /// Desktop categories.
+    #[serde(default)]
+    pub categories: Vec<String>,
+    /// Terminal flag.
+    #[serde(default)]
+    pub terminal: bool,
+}
+
+/// Declarative OS menu entry item.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MenuEntrySpec {
+    /// Menu display name.
+    pub name: String,
+    /// Executable command or binary name.
+    pub exec: String,
+    /// Optional icon name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Optional comment/description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    /// Menu categories.
+    #[serde(default)]
+    pub categories: Vec<String>,
+    /// Terminal flag.
+    #[serde(default)]
+    pub terminal: bool,
+    /// Associated MIME types.
+    #[serde(default)]
+    pub mime_types: Vec<String>,
+}
+
+/// Declarative file extension registration item.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileExtensionSpec {
+    /// Extension (e.g. `.vhello`).
+    pub extension: String,
+    /// MIME type (e.g. `application/x-vaelget-hello`).
+    pub mime_type: String,
+    /// Human-readable application name.
+    pub app_name: String,
+    /// Command or binary to launch.
+    pub exec: String,
+    /// Optional icon name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Optional description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Declarative generated config file item.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigFileSpec {
+    /// Relative destination path inside `SafeRoot::Config`.
+    pub path: String,
+    /// File text content.
+    pub content: String,
+    /// Whether to expand safe `{{key}}` variables from installer context.
+    #[serde(default)]
+    pub template: bool,
+    /// Whether overwriting existing config files is allowed.
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+impl InstallSpec {
+    /// Returns true if no declarative items and no scripts are configured.
+    pub fn is_empty(&self) -> bool {
+        self.script.is_none()
+            && self.uninstall_script.is_none()
+            && self.dirs.is_empty()
+            && self.files.is_empty()
+            && self.copy_dirs.is_empty()
+            && self.bins.is_empty()
+            && self.fonts.is_empty()
+            && self.icons.is_empty()
+            && self.desktop_icons.is_empty()
+            && self.menu_entries.is_empty()
+            && self.file_extensions.is_empty()
+            && self.configs.is_empty()
+    }
+}
+
+impl VaelManifest {
+    /// Parses and validates a [`VaelManifest`] from text in `format`.
+    pub fn parse(input: &str, format: ManifestFormat) -> Outcome<Self> {
+        if input.len() > MAX_MANIFEST_BYTES {
+            return Err(CoreError::Manifest(
+                "manifest exceeds 1 MiB size limit".to_owned(),
+            ));
+        }
+        let manifest: Self = match format {
+            ManifestFormat::Toml => toml::from_str(input)
+                .map_err(|e| CoreError::Manifest(format!("invalid TOML manifest: {e}")))?,
+            ManifestFormat::Yaml => serde_yaml_ng::from_str(input)
+                .map_err(|e| CoreError::Manifest(format!("invalid YAML manifest: {e}")))?,
+            ManifestFormat::Json => serde_json::from_str(input)
+                .map_err(|e| CoreError::Manifest(format!("invalid JSON manifest: {e}")))?,
+        };
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// Reads, parses, and validates a manifest file based on its extension.
+    pub fn from_file(path: &Path) -> Outcome<Self> {
+        let format = ManifestFormat::from_path(path)?;
+        let content = std::fs::read_to_string(path)?;
+        Self::parse(&content, format)
+    }
+
+    /// Validates all fields, SemVer version, kind-specific invariants, and actions.
+    pub fn validate(&self) -> Outcome<()> {
+        if self.schema_version != 1 {
+            return Err(CoreError::Manifest(format!(
+                "unsupported schema_version {}; expected 1",
+                self.schema_version
+            )));
+        }
+        validate_safe_label(&self.package.name, "package.name", 128)?;
+        Version::parse(&self.package.version).map_err(|e| {
+            CoreError::Manifest(format!(
+                "invalid SemVer package.version {:?}: {e}",
+                self.package.version
+            ))
+        })?;
+        if let Some(ref desc) = self.package.description {
+            validate_safe_label(desc, "package.description", 512)?;
+        }
+        if let Some(ref hp) = self.package.homepage {
+            validate_https_url(hp, "package.homepage")?;
+        }
+        if let Some(ref lic) = self.package.license {
+            validate_safe_label(lic, "package.license", 128)?;
+        }
+
+        for dep in &self.dependencies {
+            if let Some(ref req) = dep.version_req {
+                VersionReq::parse(req).map_err(|e| {
+                    CoreError::Manifest(format!("invalid dependency version_req {req:?}: {e}"))
+                })?;
+            }
+        }
+
+        match self.package.kind {
+            PackageKind::Package => {
+                if !self.targets.is_empty() {
+                    return Err(CoreError::Manifest(
+                        "kind = \"package\" cannot declare metapackage [[targets]]".to_owned(),
+                    ));
+                }
+                if !self.sources.is_empty() {
+                    return Err(CoreError::Manifest(
+                        "kind = \"package\" cannot declare external [[sources]]".to_owned(),
+                    ));
+                }
+            }
+            PackageKind::Meta => {
+                if self.targets.is_empty() {
+                    return Err(CoreError::Manifest(
+                        "kind = \"meta\" requires at least one [[targets]] entry".to_owned(),
+                    ));
+                }
+                if !self.sources.is_empty() || !self.install.is_empty() {
+                    return Err(CoreError::Manifest(
+                        "kind = \"meta\" cannot declare [[sources]] or [install] actions"
+                            .to_owned(),
+                    ));
+                }
+            }
+            PackageKind::External => {
+                if self.sources.is_empty() {
+                    return Err(CoreError::Manifest(
+                        "kind = \"external\" requires at least one [[sources]] entry".to_owned(),
+                    ));
+                }
+                if !self.targets.is_empty() {
+                    return Err(CoreError::Manifest(
+                        "kind = \"external\" cannot declare metapackage [[targets]]".to_owned(),
+                    ));
+                }
+            }
+        }
+
+        for target in &self.targets {
+            validate_meta_target(target)?;
+        }
+        for source in &self.sources {
+            validate_external_source(source)?;
+        }
+        validate_install_spec(&self.install)?;
+        Ok(())
+    }
+}
+
+fn validate_meta_target(target: &MetaTarget) -> Outcome<()> {
+    let mut ref_count = 0u8;
+    if target.package.is_some() {
+        ref_count += 1;
+    }
+    if target.url.is_some() {
+        ref_count += 1;
+    }
+    if target.ospm.is_some() {
+        ref_count += 1;
+    }
+    if ref_count != 1 {
+        return Err(CoreError::Manifest(
+            "metapackage target must specify exactly one of `package`, `url`, or `ospm`".to_owned(),
+        ));
+    }
+    if let Some(ref version) = target.version {
+        if target.package.is_none() {
+            return Err(CoreError::Manifest(
+                "metapackage `version` requires `package`".to_owned(),
+            ));
+        }
+        VersionReq::parse(version).map_err(|e| {
+            CoreError::Manifest(format!("invalid metapackage version {version:?}: {e}"))
+        })?;
+    }
+    if let Some(ref url) = target.url {
+        validate_download_url(url, "targets[].url")?;
+        let sha = target.sha256.as_deref().ok_or_else(|| {
+            CoreError::Manifest("metapackage `url` target requires `sha256` checksum".to_owned())
+        })?;
+        normalize_hex_64(sha, "targets[].sha256")?;
+    } else if target.sha256.is_some() {
+        return Err(CoreError::Manifest(
+            "metapackage `sha256` is only valid with `url`".to_owned(),
+        ));
+    }
+    if let Some(ref ospm) = target.ospm {
+        validate_safe_label(&ospm.package, "ospm.package", 256)?;
+    }
+    Ok(())
+}
+
+fn validate_external_source(source: &ExternalSource) -> Outcome<()> {
+    match (&source.url, &source.github) {
+        (Some(url), None) => validate_download_url(url, "sources[].url")?,
+        (None, Some(gh)) => {
+            let parts: Vec<_> = gh.repo.split('/').collect();
+            if parts.len() != 2 || parts.iter().any(|p| p.is_empty() || p.contains("..")) {
+                return Err(CoreError::Manifest(
+                    "github.repo must be `owner/repo`".to_owned(),
+                ));
+            }
+            validate_safe_label(&gh.tag, "github.tag", 128)?;
+            validate_filename(&gh.asset)?;
+        }
+        _ => {
+            return Err(CoreError::Manifest(
+                "external source requires exactly one of `url` or `github`".to_owned(),
+            ));
+        }
+    }
+    normalize_hex_64(&source.sha256, "sources[].sha256")?;
+    if let Some(ref b3) = source.blake3 {
+        normalize_hex_64(b3, "sources[].blake3")?;
+    }
+    for member in &source.members {
+        validate_relative_path(member)?;
+    }
+    if let Some(ref verify_bin) = source.verify_bin {
+        validate_relative_path(verify_bin)?;
+    }
+    Ok(())
+}
+
+fn validate_install_spec(spec: &InstallSpec) -> Outcome<()> {
+    if let Some(ref script) = spec.script {
+        validate_script_path(script, "install.script")?;
+    }
+    if let Some(ref script) = spec.uninstall_script {
+        validate_script_path(script, "install.uninstall_script")?;
+    }
+    for d in &spec.dirs {
+        validate_action(&InstallAction::CreateDir {
+            root: d.root,
+            path: d.path.clone(),
+        })?;
+    }
+    for f in &spec.files {
+        validate_action(&InstallAction::CopyFile {
+            src: f.src.clone(),
+            root: f.root,
+            dest: f.dest.clone(),
+            executable: f.executable,
+            overwrite: f.overwrite,
+        })?;
+    }
+    for d in &spec.copy_dirs {
+        validate_action(&InstallAction::CopyDir {
+            src: d.src.clone(),
+            root: d.root,
+            dest: d.dest.clone(),
+            overwrite: d.overwrite,
+        })?;
+    }
+    for b in &spec.bins {
+        validate_action(&InstallAction::InstallBin {
+            src: b.src.clone(),
+            name: b.name.clone(),
+        })?;
+    }
+    for f in &spec.fonts {
+        validate_action(&InstallAction::InstallFont {
+            src: f.src.clone(),
+            name: f.name.clone(),
+        })?;
+    }
+    for i in &spec.icons {
+        validate_action(&InstallAction::InstallIcon {
+            src: i.src.clone(),
+            name: i.name.clone(),
+            size: i.size.clone(),
+        })?;
+    }
+    for d in &spec.desktop_icons {
+        validate_action(&InstallAction::InstallDesktopIcon {
+            name: d.name.clone(),
+            exec: d.exec.clone(),
+            icon: d.icon.clone(),
+            comment: d.comment.clone(),
+            categories: d.categories.clone(),
+            terminal: d.terminal,
+        })?;
+    }
+    for m in &spec.menu_entries {
+        validate_action(&InstallAction::InstallMenuEntry {
+            name: m.name.clone(),
+            exec: m.exec.clone(),
+            icon: m.icon.clone(),
+            comment: m.comment.clone(),
+            categories: m.categories.clone(),
+            terminal: m.terminal,
+            mime_types: m.mime_types.clone(),
+        })?;
+    }
+    for e in &spec.file_extensions {
+        validate_action(&InstallAction::RegisterFileExtension {
+            extension: e.extension.clone(),
+            mime_type: e.mime_type.clone(),
+            app_name: e.app_name.clone(),
+            exec: e.exec.clone(),
+            icon: e.icon.clone(),
+            description: e.description.clone(),
+        })?;
+    }
+    for c in &spec.configs {
+        validate_action(&InstallAction::WriteFile {
+            root: SafeRoot::Config,
+            dest: c.path.clone(),
+            content: c.content.clone(),
+            executable: false,
+            overwrite: c.overwrite,
+        })?;
+    }
+    Ok(())
+}
+
+fn validate_script_path(path: &str, field: &str) -> Outcome<()> {
+    validate_relative_path(path)?;
+    let lower = path.to_ascii_lowercase();
+    if !(lower.ends_with(".js")
+        || lower.ends_with(".mjs")
+        || lower.ends_with(".ts")
+        || lower.ends_with(".mts"))
+    {
+        return Err(CoreError::Manifest(format!(
+            "{field} must point to a .js, .mjs, .ts, or .mts file"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_https_url(url: &str, field: &str) -> Outcome<()> {
+    if !url.starts_with("https://")
+        || url.len() <= 8
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(CoreError::Manifest(format!(
+            "{field} must be a valid https:// URL"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_download_url(url: &str, field: &str) -> Outcome<()> {
+    let valid_scheme = url.starts_with("https://") || url.starts_with("file://");
+    if !valid_scheme || url.len() <= 8 || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(CoreError::Manifest(format!(
+            "{field} must be a valid https:// (or file:// for local testing) URL"
+        )));
+    }
+    Ok(())
+}

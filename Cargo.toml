@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+exclude = ["vendor/rs-ospm"]
+members = [
+    "crates/vaelget-core",
+    "crates/vaelget-config",
+    "crates/vaelget-state",
+    "crates/vaelget-manifest",
+    "crates/vaelget-script",
+    "crates/vaelget-installer",
+    "crates/vaelget-vpkg",
+    "crates/vaelget-registry",
+    "crates/vaelget-ospm",
+    "crates/vget",
+    "crates/vpm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.100.0"
+repository = "https://github.com/neotales/vaelget"
+authors = ["NeoTales", "x0craft"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = "warn"

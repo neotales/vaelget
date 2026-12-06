@@ -1,0 +1,32 @@
+schema_version = 1
+
+[package]
+id = "ripgrep-external"
+name = "ripgrep (External Verified Archive)"
+version = "14.1.0"
+kind = "external"
+description = "Example external upstream software manifest with mandatory SHA-256 verification"
+homepage = "https://github.com/BurntSushi/ripgrep"
+license = "MIT"
+tags = ["search", "external"]
+
+[[sources]]
+os = "linux"
+arch = "x86_64"
+url = "https://github.com/BurntSushi/ripgrep/releases/download/14.1.0/ripgrep-14.1.0-x86_64-unknown-linux-musl.tar.gz"
+sha256 = "f84757b07f425fe5cf11d87df6644691c644a5cd2348a2c670894272999d3ba7"
+format = "tar.gz"
+strip_components = 1
+members = ["rg"]
+verify_bin = "rg"
+
+[[install.bins]]
+src = "rg"
+name = "rg"
+
+[[install.menu_entries]]
+name = "ripgrep"
+exec = "rg"
+comment = "Fast line-oriented search tool"
+categories = ["Development", "Utility"]
+terminal = true
