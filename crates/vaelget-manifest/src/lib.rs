@@ -4,19 +4,25 @@
 
 pub mod action;
 pub mod compiler;
+pub mod demands;
 pub mod resolve;
 pub mod schema;
 
 pub use action::{
-    InstallAction, InstallPlan, PermissionPreset, RegistryHive, RegistryValueData, ServiceSpec,
-    ServiceTrigger, WindowsAclAccess, WindowsAclGrant, WindowsAclPrincipal, WindowsAclSpec,
-    folder_covers, registry_prefix_matches, validate_action, validate_action_with_demands,
+    CompletionShell, InstallAction, InstallPlan, PermissionPreset, RegistryHive, RegistryValueData,
+    ServiceSpec, ServiceTrigger, WindowsAclAccess, WindowsAclGrant, WindowsAclPrincipal,
+    WindowsAclSpec, folder_covers, registry_prefix_matches, validate_action,
+    validate_action_with_demands,
 };
-pub use compiler::compile_declarative_actions;
+pub use compiler::{
+    compile_declarative_actions, compile_declarative_actions_for_target, matches_target,
+};
+pub use demands::{DemandCategory, DemandItem, DemandRisk, DemandsReport};
 pub use schema::{
-    ArchiveFormat, BinSpec, ConfigFileSpec, DependencySpec, DesktopEntrySpec, DirCopySpec, DirSpec,
-    ExternalSource, ExtractArchiveSpec, FileCopySpec, FileExtensionSpec, FolderDemand, FontSpec,
-    GithubReleaseRef, IconSpec, InstallSpec, ManifestDemands, ManifestFormat, MenuEntrySpec,
-    MetaTarget, OspmTarget, PackageKind, PackageMetadata, PermissionSpec, VaelManifest,
+    ArchiveFormat, BinEntry, BinSpec, CompletionSpec, ConfigFileSpec, DependencySpec,
+    DesktopEntrySpec, DirCopySpec, DirSpec, EnvVarSpec, ExternalSource, ExtractArchiveSpec,
+    FileCopySpec, FileExtensionSpec, FolderDemand, FontSpec, GithubReleaseRef, IconSpec,
+    InstallSpec, ManPageSpec, ManifestDemands, ManifestFormat, MenuEntrySpec, MetaTarget,
+    OspmTarget, PackageKind, PackageMetadata, PathEntrySpec, PermissionSpec, VaelManifest,
     WinRegistrySpec,
 };

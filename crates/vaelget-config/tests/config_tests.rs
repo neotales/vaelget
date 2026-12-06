@@ -155,3 +155,74 @@ fn resolves_platform_roots_for_all_oses_and_sandbox() {
     .unwrap();
     assert_eq!(bin.path(), Path::new("/home/alice/.local/bin"));
 }
+
+#[test]
+fn resolves_versioned_side_by_side_and_extended_roots() {
+    let pkg = PackageId::new("ripgrep").unwrap();
+    let bases = PlatformEnvBases {
+        home: Some("/home/alice".into()),
+        local_app_data: Some("/win/local".into()),
+        program_data: Some("/win/progdata".into()),
+        ..Default::default()
+    };
+
+    let linux_machine =
+        PlatformRoots::resolve(InstallScope::Global, TargetOs::Linux, &bases, &pkg, None).unwrap();
+    assert_eq!(
+        linux_machine.get(SafeRoot::Completions),
+        Path::new("/usr/local/share/vaelget/completions")
+    );
+    assert_eq!(
+        linux_machine.get(SafeRoot::Man),
+        Path::new("/usr/local/share/man")
+    );
+    assert_eq!(
+        linux_machine.get(SafeRoot::Env),
+        Path::new("/etc/profile.d")
+    );
+
+    let sbs_v1 = PlatformRoots::resolve_versioned(
+        InstallScope::User,
+        TargetOs::Linux,
+        &bases,
+        &pkg,
+        "14.1.0",
+        Some(Path::new("/tmp/sbs")),
+    )
+    .unwrap();
+    assert_eq!(
+        sbs_v1.get(SafeRoot::Bin),
+        Path::new("/tmp/sbs/user/installs/ripgrep/14.1.0/bin")
+    );
+    assert_eq!(
+        sbs_v1.get(SafeRoot::Data),
+        Path::new("/tmp/sbs/user/installs/ripgrep/14.1.0/data")
+    );
+    assert_eq!(sbs_v1.get(SafeRoot::Env), Path::new("/tmp/sbs/user/env.d"));
+
+    let win_ver = PlatformRoots::version_dir(
+        InstallScope::Global,
+        TargetOs::Windows,
+        &bases,
+        &pkg,
+        "14.1.0",
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        win_ver,
+        Path::new("/win/progdata/Vaelget/installs/ripgrep/14.1.0")
+    );
+
+    assert!(
+        PlatformRoots::version_dir(
+            InstallScope::User,
+            TargetOs::Linux,
+            &bases,
+            &pkg,
+            "../escape",
+            None,
+        )
+        .is_err()
+    );
+}

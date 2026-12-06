@@ -7,13 +7,14 @@ pub mod journal;
 pub mod path_safety;
 pub mod target;
 
-use std::{error::Error, fmt};
+use std::{error::Error, fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
 pub use checksum::{Checksum, blake3_hex, sha256_hex};
 pub use journal::{
-    InstallJournal, InstalledArtifact, InstalledPackage, MemoryJournal, now_epoch_string,
+    InstallJournal, InstalledArtifact, InstalledPackage, InstalledVersion, MemoryJournal,
+    now_epoch_string,
 };
 pub use path_safety::{
     is_dangerous_file_extension, validate_env_key, validate_exec_ref, validate_extension,
@@ -231,7 +232,8 @@ impl PackageTarget {
 pub enum InstallScope {
     /// User-local installation (e.g., `~/.local`, `%LOCALAPPDATA%`).
     User,
-    /// System-wide installation (e.g., `/usr/local`, `%PROGRAMDATA%`).
+    /// Machine-wide / system installation (e.g., `/usr/local`, `%PROGRAMDATA%`).
+    #[serde(alias = "machine", alias = "system")]
     Global,
 }
 
@@ -243,11 +245,33 @@ impl InstallScope {
             Self::Global => "global",
         }
     }
+
+    /// Returns a human-friendly scope label (`"user"` or `"machine (global)"`).
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Global => "machine (global)",
+        }
+    }
 }
 
 impl fmt::Display for InstallScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for InstallScope {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "user" => Ok(Self::User),
+            "global" | "machine" | "system" => Ok(Self::Global),
+            _ => Err(CoreError::InvalidIdentity(
+                "invalid install scope (expected user, global, or machine)",
+            )),
+        }
     }
 }
 
@@ -278,6 +302,12 @@ pub enum SafeRoot {
     Menu,
     /// MIME / file-extension registration directory.
     Mime,
+    /// Managed shell completion scripts root (`bash`, `zsh`, `fish`, `powershell`, `nushell`).
+    Completions,
+    /// Managed manual pages root (`man1`..`man8`, Unix).
+    Man,
+    /// Managed shell/environment profile fragments root (`demands.env = true`).
+    Env,
     /// Ephemeral per-install temporary scratch directory (`SafeRoot::Tmp`).
     Tmp,
     /// OS background service / scheduled task definition root (managed ONLY by `InstallService`).
@@ -300,6 +330,9 @@ impl SafeRoot {
             Self::Desktop => "desktop",
             Self::Menu => "menu",
             Self::Mime => "mime",
+            Self::Completions => "completions",
+            Self::Man => "man",
+            Self::Env => "env",
             Self::Tmp => "tmp",
             Self::Services => "services",
             Self::Registry => "registry",

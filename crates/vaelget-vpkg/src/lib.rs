@@ -14,8 +14,13 @@ use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 use tar::{Archive, Builder, Header};
-use vaelget_core::{Checksum, CoreError, Outcome, PackageId, sha256_hex, validate_relative_path};
-use vaelget_manifest::{ManifestFormat, PackageKind, VaelManifest};
+use vaelget_core::{
+    Checksum, CoreError, Outcome, PackageId, sha256_hex, validate_filename, validate_relative_path,
+};
+use vaelget_manifest::{
+    BinEntry, InstallSpec, ManifestDemands, ManifestFormat, PackageKind, PackageMetadata,
+    VaelManifest,
+};
 
 const MAX_VPKG_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_VPKG_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
@@ -127,6 +132,43 @@ impl VpkgBuilder {
             entries,
             compression_level: DEFAULT_ZSTD_LEVEL,
         })
+    }
+
+    /// Builds a single-binary `.vpkg` package in memory without requiring a `vpkg.toml` file.
+    pub fn for_binary(
+        id: PackageId,
+        version: impl Into<String>,
+        bin_name: &str,
+        bytes: impl Into<Vec<u8>>,
+    ) -> Outcome<Self> {
+        let safe_bin = validate_filename(bin_name)?;
+        let bin_rel = format!("bin/{safe_bin}");
+        let name = id.as_str().to_owned();
+        let manifest = VaelManifest {
+            schema_version: 1,
+            package: PackageMetadata {
+                id,
+                name,
+                version: version.into(),
+                kind: PackageKind::Package,
+                description: None,
+                homepage: None,
+                license: None,
+                authors: Vec::new(),
+                tags: Vec::new(),
+            },
+            demands: ManifestDemands::default(),
+            dependencies: Vec::new(),
+            targets: Vec::new(),
+            sources: Vec::new(),
+            install: InstallSpec {
+                bin: Some(BinEntry::Path(bin_rel.clone())),
+                ..Default::default()
+            },
+        };
+        let mut builder = Self::new(manifest)?;
+        builder.add_file(&bin_rel, bytes, true)?;
+        Ok(builder)
     }
 
     /// Returns the parsed manifest associated with this builder.
@@ -354,6 +396,37 @@ pub fn pack(source_dir: &Path, output_vpkg: &Path) -> Outcome<VpkgMetadata> {
         builder.add_scripts_dir(&scripts_dir)?;
     }
 
+    builder.write_file(output_vpkg)
+}
+
+/// Packs a single standalone binary at `bin_path` into a deterministic `.vpkg` archive
+/// at `output_vpkg` without needing any manifest file or directory structure.
+pub fn pack_binary(
+    bin_path: &Path,
+    id: PackageId,
+    version: &str,
+    bin_name: Option<&str>,
+    output_vpkg: &Path,
+) -> Outcome<VpkgMetadata> {
+    let meta = fs::symlink_metadata(bin_path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CoreError::Archive(format!(
+            "binary source {} must be a real regular file",
+            bin_path.display()
+        )));
+    }
+    let resolved_name = match bin_name {
+        Some(n) => validate_filename(n)?,
+        None => {
+            let base = bin_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| CoreError::Archive("invalid binary filename".to_owned()))?;
+            validate_filename(base)?
+        }
+    };
+    let bytes = fs::read(bin_path)?;
+    let builder = VpkgBuilder::for_binary(id, version, &resolved_name, bytes)?;
     builder.write_file(output_vpkg)
 }
 

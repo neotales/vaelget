@@ -387,3 +387,177 @@ fn packs_installs_verifies_and_uninstalls_advanced_vpkg_with_demands() {
             .exists()
     );
 }
+
+#[test]
+fn cli_demands_pack_bin_side_by_side_use_versions_and_machine_scope() {
+    let tmp = tempdir().unwrap();
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let install_root = tmp.path().join("cli-root");
+
+    // 1. `vget demands` reports services, tmp, folders, win_registry upfront.
+    let demands_out = Command::new(vget_bin())
+        .args(["--os", "linux", "--arch", "x86_64", "demands"])
+        .arg(repo_root.join("examples/advanced-vpkg/vpkg.toml"))
+        .output()
+        .unwrap();
+    assert!(demands_out.status.success());
+    let demands_text = String::from_utf8_lossy(&demands_out.stdout);
+    assert!(demands_text.contains("Demands for advanced-vpkg"));
+    assert!(demands_text.contains("systemd unit/timer"));
+
+    // 2. Policy flags `--deny-scripts` and `--deny-services` reject gated installs cleanly.
+    assert!(
+        !Command::new(vget_bin())
+            .arg("--root")
+            .arg(&install_root)
+            .args([
+                "--os",
+                "linux",
+                "--arch",
+                "x86_64",
+                "install",
+                "--deny-services"
+            ])
+            .arg(repo_root.join("examples/advanced-vpkg/vpkg.toml"))
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // 3. `vget pack-bin` packs a bare executable with no manifest file.
+    let bin_v1 = tmp.path().join("tiny_v1");
+    let bin_v2 = tmp.path().join("tiny_v2");
+    fs::write(&bin_v1, b"#!/bin/sh\necho tiny-1.0\n").unwrap();
+    fs::write(&bin_v2, b"#!/bin/sh\necho tiny-2.0\n").unwrap();
+    let packed_vpkg = tmp.path().join("tiny.vpkg");
+    assert!(
+        Command::new(vget_bin())
+            .args(["pack-bin"])
+            .arg(&bin_v1)
+            .args(["--id", "tiny", "--version", "1.0.0", "--name", "tiny", "-o"])
+            .arg(&packed_vpkg)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(packed_vpkg.is_file());
+
+    // 4. `vget install --side-by-side` + `vget install-bin --side-by-side` + `versions` + `use` + `uninstall --version`.
+    assert!(
+        Command::new(vget_bin())
+            .arg("--root")
+            .arg(&install_root)
+            .args([
+                "--os",
+                "linux",
+                "--arch",
+                "x86_64",
+                "install",
+                "--side-by-side"
+            ])
+            .arg(&packed_vpkg)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(vget_bin())
+            .arg("--root")
+            .arg(&install_root)
+            .args(["--os", "linux", "--arch", "x86_64", "install-bin"])
+            .arg(&bin_v2)
+            .args([
+                "--id",
+                "tiny",
+                "--version",
+                "2.0.0",
+                "--name",
+                "tiny",
+                "--side-by-side"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let versions_out = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&install_root)
+        .args(["versions", "tiny"])
+        .output()
+        .unwrap();
+    assert!(versions_out.status.success());
+    let ver_text = String::from_utf8_lossy(&versions_out.stdout);
+    assert!(ver_text.contains("tiny 1.0.0"));
+    assert!(ver_text.contains("* tiny 2.0.0"));
+
+    assert!(
+        Command::new(vget_bin())
+            .arg("--root")
+            .arg(&install_root)
+            .args(["--os", "linux", "--arch", "x86_64", "use", "tiny@1.0.0"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let shim_after_use = fs::read_to_string(install_root.join("user/bin/tiny")).unwrap();
+    assert!(shim_after_use.contains("tiny/1.0.0/bin/tiny"));
+
+    assert!(
+        Command::new(vget_bin())
+            .arg("--root")
+            .arg(&install_root)
+            .args([
+                "--os",
+                "linux",
+                "--arch",
+                "x86_64",
+                "uninstall",
+                "tiny",
+                "--version",
+                "1.0.0"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        !install_root
+            .join("user/installs/tiny/1.0.0/bin/tiny")
+            .exists()
+    );
+    let shim_after_un = fs::read_to_string(install_root.join("user/bin/tiny")).unwrap();
+    assert!(shim_after_un.contains("tiny/2.0.0/bin/tiny"));
+
+    // 5. `--scope machine` installs into global/machine sandbox paths.
+    assert!(
+        Command::new(vget_bin())
+            .arg("--root")
+            .arg(&install_root)
+            .args([
+                "--scope",
+                "machine",
+                "--os",
+                "linux",
+                "--arch",
+                "x86_64",
+                "install-bin"
+            ])
+            .arg(&bin_v1)
+            .args([
+                "--id",
+                "sys-tiny",
+                "--version",
+                "1.0.0",
+                "--name",
+                "sys-tiny"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(install_root.join("global/bin/sys-tiny").is_file());
+}
