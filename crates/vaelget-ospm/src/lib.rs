@@ -8,30 +8,33 @@ pub mod process;
 
 use std::sync::Arc;
 
-pub use neotales_ospm_archives::{aqua, archive, github, gitlab, release, win_installer};
-pub use neotales_ospm_brew_cli::Brew;
+pub use neotales_ospm::archives::{aqua, archive, github, gitlab, release};
+pub use neotales_ospm::lang_tools::cargo::Cargo;
+pub use neotales_ospm::lang_tools::dotnet::{DotnetError, DotnetTool, DotnetToolScope};
+pub use neotales_ospm::lang_tools::go::Go;
+pub use neotales_ospm::lang_tools::pnpm::Pnpm;
+pub use neotales_ospm::lang_tools::{
+    bun as bun_tool, cabal as cabal_cli, cargo as cargo_tool, composer as composer_cli,
+    dotnet as dotnet_tool, gem as gem_cli, go as go_tool, jbang as jbang_cli,
+    luarocks as luarocks_cli, mint as mint_cli, mix as mix_escript, pnpm as pnpm_tool,
+    rv as rv_tool, uv as uv_tool,
+};
+pub use neotales_ospm::linux::apt_cli::Apt;
+pub use neotales_ospm::linux::pacman_cli::Pacman;
+pub use neotales_ospm::linux::{
+    apt as apt_native, aur as aur_upstream, dnf_cli, flatpak as flatpak_native, flatpak_cli,
+    pacman as pacman_native, rpm as rpm_native, yum_cli,
+};
+pub use neotales_ospm::unix::brew::Brew;
+pub use neotales_ospm::unix::freebsd_ports::{FreeBsdPorts, PortOrigin, PortsError};
+pub use neotales_ospm::unix::macports_cli::{MacPorts, MacPortsError};
+pub use neotales_ospm::windows::{
+    chocolatey_cli, scoop_cli, win_installer, winget as winget_native, winget_cli,
+};
 pub use neotales_ospm_core::{
     Install, InstallFile, IsInstalled, List, Package, PackageName, Pin, QueryOptions, Remove,
     Search, Sources, Update, UpdateSources,
 };
-pub use neotales_ospm_freebsd_ports_cli::{FreeBsdPorts, PortOrigin, PortsError};
-pub use neotales_ospm_lang_tools::cargo::Cargo;
-pub use neotales_ospm_lang_tools::dotnet::{DotnetError, DotnetTool, DotnetToolScope};
-pub use neotales_ospm_lang_tools::go::Go;
-pub use neotales_ospm_lang_tools::pnpm::Pnpm;
-pub use neotales_ospm_lang_tools::{
-    cabal as cabal_cli, cargo as cargo_tool, composer as composer_cli, dotnet as dotnet_tool,
-    gem as gem_cli, go as go_tool, jbang as jbang_cli, luarocks as luarocks_cli, mint as mint_cli,
-    mix as mix_escript, pnpm as pnpm_tool, rv as rv_tool, uv as uv_tool,
-};
-pub use neotales_ospm_linux::apt_cli::Apt;
-pub use neotales_ospm_linux::pacman_cli::Pacman;
-pub use neotales_ospm_linux::{
-    apt as apt_native, aur as aur_upstream, dnf_cli, flatpak as flatpak_native, flatpak_cli,
-    pacman as pacman_native, rpm as rpm_native, yum_cli,
-};
-pub use neotales_ospm_macos::macports_cli::{MacPorts, MacPortsError};
-pub use neotales_ospm_windows::{chocolatey_cli, scoop_cli, winget as winget_native, winget_cli};
 
 pub use adapters::{
     AdapterError, Aur, AurRpcTransport, Chocolatey, Dnf, Flatpak, Scoop, UreqAurTransport, Winget,

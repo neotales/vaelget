@@ -1286,41 +1286,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9a08406b6043f4ecea269cd4ef3e7e59a303cf7b0bb9a9d0d08ef9a5ae5187ee"
 
 [[package]]
-name = "neotales-ospm-apt"
+name = "neotales-ospm"
 version = "0.0.0-alpha.0"
 dependencies = [
- "libloading",
+ "neotales-ospm-archives",
  "neotales-ospm-core",
+ "neotales-ospm-lang-tools",
+ "neotales-ospm-linux",
+ "neotales-ospm-unix",
+ "neotales-ospm-windows",
 ]
 
 [[package]]
-name = "neotales-ospm-apt-cli"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-core",
-]
-
-[[package]]
-name = "neotales-ospm-aqua"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-archive",
- "neotales-ospm-github",
- "neotales-ospm-release",
- "regex",
- "serde",
- "serde-saphyr",
-]
-
-[[package]]
-name = "neotales-ospm-archive"
+name = "neotales-ospm-archives"
 version = "0.0.0-alpha.0"
 dependencies = [
  "bzip2",
  "flate2",
  "globset",
+ "neotales-ospm-core",
  "regex",
  "reqwest",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
  "sha2",
  "tar",
  "tempfile",
@@ -1329,315 +1318,47 @@ dependencies = [
 ]
 
 [[package]]
-name = "neotales-ospm-archives"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-aqua",
- "neotales-ospm-archive",
- "neotales-ospm-core",
- "neotales-ospm-github",
- "neotales-ospm-gitlab",
- "neotales-ospm-release",
- "neotales-ospm-win-installer",
-]
-
-[[package]]
-name = "neotales-ospm-aur"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-core",
- "reqwest",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "neotales-ospm-brew-cli"
-version = "0.0.0-alpha.0"
-dependencies = [
- "serde_json",
-]
-
-[[package]]
-name = "neotales-ospm-cabal-cli"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-core",
-]
-
-[[package]]
-name = "neotales-ospm-cargo-cli"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-core",
-]
-
-[[package]]
-name = "neotales-ospm-chocolatey-cli"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-core",
-]
-
-[[package]]
-name = "neotales-ospm-composer-cli"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-core",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "neotales-ospm-core"
 version = "0.0.0-alpha.0"
-
-[[package]]
-name = "neotales-ospm-dnf-cli"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-core",
-]
-
-[[package]]
-name = "neotales-ospm-dotnet-tool"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-core",
-]
-
-[[package]]
-name = "neotales-ospm-flatpak"
-version = "0.0.0-alpha.0"
-dependencies = [
- "libloading",
- "neotales-ospm-core",
-]
-
-[[package]]
-name = "neotales-ospm-flatpak-cli"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-core",
-]
-
-[[package]]
-name = "neotales-ospm-freebsd-ports-cli"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-core",
-]
-
-[[package]]
-name = "neotales-ospm-gem-cli"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-core",
-]
-
-[[package]]
-name = "neotales-ospm-github"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-archive",
- "neotales-ospm-release",
- "reqwest",
- "serde",
-]
-
-[[package]]
-name = "neotales-ospm-gitlab"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-archive",
- "neotales-ospm-release",
- "reqwest",
- "serde",
-]
-
-[[package]]
-name = "neotales-ospm-go-cli"
-version = "0.0.0-alpha.0"
-
-[[package]]
-name = "neotales-ospm-jbang-cli"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-core",
-]
 
 [[package]]
 name = "neotales-ospm-lang-tools"
 version = "0.0.0-alpha.0"
 dependencies = [
- "neotales-ospm-cabal-cli",
- "neotales-ospm-cargo-cli",
- "neotales-ospm-composer-cli",
  "neotales-ospm-core",
- "neotales-ospm-dotnet-tool",
- "neotales-ospm-gem-cli",
- "neotales-ospm-go-cli",
- "neotales-ospm-jbang-cli",
- "neotales-ospm-luarocks-cli",
- "neotales-ospm-mint-cli",
- "neotales-ospm-mix-escript",
- "neotales-ospm-pnpm-cli",
- "neotales-ospm-rv-tool",
- "neotales-ospm-uv-tool",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
 name = "neotales-ospm-linux"
 version = "0.0.0-alpha.0"
 dependencies = [
- "neotales-ospm-apt",
- "neotales-ospm-apt-cli",
- "neotales-ospm-aur",
- "neotales-ospm-core",
- "neotales-ospm-dnf-cli",
- "neotales-ospm-flatpak",
- "neotales-ospm-flatpak-cli",
- "neotales-ospm-pacman",
- "neotales-ospm-pacman-cli",
- "neotales-ospm-rpm",
- "neotales-ospm-yum-cli",
-]
-
-[[package]]
-name = "neotales-ospm-luarocks-cli"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-core",
-]
-
-[[package]]
-name = "neotales-ospm-macos"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-core",
- "neotales-ospm-macports-cli",
- "neotales-ospm-mint-cli",
-]
-
-[[package]]
-name = "neotales-ospm-macports-cli"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-core",
-]
-
-[[package]]
-name = "neotales-ospm-mint-cli"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-core",
-]
-
-[[package]]
-name = "neotales-ospm-mix-escript"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-core",
-]
-
-[[package]]
-name = "neotales-ospm-pacman"
-version = "0.0.0-alpha.0"
-dependencies = [
  "libloading",
  "neotales-ospm-core",
-]
-
-[[package]]
-name = "neotales-ospm-pacman-cli"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-core",
-]
-
-[[package]]
-name = "neotales-ospm-pnpm-cli"
-version = "0.0.0-alpha.0"
-dependencies = [
- "serde_json",
-]
-
-[[package]]
-name = "neotales-ospm-release"
-version = "0.0.0-alpha.0"
-
-[[package]]
-name = "neotales-ospm-rpm"
-version = "0.0.0-alpha.0"
-dependencies = [
- "libloading",
- "neotales-ospm-core",
-]
-
-[[package]]
-name = "neotales-ospm-rv-tool"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-core",
- "serde_json",
-]
-
-[[package]]
-name = "neotales-ospm-scoop-cli"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-core",
-]
-
-[[package]]
-name = "neotales-ospm-uv-tool"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-core",
-]
-
-[[package]]
-name = "neotales-ospm-win-installer"
-version = "0.0.0-alpha.0"
-dependencies = [
  "reqwest",
- "sha2",
- "tempfile",
- "zip",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "neotales-ospm-unix"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "neotales-ospm-core",
+ "serde_json",
 ]
 
 [[package]]
 name = "neotales-ospm-windows"
 version = "0.0.0-alpha.0"
 dependencies = [
- "neotales-ospm-chocolatey-cli",
- "neotales-ospm-core",
- "neotales-ospm-scoop-cli",
- "neotales-ospm-win-installer",
- "neotales-ospm-winget",
- "neotales-ospm-winget-cli",
-]
-
-[[package]]
-name = "neotales-ospm-winget"
-version = "0.0.0-alpha.0"
-dependencies = [
  "libloading",
  "neotales-ospm-core",
-]
-
-[[package]]
-name = "neotales-ospm-winget-cli"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-core",
-]
-
-[[package]]
-name = "neotales-ospm-yum-cli"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-ospm-core",
+ "reqwest",
+ "sha2",
+ "tempfile",
+ "zip",
 ]
 
 [[package]]
@@ -3221,14 +2942,8 @@ dependencies = [
 name = "vaelget-ospm"
 version = "0.1.0"
 dependencies = [
- "neotales-ospm-archives",
- "neotales-ospm-brew-cli",
+ "neotales-ospm",
  "neotales-ospm-core",
- "neotales-ospm-freebsd-ports-cli",
- "neotales-ospm-lang-tools",
- "neotales-ospm-linux",
- "neotales-ospm-macos",
- "neotales-ospm-windows",
  "serde",
  "serde_json",
  "ureq",
