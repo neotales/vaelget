@@ -17,13 +17,11 @@ clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
-toml = "0.8"
 vaelget-config = { path = "../vaelget-config" }
 vaelget-core = { path = "../vaelget-core" }
 vaelget-installer = { path = "../vaelget-installer" }
 vaelget-manifest = { path = "../vaelget-manifest" }
 vaelget-registry = { path = "../vaelget-registry" }
-vaelget-script = { path = "../vaelget-script" }
 vaelget-state = { path = "../vaelget-state" }
 vaelget-vpkg = { path = "../vaelget-vpkg" }
 

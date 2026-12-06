@@ -1,9 +1,15 @@
-//! Integration tests for `vaelget-vpkg` packing, inspection, and verification.
+//! Integration tests for `vaelget-vpkg` packing, programmatic building,
+//! streaming inspection, manifest-only containers, and verification.
 
 use std::fs;
+use std::io::Cursor;
 
 use tempfile::tempdir;
-use vaelget_vpkg::{inspect, pack, verify_and_extract};
+use vaelget_manifest::{ManifestFormat, VaelManifest};
+use vaelget_vpkg::{
+    VpkgBuilder, inspect, inspect_bytes, inspect_reader, pack, verify_and_extract,
+    verify_and_extract_bytes, verify_and_extract_reader,
+};
 
 #[test]
 fn packs_inspects_and_verifies_vpkg_deterministically() {
@@ -79,4 +85,162 @@ kind = "package"
     pack(&src, &vpkg).unwrap();
     let staging = tmp.path().join("staging");
     assert!(verify_and_extract(&vpkg, None, &staging).is_err());
+}
+
+#[test]
+fn builder_matches_pack_and_supports_streaming_bytes_and_reader() {
+    let tmp = tempdir().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(src.join("files/bin")).unwrap();
+    fs::create_dir_all(src.join("scripts")).unwrap();
+
+    let toml_raw = r#"
+schema_version = 1
+
+[package]
+id = "builder-app"
+name = "Builder App"
+version = "1.2.3"
+kind = "package"
+
+[install]
+script = "scripts/install.js"
+"#;
+    let payload = b"#!/bin/sh\necho built\n";
+    let script = b"export function install(vg) { vg.installBin('bin/built'); }\n";
+
+    fs::write(src.join("vpkg.toml"), toml_raw).unwrap();
+    fs::write(src.join("files/bin/built"), payload).unwrap();
+    fs::write(src.join("scripts/install.js"), script).unwrap();
+
+    let packed_path = tmp.path().join("packed.vpkg");
+    let packed_meta = pack(&src, &packed_path).unwrap();
+
+    let mut builder = VpkgBuilder::from_toml(toml_raw).unwrap();
+    builder
+        .add_file("bin/built", payload.to_vec(), false)
+        .unwrap()
+        .add_script("install.js", script.to_vec())
+        .unwrap();
+    let (bytes, built_meta) = builder.build_bytes().unwrap();
+
+    assert_eq!(built_meta.sha256, packed_meta.sha256);
+    assert_eq!(built_meta.archive_bytes, packed_meta.archive_bytes);
+    assert_eq!(built_meta.file_count, 2);
+
+    let info_bytes = inspect_bytes(&bytes).unwrap();
+    assert!(!info_bytes.is_manifest_only());
+    assert_eq!(info_bytes.manifest.package.id.as_str(), "builder-app");
+
+    let info_reader = inspect_reader(Cursor::new(&bytes)).unwrap();
+    assert_eq!(info_reader, info_bytes);
+
+    let staging_a = tmp.path().join("staging_a");
+    let unpacked_a =
+        verify_and_extract_bytes(&bytes, Some(&built_meta.sha256), &staging_a).unwrap();
+    assert!(!unpacked_a.is_manifest_only());
+    assert_eq!(unpacked_a.staging_files, vec!["bin/built"]);
+    assert!(staging_a.join("bin/built").is_file());
+
+    let staging_b = tmp.path().join("staging_b");
+    let unpacked_b =
+        verify_and_extract_reader(Cursor::new(&bytes), Some(&built_meta.sha256), &staging_b)
+            .unwrap();
+    assert_eq!(unpacked_b.archive_sha256, unpacked_a.archive_sha256);
+    assert!(staging_b.join("bin/built").is_file());
+
+    // Also verify VpkgBuilder::new(VaelManifest) programmatic serialization roundtrip.
+    let parsed = VaelManifest::parse(toml_raw, ManifestFormat::Toml).unwrap();
+    let mut mem_builder = VpkgBuilder::new(parsed).unwrap();
+    mem_builder
+        .add_file("files/bin/built", payload.to_vec(), true)
+        .unwrap()
+        .add_script("scripts/install.js", script.to_vec())
+        .unwrap();
+    let (mem_bytes, mem_meta) = mem_builder.build_bytes().unwrap();
+    let mem_info = inspect_bytes(&mem_bytes).unwrap();
+    assert_eq!(mem_info.archive_sha256, mem_meta.sha256);
+    assert_eq!(mem_info.manifest.package.id.as_str(), "builder-app");
+}
+
+#[test]
+fn packs_and_extracts_manifest_only_external_and_meta_vpkg() {
+    let tmp = tempdir().unwrap();
+
+    // 1. Manifest-only external .vpkg (with optional install script, no files/)
+    let ext_toml = r#"
+schema_version = 1
+
+[package]
+id = "ext-tool"
+name = "External Tool"
+version = "0.5.0"
+kind = "external"
+
+[[sources]]
+os = "linux"
+arch = "x86_64"
+url = "https://example.invalid/ext-tool.tar.gz"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[install]
+script = "scripts/install.js"
+"#;
+    let mut ext_builder = VpkgBuilder::from_toml(ext_toml).unwrap();
+    assert!(
+        ext_builder
+            .add_file("bin/nope", b"nope".to_vec(), true)
+            .is_err(),
+        "external .vpkg must reject embedded files/"
+    );
+    ext_builder
+        .add_script("install.js", b"export function install(vg) {}\n".to_vec())
+        .unwrap();
+    let (ext_bytes, ext_meta) = ext_builder.build_bytes().unwrap();
+    assert_eq!(ext_meta.file_count, 1);
+
+    let ext_info = inspect_bytes(&ext_bytes).unwrap();
+    assert!(ext_info.is_manifest_only());
+    let ext_staging = tmp.path().join("ext_staging");
+    let ext_unpacked = verify_and_extract_bytes(&ext_bytes, None, &ext_staging).unwrap();
+    assert!(ext_unpacked.is_manifest_only());
+    assert!(ext_unpacked.install_script.is_some());
+
+    // 2. Directory-packed manifest-only meta .vpkg
+    let meta_src = tmp.path().join("meta-src");
+    fs::create_dir_all(&meta_src).unwrap();
+    fs::write(
+        meta_src.join("vpkg.toml"),
+        r#"
+schema_version = 1
+
+[package]
+id = "meta-bundle"
+name = "Meta Bundle"
+version = "2.0.0"
+kind = "meta"
+
+[[targets]]
+os = "linux"
+arch = "x86_64"
+package = "ext-tool"
+"#,
+    )
+    .unwrap();
+    let meta_vpkg = tmp.path().join("meta-bundle.vpkg");
+    let meta_packed = pack(&meta_src, &meta_vpkg).unwrap();
+    assert_eq!(meta_packed.file_count, 0);
+
+    let meta_info = inspect(&meta_vpkg).unwrap();
+    assert!(meta_info.is_manifest_only());
+    let meta_staging = tmp.path().join("meta_staging");
+    let meta_unpacked =
+        verify_and_extract(&meta_vpkg, Some(&meta_packed.sha256), &meta_staging).unwrap();
+    assert!(meta_unpacked.is_manifest_only());
+    assert!(meta_unpacked.install_script.is_none());
+
+    // Programmatic meta builder rejects scripts too.
+    let meta_parsed = meta_info.manifest;
+    let mut meta_builder = VpkgBuilder::new(meta_parsed).unwrap();
+    assert!(meta_builder.add_script("install.js", b"".to_vec()).is_err());
 }

@@ -10,21 +10,18 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use tempfile::tempdir;
 use vaelget_config::{PlatformEnvBases, PlatformRoots};
-use vaelget_core::{
-    CoreError, InstallScope, Outcome, PackageId, TargetOs, TargetTriple, sha256_hex,
-};
+use vaelget_core::{CoreError, InstallScope, Outcome, PackageId, TargetOs, TargetTriple};
 use vaelget_installer::download::{download_to_path, fetch_and_extract_external};
-use vaelget_installer::{InstallOptions, execute_plan, uninstall_package, verify_package};
-use vaelget_manifest::{
-    InstallAction, InstallPlan, PackageKind, VaelManifest, compile_declarative_actions,
-    validate_action_with_demands,
+use vaelget_installer::{
+    CompiledPackage, PackageSource, PrepareOptions, compile_actions, execute_plan, prepare_package,
+    uninstall_package, verify_package,
 };
+use vaelget_manifest::{InstallPlan, VaelManifest};
 use vaelget_registry::{
     RegistryClient, ResolvedArtifact, init_registry, publish_manifest, publish_vpkg,
 };
-use vaelget_script::{ScriptContext, ScriptOptions, run_install_script_with_demands};
 use vaelget_state::StateStore;
-use vaelget_vpkg::{inspect, pack, verify_and_extract};
+use vaelget_vpkg::{inspect, pack};
 
 #[derive(Parser)]
 #[command(
@@ -364,21 +361,13 @@ fn run(cli: Cli) -> Outcome<()> {
                 fs::create_dir_all(parent)?;
             }
             let mut store = StateStore::open(&db_path)?;
+            let install_opts = compiled.install_options(cli.force, cli.root.is_some());
             let report = execute_plan(
                 &compiled.plan,
                 staging.path(),
                 &roots,
                 &mut store,
-                &InstallOptions {
-                    scope,
-                    target_os: target.os,
-                    package_kind: compiled.package_kind,
-                    source_label: compiled.source_label,
-                    manifest_sha256: compiled.manifest_sha256,
-                    force_overwrite: cli.force,
-                    sandboxed: cli.root.is_some(),
-                    demands: compiled.plan.demands.clone(),
-                },
+                &install_opts,
             )?;
             if cli.json {
                 println!(
@@ -581,13 +570,6 @@ fn run(cli: Cli) -> Outcome<()> {
     }
 }
 
-struct CompiledInstall {
-    plan: InstallPlan,
-    package_kind: String,
-    source_label: String,
-    manifest_sha256: String,
-}
-
 fn prepare_target(
     target_arg: &str,
     scope: InstallScope,
@@ -595,26 +577,25 @@ fn prepare_target(
     registry: Option<&str>,
     allow_file_urls: bool,
     staging_dir: &Path,
-) -> Outcome<CompiledInstall> {
+) -> Outcome<CompiledPackage> {
+    let prep_opts = PrepareOptions {
+        scope,
+        target: target.clone(),
+        allow_file_urls,
+        expected_sha256: None,
+    };
     let as_path = Path::new(target_arg);
     if as_path.is_file() {
         let is_vpkg = as_path
             .extension()
             .and_then(|s| s.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("vpkg"));
-        if is_vpkg {
-            return compile_from_vpkg(as_path, None, scope, target, staging_dir);
-        }
-        let manifest = VaelManifest::from_file(as_path)?;
-        return compile_from_manifest(
-            &manifest,
-            as_path.parent().unwrap_or_else(|| Path::new(".")),
-            scope,
-            target,
-            allow_file_urls,
-            staging_dir,
-            format!("file:{}", as_path.display()),
-        );
+        let source = if is_vpkg {
+            PackageSource::VpkgFile(as_path)
+        } else {
+            PackageSource::ManifestFile(as_path)
+        };
+        return prepare_package(source, staging_dir, &prep_opts);
     }
 
     let reg_loc = registry.ok_or_else(|| {
@@ -629,40 +610,54 @@ fn prepare_target(
         ResolvedArtifact::Vpkg {
             location, sha256, ..
         } => {
+            let vpkg_opts = PrepareOptions {
+                expected_sha256: Some(sha256),
+                ..prep_opts
+            };
             if location.starts_with("https://") || location.starts_with("file://") {
                 let downloaded = staging_dir.join(".downloaded.vpkg");
                 download_to_path(&location, &downloaded, allow_file_urls)?;
-                compile_from_vpkg(&downloaded, Some(&sha256), scope, target, staging_dir)
-            } else {
-                compile_from_vpkg(
-                    Path::new(&location),
-                    Some(&sha256),
-                    scope,
-                    target,
+                prepare_package(
+                    PackageSource::VpkgFile(&downloaded),
                     staging_dir,
+                    &vpkg_opts,
+                )
+            } else {
+                prepare_package(
+                    PackageSource::VpkgFile(Path::new(&location)),
+                    staging_dir,
+                    &vpkg_opts,
                 )
             }
         }
         ResolvedArtifact::VpkgUrl { url, sha256, .. } => {
             let downloaded = staging_dir.join(".downloaded.vpkg");
             download_to_path(&url, &downloaded, allow_file_urls)?;
-            compile_from_vpkg(&downloaded, Some(&sha256), scope, target, staging_dir)
+            let vpkg_opts = PrepareOptions {
+                expected_sha256: Some(sha256),
+                ..prep_opts
+            };
+            prepare_package(
+                PackageSource::VpkgFile(&downloaded),
+                staging_dir,
+                &vpkg_opts,
+            )
         }
         ResolvedArtifact::External {
             manifest, source, ..
         } => {
             let archive_sha = fetch_and_extract_external(&source, staging_dir, allow_file_urls)?;
             let actions = compile_actions(&manifest, None, &BTreeMap::new(), &[], scope, target)?;
-            Ok(CompiledInstall {
+            Ok(CompiledPackage {
                 plan: InstallPlan {
-                    package_id: manifest.package.id,
-                    version: manifest.package.version,
+                    package_id: manifest.package.id.clone(),
+                    version: manifest.package.version.clone(),
                     target: target.clone(),
                     scope,
-                    demands: manifest.demands,
+                    demands: manifest.demands.clone(),
                     actions,
                 },
-                package_kind: "external".to_owned(),
+                manifest,
                 source_label: format!("registry-external:{reg_loc}"),
                 manifest_sha256: archive_sha,
             })
@@ -672,177 +667,6 @@ fn prepare_target(
             pkg_id, ospm.provider, ospm.package, ospm.provider, ospm.package
         ))),
     }
-}
-
-fn compile_from_vpkg(
-    vpkg_path: &Path,
-    expected_sha: Option<&str>,
-    scope: InstallScope,
-    target: &TargetTriple,
-    staging_dir: &Path,
-) -> Outcome<CompiledInstall> {
-    let unpacked = verify_and_extract(vpkg_path, expected_sha, staging_dir)?;
-    let actions = compile_actions(
-        &unpacked.manifest,
-        unpacked.install_script.as_ref(),
-        &unpacked.script_modules,
-        &unpacked.staging_files,
-        scope,
-        target,
-    )?;
-    Ok(CompiledInstall {
-        plan: InstallPlan {
-            package_id: unpacked.manifest.package.id,
-            version: unpacked.manifest.package.version,
-            target: target.clone(),
-            scope,
-            demands: unpacked.manifest.demands,
-            actions,
-        },
-        package_kind: "package".to_owned(),
-        source_label: format!("vpkg:{}", vpkg_path.display()),
-        manifest_sha256: unpacked.archive_sha256,
-    })
-}
-
-fn compile_from_manifest(
-    manifest: &VaelManifest,
-    manifest_dir: &Path,
-    scope: InstallScope,
-    target: &TargetTriple,
-    allow_file_urls: bool,
-    staging_dir: &Path,
-    source_label: String,
-) -> Outcome<CompiledInstall> {
-    let raw_manifest = toml::to_string_pretty(manifest).unwrap_or_default();
-    let mut manifest_sha = sha256_hex(raw_manifest.as_bytes());
-    let mut staging_files = Vec::new();
-
-    if manifest.package.kind == PackageKind::External {
-        let source = manifest.resolve_external_source(target)?;
-        manifest_sha = fetch_and_extract_external(source, staging_dir, allow_file_urls)?;
-    } else if manifest.package.kind == PackageKind::Meta {
-        return Err(CoreError::Manifest(
-            "standalone metapackage requires --registry to resolve target packages".to_owned(),
-        ));
-    } else {
-        // Local source directory with `files/` sibling to manifest.
-        let files_dir = manifest_dir.join("files");
-        if files_dir.is_dir() {
-            copy_dir_into_staging(&files_dir, staging_dir, Path::new(""), &mut staging_files)?;
-        }
-    }
-
-    let script_pair = match &manifest.install.script {
-        Some(rel) => {
-            let p1 = manifest_dir.join(rel);
-            let p2 = manifest_dir.join("scripts").join(rel);
-            let chosen = if p1.is_file() { p1 } else { p2 };
-            let norm_rel = rel
-                .strip_prefix("scripts/")
-                .unwrap_or(rel.as_str())
-                .to_owned();
-            Some((norm_rel, fs::read(chosen)?))
-        }
-        None => None,
-    };
-
-    let actions = compile_actions(
-        manifest,
-        script_pair.as_ref(),
-        &BTreeMap::new(),
-        &staging_files,
-        scope,
-        target,
-    )?;
-
-    Ok(CompiledInstall {
-        plan: InstallPlan {
-            package_id: manifest.package.id.clone(),
-            version: manifest.package.version.clone(),
-            target: target.clone(),
-            scope,
-            demands: manifest.demands.clone(),
-            actions,
-        },
-        package_kind: manifest.package.kind.as_str().to_owned(),
-        source_label,
-        manifest_sha256: manifest_sha,
-    })
-}
-
-fn compile_actions(
-    manifest: &VaelManifest,
-    install_script: Option<&(String, Vec<u8>)>,
-    script_modules: &BTreeMap<String, Vec<u8>>,
-    staging_files: &[String],
-    scope: InstallScope,
-    target: &TargetTriple,
-) -> Outcome<Vec<InstallAction>> {
-    let mut vars = BTreeMap::new();
-    vars.insert(
-        "package_id".to_owned(),
-        manifest.package.id.as_str().to_owned(),
-    );
-    vars.insert("version".to_owned(), manifest.package.version.clone());
-    vars.insert("os".to_owned(), target.os.as_str().to_owned());
-    vars.insert("arch".to_owned(), target.arch.as_str().to_owned());
-    vars.insert("scope".to_owned(), scope.as_str().to_owned());
-
-    let mut actions = compile_declarative_actions(&manifest.install, &vars)?;
-
-    if let Some((script_rel, script_bytes)) = install_script {
-        let ctx = ScriptContext {
-            package_id: manifest.package.id.as_str().to_owned(),
-            version: manifest.package.version.clone(),
-            name: manifest.package.name.clone(),
-            os: target.os.as_str().to_owned(),
-            arch: target.arch.as_str().to_owned(),
-            scope: scope.as_str().to_owned(),
-            staging_files: staging_files.to_vec(),
-            vars,
-        };
-        let out = run_install_script_with_demands(
-            script_rel,
-            script_bytes,
-            script_modules,
-            &ctx,
-            &ScriptOptions::default(),
-            scope,
-            &manifest.demands,
-        )?;
-        actions.extend(out.actions);
-    }
-
-    for action in &actions {
-        validate_action_with_demands(action, scope, &manifest.demands)?;
-    }
-
-    Ok(actions)
-}
-
-fn copy_dir_into_staging(
-    src_root: &Path,
-    dst_root: &Path,
-    rel: &Path,
-    recorded: &mut Vec<String>,
-) -> Outcome<()> {
-    for entry in fs::read_dir(src_root.join(rel))? {
-        let entry = entry?;
-        let next_rel = rel.join(entry.file_name());
-        let meta = fs::symlink_metadata(entry.path())?;
-        if meta.is_dir() {
-            fs::create_dir_all(dst_root.join(&next_rel))?;
-            copy_dir_into_staging(src_root, dst_root, &next_rel, recorded)?;
-        } else if meta.is_file() {
-            if let Some(p) = dst_root.join(&next_rel).parent() {
-                fs::create_dir_all(p)?;
-            }
-            fs::copy(entry.path(), dst_root.join(&next_rel))?;
-            recorded.push(next_rel.to_string_lossy().replace('\\', "/"));
-        }
-    }
-    Ok(())
 }
 
 fn resolve_target(os: Option<&str>, arch: Option<&str>) -> Outcome<TargetTriple> {

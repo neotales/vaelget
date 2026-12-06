@@ -4,13 +4,13 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use vaelget_core::{
     CoreError, InstallScope, Outcome, PackageId, PackageIdentity, ProviderId, sha256_hex,
 };
+pub use vaelget_core::{InstallJournal, InstalledArtifact, InstalledPackage, now_epoch_string};
 
 const STATE_TABLE_DDL: &[(&str, &str)] = &[
     (
@@ -82,40 +82,6 @@ pub struct Pin {
     pub name: String,
     /// Pinned exact version.
     pub version: String,
-}
-
-/// An installed Vaelget package record.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct InstalledPackage {
-    /// Validated package identifier.
-    pub id: String,
-    /// Install scope (`user` or `global`).
-    pub scope: InstallScope,
-    /// Installed version.
-    pub version: String,
-    /// Package kind (`package`, `meta`, `external`).
-    pub kind: String,
-    /// Origin descriptor (e.g., local `.vpkg`, registry, external URL).
-    pub source: String,
-    /// SHA-256 hex digest of the manifest or archive.
-    pub manifest_sha256: String,
-    /// Unix epoch timestamp string when installed.
-    pub installed_at: String,
-}
-
-/// A single recorded filesystem artifact created during package installation.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct InstalledArtifact {
-    /// Monotonic per-package sequence order (used for reverse rollback/uninstall).
-    pub seq: i64,
-    /// Artifact kind (`dir`, `file`, `bin`, `font`, `icon`, `desktop`, `menu`, `mime`).
-    pub kind: String,
-    /// Absolute path on the target root where the artifact was written.
-    pub path: String,
-    /// SHA-256 hex digest for regular file artifacts (`None` for directories).
-    pub sha256: Option<String>,
-    /// Optional structured JSON metadata (e.g., MIME/extension info or created-by-us flag).
-    pub metadata_json: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -579,13 +545,34 @@ impl StateStore {
     }
 }
 
-/// Returns current UNIX epoch seconds as a decimal string.
-pub fn now_epoch_string() -> String {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        .to_string()
+impl InstallJournal for StateStore {
+    fn get_installed(
+        &self,
+        id: &PackageId,
+        scope: InstallScope,
+    ) -> Outcome<Option<InstalledPackage>> {
+        StateStore::get_installed(self, id, scope)
+    }
+
+    fn get_artifacts(
+        &self,
+        id: &PackageId,
+        scope: InstallScope,
+    ) -> Outcome<Vec<InstalledArtifact>> {
+        StateStore::get_artifacts(self, id, scope)
+    }
+
+    fn record_install(
+        &mut self,
+        package: &InstalledPackage,
+        artifacts: &[InstalledArtifact],
+    ) -> Outcome<()> {
+        StateStore::record_install(self, package, artifacts)
+    }
+
+    fn remove_installed(&mut self, id: &PackageId, scope: InstallScope) -> Outcome<()> {
+        StateStore::remove_installed(self, id, scope)
+    }
 }
 
 fn read_installed_package(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstalledPackage> {

@@ -6,6 +6,7 @@ pub mod archive;
 pub mod desktop;
 pub mod download;
 pub mod permissions;
+pub mod pipeline;
 pub mod registry;
 pub mod safety;
 pub mod service;
@@ -21,8 +22,15 @@ use vaelget_core::{
     Checksum, CoreError, InstallScope, Outcome, PackageId, SafeRoot, SourceRef, TargetOs,
     validate_extension, validate_filename, validate_relative_path,
 };
+pub use vaelget_core::{
+    InstallJournal, InstalledArtifact, InstalledPackage, MemoryJournal, now_epoch_string,
+};
 use vaelget_manifest::{InstallAction, InstallPlan, ManifestDemands, validate_action_with_demands};
-use vaelget_state::{InstalledArtifact, InstalledPackage, StateStore, now_epoch_string};
+
+pub use crate::pipeline::{
+    CompiledPackage, PackageSource, PrepareOptions, compile_actions, install_package, plan_package,
+    prepare_package,
+};
 
 use crate::archive::{
     EphemeralDirSink, ExtractedFileRecord, ExtractionBudget, PersistentRootSink,
@@ -55,7 +63,7 @@ pub struct InstallOptions {
     pub target_os: TargetOs,
     /// Package kind label (`package` or `external`).
     pub package_kind: String,
-    /// Origin label saved into [`StateStore`].
+    /// Origin label saved into the [`InstallJournal`].
     pub source_label: String,
     /// SHA-256 hex digest of the manifest or `.vpkg` archive.
     pub manifest_sha256: String,
@@ -188,11 +196,11 @@ impl PendingJournal {
 ///
 /// Any failure mid-install automatically rolls back written files, restored backups,
 /// permissions, services, registry mutations, newly created directories, and ephemeral `SafeRoot::Tmp`.
-pub fn execute_plan(
+pub fn execute_plan<J: InstallJournal>(
     plan: &InstallPlan,
     staging_dir: &Path,
     roots: &PlatformRoots,
-    store: &mut StateStore,
+    store: &mut J,
     opts: &InstallOptions,
 ) -> Outcome<InstallReport> {
     for action in &plan.actions {
@@ -742,10 +750,10 @@ fn apply_actions(
 }
 
 /// Verifies every file artifact recorded for `(id, scope)` against its stored SHA-256 digest.
-pub fn verify_package(
+pub fn verify_package<J: InstallJournal>(
     id: &PackageId,
     scope: InstallScope,
-    store: &StateStore,
+    store: &J,
 ) -> Outcome<VerifyReport> {
     if store.get_installed(id, scope)?.is_none() {
         return Err(CoreError::Installer(format!(
@@ -789,10 +797,10 @@ pub fn verify_package(
 /// Uninstalls `(id, scope)` by replaying its recorded artifacts in exact reverse order
 /// (deactivating services, reverting registry values/keys, restoring permissions,
 /// removing files without following symlinks, and removing empty created directories).
-pub fn uninstall_package(
+pub fn uninstall_package<J: InstallJournal>(
     id: &PackageId,
     scope: InstallScope,
-    store: &mut StateStore,
+    store: &mut J,
 ) -> Outcome<usize> {
     if store.get_installed(id, scope)?.is_none() {
         return Err(CoreError::Installer(format!(

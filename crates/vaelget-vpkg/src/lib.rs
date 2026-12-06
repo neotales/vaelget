@@ -1,5 +1,10 @@
-//! Deterministic `.vpkg` package container (`.tar.zst`) packer, inspector,
+//! Deterministic `.vpkg` package container (`.tar.zst`) builder, inspector,
 //! and checksum-verified extractor.
+//!
+//! Supports both full embedded `.vpkg` archives (`kind = "package"`, carrying
+//! `files/` and optional `scripts/`) and manifest-only `.vpkg` containers
+//! (`kind = "external"` or `kind = "meta"` without payload files) for use by
+//! `vaelpack` and `vaelhearth`.
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,6 +20,7 @@ use vaelget_manifest::{ManifestFormat, PackageKind, VaelManifest};
 const MAX_VPKG_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_VPKG_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_VPKG_ENTRIES: usize = 8192;
+const DEFAULT_ZSTD_LEVEL: i32 = 3;
 
 /// Metadata returned after packing a `.vpkg` archive.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -44,6 +50,13 @@ pub struct VpkgInspection {
     pub entries: Vec<String>,
 }
 
+impl VpkgInspection {
+    /// Returns `true` if the `.vpkg` contains no embedded `files/` payload entries.
+    pub fn is_manifest_only(&self) -> bool {
+        !self.entries.iter().any(|entry| entry.starts_with("files/"))
+    }
+}
+
 /// Verified unpacked `.vpkg` contents in a staging directory.
 #[derive(Clone, Debug)]
 pub struct UnpackedVpkg {
@@ -53,7 +66,7 @@ pub struct UnpackedVpkg {
     pub archive_sha256: String,
     /// Raw manifest TOML text (`vpkg.toml`).
     pub manifest_toml: String,
-    /// Verified payload files (`files/...` stripped of `files/` prefix or full relative path).
+    /// Verified payload files (`files/...` stripped of `files/` prefix).
     pub staging_files: Vec<String>,
     /// Optional install script relative path and bytes.
     pub install_script: Option<(String, Vec<u8>)>,
@@ -61,12 +74,265 @@ pub struct UnpackedVpkg {
     pub script_modules: BTreeMap<String, Vec<u8>>,
 }
 
+impl UnpackedVpkg {
+    /// Returns `true` if no embedded `files/` payload entries were unpacked.
+    pub fn is_manifest_only(&self) -> bool {
+        self.staging_files.is_empty()
+    }
+}
+
+/// Programmatic, deterministic builder for `.vpkg` archives.
+///
+/// Designed for `vaelpack` and tests to assemble both full embedded packages
+/// (`kind = "package"`) and manifest-only packages (`kind = "external"` or
+/// `kind = "meta"`) in memory or from directories without temporary staging.
+#[derive(Clone, Debug)]
+pub struct VpkgBuilder {
+    manifest: VaelManifest,
+    manifest_toml: String,
+    entries: BTreeMap<String, (Vec<u8>, bool)>,
+    compression_level: i32,
+}
+
+impl VpkgBuilder {
+    /// Starts building a `.vpkg` archive from a validated [`VaelManifest`].
+    pub fn new(manifest: VaelManifest) -> Outcome<Self> {
+        let manifest_toml = manifest.to_toml_string()?;
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "vpkg.toml".to_owned(),
+            (manifest_toml.as_bytes().to_vec(), false),
+        );
+        Ok(Self {
+            manifest,
+            manifest_toml,
+            entries,
+            compression_level: DEFAULT_ZSTD_LEVEL,
+        })
+    }
+
+    /// Starts building a `.vpkg` archive from raw TOML manifest text, preserving
+    /// its exact bytes in `vpkg.toml` for reproducible builds.
+    pub fn from_toml(manifest_toml: impl Into<String>) -> Outcome<Self> {
+        let manifest_toml = manifest_toml.into();
+        let manifest = VaelManifest::parse(&manifest_toml, ManifestFormat::Toml)?;
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "vpkg.toml".to_owned(),
+            (manifest_toml.as_bytes().to_vec(), false),
+        );
+        Ok(Self {
+            manifest,
+            manifest_toml,
+            entries,
+            compression_level: DEFAULT_ZSTD_LEVEL,
+        })
+    }
+
+    /// Returns the parsed manifest associated with this builder.
+    pub fn manifest(&self) -> &VaelManifest {
+        &self.manifest
+    }
+
+    /// Returns the raw `vpkg.toml` text that will be embedded.
+    pub fn manifest_toml(&self) -> &str {
+        &self.manifest_toml
+    }
+
+    /// Sets the Zstandard compression level (defaults to `3`).
+    pub fn compression_level(&mut self, level: i32) -> &mut Self {
+        self.compression_level = level;
+        self
+    }
+
+    /// Adds an embedded payload file under `files/`.
+    ///
+    /// Rejects non-`package` manifests (`external` and `meta` are manifest-only).
+    /// Accepts `rel_path` with or without a leading `files/` prefix.
+    pub fn add_file(
+        &mut self,
+        rel_path: &str,
+        bytes: impl Into<Vec<u8>>,
+        executable: bool,
+    ) -> Outcome<&mut Self> {
+        if self.manifest.package.kind != PackageKind::Package {
+            return Err(CoreError::Archive(
+                "only kind = \"package\" manifests can embed files/ payloads".to_owned(),
+            ));
+        }
+        let key = normalize_builder_key(rel_path, "files")?;
+        let data = bytes.into();
+        ensure_file_size_within_limit(&key, data.len())?;
+        self.entries.insert(key, (data, executable));
+        Ok(self)
+    }
+
+    /// Recursively collects payload files from `src_dir` into `files/`.
+    ///
+    /// Rejects symlinks and non-`package` manifests.
+    pub fn add_dir(&mut self, src_dir: &Path) -> Outcome<&mut Self> {
+        if self.manifest.package.kind != PackageKind::Package {
+            return Err(CoreError::Archive(
+                "only kind = \"package\" manifests can embed files/ directories".to_owned(),
+            ));
+        }
+        ensure_real_directory(src_dir)?;
+        collect_source_files(src_dir, "files", &mut self.entries)?;
+        Ok(self)
+    }
+
+    /// Adds an install/uninstall script or helper module under `scripts/`.
+    ///
+    /// Rejects `kind = "meta"` manifests (which cannot execute scripts).
+    /// Accepts `rel_path` with or without a leading `scripts/` prefix.
+    pub fn add_script(&mut self, rel_path: &str, bytes: impl Into<Vec<u8>>) -> Outcome<&mut Self> {
+        if self.manifest.package.kind == PackageKind::Meta {
+            return Err(CoreError::Archive(
+                "kind = \"meta\" manifests cannot embed scripts/".to_owned(),
+            ));
+        }
+        let key = normalize_builder_key(rel_path, "scripts")?;
+        let data = bytes.into();
+        ensure_file_size_within_limit(&key, data.len())?;
+        self.entries.insert(key, (data, false));
+        Ok(self)
+    }
+
+    /// Recursively collects script modules from `src_dir` into `scripts/`.
+    ///
+    /// Rejects symlinks and `kind = "meta"` manifests.
+    pub fn add_scripts_dir(&mut self, src_dir: &Path) -> Outcome<&mut Self> {
+        if self.manifest.package.kind == PackageKind::Meta {
+            return Err(CoreError::Archive(
+                "kind = \"meta\" manifests cannot embed scripts/".to_owned(),
+            ));
+        }
+        ensure_real_directory(src_dir)?;
+        collect_source_files(src_dir, "scripts", &mut self.entries)?;
+        Ok(self)
+    }
+
+    /// Finalizes and encodes the deterministic `.vpkg` archive into an in-memory buffer.
+    pub fn build_bytes(&self) -> Outcome<(Vec<u8>, VpkgMetadata)> {
+        self.verify_declared_scripts()?;
+
+        // +1 accounts for CHECKSUMS.sha256 appended below.
+        if self.entries.len() + 1 > MAX_VPKG_ENTRIES {
+            return Err(CoreError::Archive(".vpkg exceeds entry limit".to_owned()));
+        }
+
+        let mut total_bytes = 0u64;
+        for (rel, (bytes, _)) in &self.entries {
+            ensure_file_size_within_limit(rel, bytes.len())?;
+            total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+            if total_bytes > MAX_VPKG_TOTAL_BYTES {
+                return Err(CoreError::Archive(
+                    ".vpkg exceeds total uncompressed size limit".to_owned(),
+                ));
+            }
+        }
+
+        let mut final_entries = self.entries.clone();
+        let mut checksum_lines = String::new();
+        for (rel, (bytes, _)) in &final_entries {
+            let digest = sha256_hex(bytes);
+            checksum_lines.push_str(&format!("{digest}  {rel}\n"));
+        }
+        final_entries.insert(
+            "CHECKSUMS.sha256".to_owned(),
+            (checksum_lines.into_bytes(), false),
+        );
+
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = Builder::new(&mut tar_buf);
+            for (rel, (bytes, executable)) in &final_entries {
+                let mut header = Header::new_gnu();
+                header.set_size(bytes.len() as u64);
+                header.set_mode(if *executable { 0o755 } else { 0o644 });
+                header.set_uid(0);
+                header.set_gid(0);
+                header.set_mtime(0);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, rel, Cursor::new(bytes))
+                    .map_err(|e| {
+                        CoreError::Archive(format!("failed to write tar entry {rel}: {e}"))
+                    })?;
+            }
+            builder
+                .finish()
+                .map_err(|e| CoreError::Archive(format!("failed to finalize tar: {e}")))?;
+        }
+
+        let compressed = zstd::stream::encode_all(Cursor::new(&tar_buf), self.compression_level)
+            .map_err(|e| CoreError::Archive(format!("zstd compression failed: {e}")))?;
+        let archive_sha256 = sha256_hex(&compressed);
+        let archive_bytes = compressed.len() as u64;
+
+        let payload_count = final_entries
+            .keys()
+            .filter(|k| *k != "CHECKSUMS.sha256" && *k != "vpkg.toml")
+            .count();
+
+        let metadata = VpkgMetadata {
+            id: self.manifest.package.id.clone(),
+            version: self.manifest.package.version.clone(),
+            sha256: archive_sha256,
+            archive_bytes,
+            file_count: payload_count,
+        };
+        Ok((compressed, metadata))
+    }
+
+    /// Writes the deterministic `.vpkg` archive to any `std::io::Write` sink.
+    pub fn write_to<W: Write>(&self, writer: &mut W) -> Outcome<VpkgMetadata> {
+        let (compressed, metadata) = self.build_bytes()?;
+        writer.write_all(&compressed)?;
+        writer.flush()?;
+        Ok(metadata)
+    }
+
+    /// Writes the deterministic `.vpkg` archive to `output_vpkg`, creating parent dirs if needed.
+    pub fn write_file(&self, output_vpkg: &Path) -> Outcome<VpkgMetadata> {
+        let (compressed, metadata) = self.build_bytes()?;
+        if let Some(parent) = output_vpkg.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out_file = File::create(output_vpkg)?;
+        out_file.write_all(&compressed)?;
+        out_file.flush()?;
+        Ok(metadata)
+    }
+
+    fn verify_declared_scripts(&self) -> Outcome<()> {
+        for script in [
+            self.manifest.install.script.as_deref(),
+            self.manifest.install.uninstall_script.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let normalized = script.strip_prefix("scripts/").unwrap_or(script);
+            let full = format!("scripts/{normalized}");
+            if !self.entries.contains_key(script) && !self.entries.contains_key(&full) {
+                return Err(CoreError::Archive(format!(
+                    "manifest script {script:?} was not added to .vpkg archive"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Packs `source_dir` into a deterministic `.vpkg` archive at `output_vpkg`.
 ///
 /// Expected layout inside `source_dir`:
-/// - `vpkg.toml` (mandatory `VaelManifest`, must have `kind = "package"`)
-/// - `files/...` (optional payload files)
-/// - `scripts/...` (optional `vaeljs-lite` scripts)
+/// - `vpkg.toml` (mandatory [`VaelManifest`])
+/// - `files/...` (optional payload files; only valid for `kind = "package"`)
+/// - `scripts/...` (optional `vaeljs-lite` scripts; valid for `kind = "package"` and `kind = "external"`)
 pub fn pack(source_dir: &Path, output_vpkg: &Path) -> Outcome<VpkgMetadata> {
     let manifest_path = source_dir.join("vpkg.toml");
     if !manifest_path.is_file() {
@@ -76,108 +342,25 @@ pub fn pack(source_dir: &Path, output_vpkg: &Path) -> Outcome<VpkgMetadata> {
         )));
     }
     let manifest_raw = fs::read_to_string(&manifest_path)?;
-    let manifest = VaelManifest::parse(&manifest_raw, ManifestFormat::Toml)?;
-    if manifest.package.kind != PackageKind::Package {
-        return Err(CoreError::Archive(
-            "only kind = \"package\" manifests can be packed into a .vpkg archive; meta/external manifests are published directly".to_owned(),
-        ));
+    let mut builder = VpkgBuilder::from_toml(manifest_raw)?;
+
+    let files_dir = source_dir.join("files");
+    if files_dir.exists() {
+        builder.add_dir(&files_dir)?;
     }
 
-    let mut entries: BTreeMap<String, (Vec<u8>, bool)> = BTreeMap::new();
-    entries.insert(
-        "vpkg.toml".to_owned(),
-        (manifest_raw.as_bytes().to_vec(), false),
-    );
-
-    for sub in ["files", "scripts"] {
-        let dir = source_dir.join(sub);
-        if dir.exists() {
-            let meta = fs::symlink_metadata(&dir)?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(CoreError::Archive(format!(
-                    "{} must be a real directory",
-                    dir.display()
-                )));
-            }
-            collect_source_files(&dir, sub, &mut entries)?;
-        }
+    let scripts_dir = source_dir.join("scripts");
+    if scripts_dir.exists() {
+        builder.add_scripts_dir(&scripts_dir)?;
     }
 
-    if let Some(ref script) = manifest.install.script {
-        let full = format!("scripts/{script}");
-        if !entries.contains_key(script) && !entries.contains_key(&full) {
-            return Err(CoreError::Archive(format!(
-                "manifest install.script {:?} was not found in {}",
-                script,
-                source_dir.display()
-            )));
-        }
-    }
-
-    // Build deterministic CHECKSUMS.sha256 over all entries (except CHECKSUMS.sha256 itself).
-    let mut checksum_lines = String::new();
-    for (rel, (bytes, _)) in &entries {
-        let digest = sha256_hex(bytes);
-        checksum_lines.push_str(&format!("{digest}  {rel}\n"));
-    }
-    entries.insert(
-        "CHECKSUMS.sha256".to_owned(),
-        (checksum_lines.into_bytes(), false),
-    );
-
-    if let Some(parent) = output_vpkg.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-
-    let mut tar_buf = Vec::new();
-    {
-        let mut builder = Builder::new(&mut tar_buf);
-        for (rel, (bytes, executable)) in &entries {
-            let mut header = Header::new_gnu();
-            header.set_size(bytes.len() as u64);
-            header.set_mode(if *executable { 0o755 } else { 0o644 });
-            header.set_uid(0);
-            header.set_gid(0);
-            header.set_mtime(0);
-            header.set_cksum();
-            builder
-                .append_data(&mut header, rel, Cursor::new(bytes))
-                .map_err(|e| CoreError::Archive(format!("failed to write tar entry {rel}: {e}")))?;
-        }
-        builder
-            .finish()
-            .map_err(|e| CoreError::Archive(format!("failed to finalize tar: {e}")))?;
-    }
-
-    let compressed = zstd::stream::encode_all(Cursor::new(&tar_buf), 3)
-        .map_err(|e| CoreError::Archive(format!("zstd compression failed: {e}")))?;
-    let archive_sha256 = sha256_hex(&compressed);
-    let archive_bytes = compressed.len() as u64;
-
-    let mut out_file = File::create(output_vpkg)?;
-    out_file.write_all(&compressed)?;
-    out_file.flush()?;
-
-    let payload_count = entries
-        .keys()
-        .filter(|k| *k != "CHECKSUMS.sha256" && *k != "vpkg.toml")
-        .count();
-    Ok(VpkgMetadata {
-        id: manifest.package.id,
-        version: manifest.package.version,
-        sha256: archive_sha256,
-        archive_bytes,
-        file_count: payload_count,
-    })
+    builder.write_file(output_vpkg)
 }
 
-/// Inspects a `.vpkg` archive in-memory without writing extracted files to disk.
-pub fn inspect(vpkg_path: &Path) -> Outcome<VpkgInspection> {
-    let raw_archive = fs::read(vpkg_path)?;
-    let archive_sha256 = sha256_hex(&raw_archive);
-    let entries = decode_vpkg_entries(&raw_archive)?;
+/// Inspects a `.vpkg` archive from raw bytes without writing anything to disk.
+pub fn inspect_bytes(raw_archive: &[u8]) -> Outcome<VpkgInspection> {
+    let archive_sha256 = sha256_hex(raw_archive);
+    let entries = decode_vpkg_entries(raw_archive)?;
 
     let manifest_bytes = entries
         .get("vpkg.toml")
@@ -197,20 +380,34 @@ pub fn inspect(vpkg_path: &Path) -> Outcome<VpkgInspection> {
     })
 }
 
-/// Verifies archive-level SHA-256 (if provided) and per-file `CHECKSUMS.sha256`,
-/// then unpacks payload files into `staging_dir`.
-pub fn verify_and_extract(
-    vpkg_path: &Path,
+/// Inspects a `.vpkg` archive read from any `std::io::Read` stream (bounded by `MAX_VPKG_TOTAL_BYTES`).
+pub fn inspect_reader(reader: impl Read) -> Outcome<VpkgInspection> {
+    let raw_archive = read_bounded_archive(reader)?;
+    inspect_bytes(&raw_archive)
+}
+
+/// Inspects a `.vpkg` archive file in-memory without writing extracted files to disk.
+pub fn inspect(vpkg_path: &Path) -> Outcome<VpkgInspection> {
+    let raw_archive = fs::read(vpkg_path)?;
+    inspect_bytes(&raw_archive)
+}
+
+/// Verifies archive-level SHA-256 (if provided) and per-file `CHECKSUMS.sha256`
+/// from in-memory bytes, then unpacks payload files into `staging_dir`.
+///
+/// Works identically for both full embedded `.vpkg` archives and manifest-only
+/// `.vpkg` containers (`kind = "external"` or `kind = "meta"`).
+pub fn verify_and_extract_bytes(
+    raw_archive: &[u8],
     expected_sha256: Option<&str>,
     staging_dir: &Path,
 ) -> Outcome<UnpackedVpkg> {
-    let raw_archive = fs::read(vpkg_path)?;
-    let archive_sha256 = sha256_hex(&raw_archive);
+    let archive_sha256 = sha256_hex(raw_archive);
     if let Some(expected) = expected_sha256 {
-        Checksum::sha256(expected)?.verify_bytes(&raw_archive)?;
+        Checksum::sha256(expected)?.verify_bytes(raw_archive)?;
     }
 
-    let entries = decode_vpkg_entries(&raw_archive)?;
+    let entries = decode_vpkg_entries(raw_archive)?;
     let manifest_bytes = entries
         .get("vpkg.toml")
         .ok_or_else(|| CoreError::Archive("missing vpkg.toml in .vpkg archive".to_owned()))?;
@@ -278,6 +475,70 @@ pub fn verify_and_extract(
         install_script,
         script_modules,
     })
+}
+
+/// Verifies and unpacks a `.vpkg` archive read from a stream (bounded by `MAX_VPKG_TOTAL_BYTES`).
+pub fn verify_and_extract_reader(
+    reader: impl Read,
+    expected_sha256: Option<&str>,
+    staging_dir: &Path,
+) -> Outcome<UnpackedVpkg> {
+    let raw_archive = read_bounded_archive(reader)?;
+    verify_and_extract_bytes(&raw_archive, expected_sha256, staging_dir)
+}
+
+/// Verifies archive-level SHA-256 (if provided) and per-file `CHECKSUMS.sha256`
+/// from `vpkg_path`, then unpacks payload files into `staging_dir`.
+pub fn verify_and_extract(
+    vpkg_path: &Path,
+    expected_sha256: Option<&str>,
+    staging_dir: &Path,
+) -> Outcome<UnpackedVpkg> {
+    let raw_archive = fs::read(vpkg_path)?;
+    verify_and_extract_bytes(&raw_archive, expected_sha256, staging_dir)
+}
+
+fn read_bounded_archive(reader: impl Read) -> Outcome<Vec<u8>> {
+    let mut raw_archive = Vec::new();
+    reader
+        .take(MAX_VPKG_TOTAL_BYTES + 1)
+        .read_to_end(&mut raw_archive)?;
+    if raw_archive.len() as u64 > MAX_VPKG_TOTAL_BYTES {
+        return Err(CoreError::Archive(
+            ".vpkg archive stream exceeds maximum compressed byte limit".to_owned(),
+        ));
+    }
+    Ok(raw_archive)
+}
+
+fn normalize_builder_key(rel_path: &str, prefix: &str) -> Outcome<String> {
+    validate_relative_path(rel_path)?;
+    let with_slash = format!("{prefix}/");
+    let stripped = rel_path.strip_prefix(&with_slash).unwrap_or(rel_path);
+    validate_relative_path(stripped)?;
+    let full = format!("{prefix}/{stripped}");
+    validate_relative_path(&full)?;
+    Ok(full)
+}
+
+fn ensure_file_size_within_limit(rel: &str, len: usize) -> Outcome<()> {
+    if len as u64 > MAX_VPKG_FILE_BYTES {
+        return Err(CoreError::Archive(format!(
+            ".vpkg entry {rel} exceeds maximum file size limit ({MAX_VPKG_FILE_BYTES} bytes)"
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_real_directory(dir: &Path) -> Outcome<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(CoreError::Archive(format!(
+            "{} must be a real directory",
+            dir.display()
+        )));
+    }
+    Ok(())
 }
 
 fn decode_vpkg_entries(raw_archive: &[u8]) -> Outcome<BTreeMap<String, Vec<u8>>> {
@@ -432,8 +693,10 @@ fn collect_source_files(
         if meta.is_dir() {
             collect_source_files(&path, &rel, out)?;
         } else if meta.is_file() {
+            let bytes = fs::read(&path)?;
+            ensure_file_size_within_limit(&rel, bytes.len())?;
             let executable = is_executable(&meta);
-            out.insert(rel, (fs::read(&path)?, executable));
+            out.insert(rel, (bytes, executable));
         }
     }
     Ok(())
