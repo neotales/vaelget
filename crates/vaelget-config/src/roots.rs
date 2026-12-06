@@ -127,6 +127,10 @@ pub struct PlatformEnvBases {
     pub app_data: Option<PathBuf>,
     /// `PROGRAMDATA` (Windows).
     pub program_data: Option<PathBuf>,
+    /// `USERPROFILE` (Windows).
+    pub user_profile: Option<PathBuf>,
+    /// `WINDIR` / `SYSTEMROOT` (Windows).
+    pub windir: Option<PathBuf>,
 }
 
 impl PlatformEnvBases {
@@ -140,6 +144,10 @@ impl PlatformEnvBases {
             local_app_data: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
             app_data: std::env::var_os("APPDATA").map(PathBuf::from),
             program_data: std::env::var_os("PROGRAMDATA").map(PathBuf::from),
+            user_profile: std::env::var_os("USERPROFILE").map(PathBuf::from),
+            windir: std::env::var_os("WINDIR")
+                .or_else(|| std::env::var_os("SYSTEMROOT"))
+                .map(PathBuf::from),
         }
     }
 }
@@ -180,6 +188,9 @@ impl PlatformRoots {
             roots.insert(SafeRoot::Desktop, scope_dir.join("desktop"));
             roots.insert(SafeRoot::Menu, scope_dir.join("menu"));
             roots.insert(SafeRoot::Mime, scope_dir.join("mime"));
+            roots.insert(SafeRoot::Tmp, scope_dir.join("tmp"));
+            roots.insert(SafeRoot::Services, scope_dir.join("services"));
+            roots.insert(SafeRoot::Registry, scope_dir.join("registry"));
             return Ok(Self { roots });
         }
 
@@ -208,6 +219,12 @@ impl PlatformRoots {
                 roots.insert(SafeRoot::Desktop, home.join("Desktop"));
                 roots.insert(SafeRoot::Menu, data_home.join("applications"));
                 roots.insert(SafeRoot::Mime, data_home.join("mime/packages"));
+                roots.insert(
+                    SafeRoot::Tmp,
+                    std::env::temp_dir().join("vaelget").join(pkg),
+                );
+                roots.insert(SafeRoot::Services, config_home.join("systemd/user"));
+                roots.insert(SafeRoot::Registry, data_home.join("vaelget/registry"));
             }
             (TargetOs::Linux | TargetOs::Any, InstallScope::Global) => {
                 roots.insert(SafeRoot::Bin, PathBuf::from("/usr/local/bin"));
@@ -222,7 +239,7 @@ impl PlatformRoots {
                 roots.insert(SafeRoot::Icons, PathBuf::from("/usr/local/share/icons"));
                 roots.insert(
                     SafeRoot::Desktop,
-                    PathBuf::from("/usr/local/share/applications"),
+                    PathBuf::from("/usr/local/share/vaelget/desktop"),
                 );
                 roots.insert(
                     SafeRoot::Menu,
@@ -232,6 +249,15 @@ impl PlatformRoots {
                     SafeRoot::Mime,
                     PathBuf::from("/usr/local/share/mime/packages"),
                 );
+                roots.insert(
+                    SafeRoot::Tmp,
+                    std::env::temp_dir().join("vaelget-global").join(pkg),
+                );
+                roots.insert(SafeRoot::Services, PathBuf::from("/etc/systemd/system"));
+                roots.insert(
+                    SafeRoot::Registry,
+                    PathBuf::from("/var/lib/vaelget/registry"),
+                );
             }
             (TargetOs::Macos, InstallScope::User) => {
                 let home = required_base(bases.home.as_deref())?;
@@ -239,13 +265,19 @@ impl PlatformRoots {
                 roots.insert(SafeRoot::Bin, home.join(".local/bin"));
                 roots.insert(SafeRoot::App, app_support.join("vaelget/apps").join(pkg));
                 roots.insert(SafeRoot::Data, app_support.join(pkg));
-                roots.insert(SafeRoot::Config, app_support.join(pkg));
+                roots.insert(SafeRoot::Config, home.join("Library/Preferences").join(pkg));
                 roots.insert(SafeRoot::Cache, home.join("Library/Caches").join(pkg));
                 roots.insert(SafeRoot::Fonts, home.join("Library/Fonts"));
                 roots.insert(SafeRoot::Icons, app_support.join("vaelget/icons"));
                 roots.insert(SafeRoot::Desktop, home.join("Desktop"));
                 roots.insert(SafeRoot::Menu, home.join("Applications"));
                 roots.insert(SafeRoot::Mime, app_support.join("vaelget/mime"));
+                roots.insert(
+                    SafeRoot::Tmp,
+                    std::env::temp_dir().join("vaelget").join(pkg),
+                );
+                roots.insert(SafeRoot::Services, home.join("Library/LaunchAgents"));
+                roots.insert(SafeRoot::Registry, app_support.join("vaelget/registry"));
             }
             (TargetOs::Macos, InstallScope::Global) => {
                 roots.insert(SafeRoot::Bin, PathBuf::from("/usr/local/bin"));
@@ -267,16 +299,33 @@ impl PlatformRoots {
                     SafeRoot::Icons,
                     PathBuf::from("/Library/Application Support/vaelget/icons"),
                 );
-                roots.insert(SafeRoot::Desktop, PathBuf::from("/Applications"));
+                roots.insert(
+                    SafeRoot::Desktop,
+                    PathBuf::from("/Library/Application Support/vaelget/desktop"),
+                );
                 roots.insert(SafeRoot::Menu, PathBuf::from("/Applications"));
                 roots.insert(
                     SafeRoot::Mime,
                     PathBuf::from("/Library/Application Support/vaelget/mime"),
                 );
+                roots.insert(
+                    SafeRoot::Tmp,
+                    std::env::temp_dir().join("vaelget-global").join(pkg),
+                );
+                roots.insert(SafeRoot::Services, PathBuf::from("/Library/LaunchDaemons"));
+                roots.insert(
+                    SafeRoot::Registry,
+                    PathBuf::from("/Library/Application Support/vaelget/registry"),
+                );
             }
             (TargetOs::Windows, InstallScope::User) => {
                 let local = required_base(bases.local_app_data.as_deref())?;
                 let roaming = bases.app_data.as_deref().unwrap_or(local);
+                let desktop = bases
+                    .user_profile
+                    .as_ref()
+                    .map(|u| u.join("Desktop"))
+                    .unwrap_or_else(|| local.join("Vaelget/desktop"));
                 roots.insert(SafeRoot::Bin, local.join("Vaelget/bin"));
                 roots.insert(SafeRoot::App, local.join("Vaelget/apps").join(pkg));
                 roots.insert(SafeRoot::Data, local.join(pkg));
@@ -284,12 +333,18 @@ impl PlatformRoots {
                 roots.insert(SafeRoot::Cache, local.join("Vaelget/cache").join(pkg));
                 roots.insert(SafeRoot::Fonts, local.join("Microsoft/Windows/Fonts"));
                 roots.insert(SafeRoot::Icons, local.join("Vaelget/icons"));
-                roots.insert(SafeRoot::Desktop, local.join("Vaelget/desktop"));
+                roots.insert(SafeRoot::Desktop, desktop);
                 roots.insert(
                     SafeRoot::Menu,
                     roaming.join("Microsoft/Windows/Start Menu/Programs"),
                 );
                 roots.insert(SafeRoot::Mime, local.join("Vaelget/mime"));
+                roots.insert(
+                    SafeRoot::Tmp,
+                    std::env::temp_dir().join("vaelget").join(pkg),
+                );
+                roots.insert(SafeRoot::Services, local.join("Vaelget/services").join(pkg));
+                roots.insert(SafeRoot::Registry, local.join("Vaelget/registry"));
             }
             (TargetOs::Windows, InstallScope::Global) => {
                 let prog = required_base(bases.program_data.as_deref())?;
@@ -306,6 +361,12 @@ impl PlatformRoots {
                     prog.join("Microsoft/Windows/Start Menu/Programs"),
                 );
                 roots.insert(SafeRoot::Mime, prog.join("Vaelget/mime"));
+                roots.insert(
+                    SafeRoot::Tmp,
+                    std::env::temp_dir().join("vaelget-global").join(pkg),
+                );
+                roots.insert(SafeRoot::Services, prog.join("Vaelget/services").join(pkg));
+                roots.insert(SafeRoot::Registry, prog.join("Vaelget/registry"));
             }
         }
 
@@ -315,5 +376,12 @@ impl PlatformRoots {
     /// Returns the resolved directory for `root`.
     pub fn get(&self, root: SafeRoot) -> &Path {
         &self.roots[&root]
+    }
+
+    /// Returns a cloned [`PlatformRoots`] with a specific `root` overridden (e.g., ephemeral `SafeRoot::Tmp`).
+    pub fn with_override(&self, root: SafeRoot, path: PathBuf) -> Self {
+        let mut next = self.clone();
+        next.roots.insert(root, path);
+        next
     }
 }

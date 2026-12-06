@@ -1,6 +1,6 @@
-# Cross-Platform Manifests & Metapackages
+# Cross-Platform Manifests, `[demands]`, & Metapackages
 
-`VaelManifest` (`schema_version = 1`) supports TOML (`.toml`), YAML (`.yaml`/`.yml`), and JSON (`.json`). Unknown fields are rejected.
+`VaelManifest` (`schema_version = 1`) supports TOML (`.toml`), YAML (`.yaml`/`.yml`), and JSON (`.json`). Unknown fields are rejected across both manifests and `InstallAction` IR.
 
 ## Package Kinds
 
@@ -21,9 +21,27 @@ Each `[[targets]]` entry selects exactly one of:
 - `[targets.ospm]` (`provider`, `package`, optional `version`)
 
 ### 3. `kind = "external"` (Upstream Software Manifests)
-Downloads existing upstream software (`raw`, `tar.gz`, `tar.zst`, `tar.xz`, `zip`) over HTTPS (or `file://` when `--allow-file-urls` is set), verifies **mandatory `sha256`** (and optional `blake3`) **before** extraction, enforces archive safety limits, and runs `[install]` actions.
+Downloads existing upstream software (`raw`, `tar`, `tar.gz`, `tar.zst`, `tar.xz`, `zip`) over HTTPS (or `file://` when `--allow-file-urls` is set), verifies **mandatory `sha256`** (and optional `blake3`) **before** extraction, enforces archive safety limits, and runs `[install]` actions.
+
+## `[demands]` Capability Gate
+
+Privileged operations must be declared upfront in `[demands]`:
+
+```toml
+[demands]
+tmp = true
+services = true
+win_registry = ["Software\\NeoTales\\MyApp"]
+
+[[demands.folders]]
+root = "data"
+path = "vault"
+allow_chmod = true
+allow_acl = true
+allow_extract = true
+```
 
 ## Safe Root Categories
 
-Files may only be placed inside managed cross-platform [`SafeRoot`](../crates/vaelget-core/src/lib.rs) categories:
-`bin`, `app`, `data`, `config`, `cache`, `fonts`, `icons`, `desktop`, `menu`, `mime`.
+Files and OS integrations target managed [`SafeRoot`](../crates/vaelget-core/src/lib.rs) categories:
+`bin`, `app`, `data`, `config`, `cache`, `fonts`, `icons`, `desktop`, `menu`, `mime`, `tmp` (ephemeral), `services` (`InstallService` only), `registry` (`SetRegistryValue` only).

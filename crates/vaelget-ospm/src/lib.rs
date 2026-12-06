@@ -1,5 +1,6 @@
 //! Universal OS package manager integration layer powered by `vendor/rs-ospm`
-//! and extended cross-platform adapters (`winget`, `chocolatey`, `dnf`, `yum`, `scoop`).
+//! and extended cross-platform adapters (`winget`, `chocolatey`, `dnf`, `yum`,
+//! `scoop`, `flatpak`, `aur`).
 #![forbid(unsafe_code)]
 
 pub mod adapters;
@@ -23,13 +24,16 @@ pub use neotales_ospm_pacman_cli::Pacman;
 pub use neotales_ospm_pnpm_cli::Pnpm;
 pub use neotales_ospm_release as release;
 
-pub use adapters::{AdapterError, Chocolatey, Dnf, Scoop, Winget, Yum};
+pub use adapters::{
+    AdapterError, Aur, AurRpcTransport, Chocolatey, Dnf, Flatpak, Scoop, UreqAurTransport, Winget,
+    Yum, validate_flatpak_app_id, validate_safe_query,
+};
 pub use process::{
     CancellationToken, CommandOutput, ExecutableProbe, Invocation, PathExecutableProbe,
     ProcessError, ProcessErrorKind, ProcessEvent, ProcessRunner, SystemRunner,
 };
 use serde::{Deserialize, Serialize};
-use vaelget_core::{CoreError, Outcome, TargetOs};
+use vaelget_core::{CoreError, InstallScope, Outcome, TargetOs};
 
 /// High-level package manager operations supported by the universal dispatch layer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -47,6 +51,15 @@ pub enum ProviderOp {
     Search,
     /// Refresh package source metadata.
     Refresh,
+}
+
+/// Additional execution context propagated from CLI (`scope`, `exact_version`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProviderContext {
+    /// Optional user vs global/system scope.
+    pub scope: Option<InstallScope>,
+    /// Optional exact requested version.
+    pub exact_version: Option<String>,
 }
 
 /// Metadata describing one registered OS or language-tool provider.
@@ -70,6 +83,8 @@ pub const ALL_PROVIDERS: &[&str] = &[
     "pacman",
     "dnf",
     "yum",
+    "aur",
+    "flatpak",
     "winget",
     "chocolatey",
     "scoop",
@@ -78,6 +93,14 @@ pub const ALL_PROVIDERS: &[&str] = &[
     "go",
     "pnpm",
 ];
+
+/// Normalizes provider aliases (`choco` -> `chocolatey`).
+pub fn normalize_provider_name(provider: &str) -> &str {
+    match provider {
+        "choco" => "chocolatey",
+        other => other,
+    }
+}
 
 /// Returns descriptor entries for all known providers evaluated against `host` and `probe`.
 pub fn list_providers(host: TargetOs, probe: &dyn ExecutableProbe) -> Vec<ProviderInfo> {
@@ -89,6 +112,8 @@ pub fn list_providers(host: TargetOs, probe: &dyn ExecutableProbe) -> Vec<Provid
                 "pacman" => ("pacman", "rs-ospm"),
                 "dnf" => ("dnf", "vaelget-ospm"),
                 "yum" => ("yum", "vaelget-ospm"),
+                "aur" => ("pacman", "vaelget-ospm"),
+                "flatpak" => ("flatpak", "vaelget-ospm"),
                 "winget" => ("winget", "vaelget-ospm"),
                 "chocolatey" => ("choco", "vaelget-ospm"),
                 "scoop" => ("scoop", "vaelget-ospm"),
@@ -111,22 +136,37 @@ pub fn list_providers(host: TargetOs, probe: &dyn ExecutableProbe) -> Vec<Provid
 
 /// Returns true if `provider` is native/applicable on `host`.
 pub fn provider_applies(provider: &str, host: TargetOs) -> bool {
+    let provider = normalize_provider_name(provider);
     matches!(
         (provider, host),
         (_, TargetOs::Any)
-            | ("apt" | "pacman" | "dnf" | "yum", TargetOs::Linux)
+            | (
+                "apt" | "pacman" | "dnf" | "yum" | "aur" | "flatpak",
+                TargetOs::Linux
+            )
             | ("winget" | "chocolatey" | "scoop", TargetOs::Windows)
             | ("brew", TargetOs::Linux | TargetOs::Macos)
             | ("cargo" | "go" | "pnpm", _)
     )
 }
 
-/// Constructs an explicit, shell-free argv [`Invocation`] plan for `provider` + `op`.
+/// Constructs an explicit, shell-free argv [`Invocation`] plan with default context.
 pub fn plan_invocation(
     provider: &str,
     op: ProviderOp,
     target: Option<&str>,
 ) -> Outcome<Invocation> {
+    plan_invocation_with_ctx(provider, op, target, &ProviderContext::default())
+}
+
+/// Constructs an explicit, shell-free argv [`Invocation`] plan for `provider`, `op`, and `ctx`.
+pub fn plan_invocation_with_ctx(
+    provider: &str,
+    op: ProviderOp,
+    target: Option<&str>,
+    ctx: &ProviderContext,
+) -> Outcome<Invocation> {
+    let provider = normalize_provider_name(provider);
     let require_pkg = || -> Outcome<String> {
         let raw = target.ok_or_else(|| {
             CoreError::provider_failure("MISSING_TARGET", "operation requires a package target")
@@ -135,59 +175,192 @@ pub fn plan_invocation(
             .map_err(|_| CoreError::InvalidIdentity("invalid ospm package name"))?;
         Ok(raw.to_owned())
     };
+    let require_query = || -> Outcome<String> {
+        let q = target.unwrap_or("");
+        validate_safe_query(q, false)
+            .map_err(|_| CoreError::InvalidIdentity("invalid search query"))?;
+        Ok(q.to_owned())
+    };
 
     match (provider, op) {
-        ("apt", ProviderOp::Install) => Ok(inv("apt-get", &["install", "-y", &require_pkg()?])),
-        ("apt", ProviderOp::Remove) => Ok(inv("apt-get", &["remove", "-y", &require_pkg()?])),
+        ("apt", ProviderOp::Install) => {
+            let pkg = require_pkg()?;
+            let spec = match &ctx.exact_version {
+                Some(v) => format!("{pkg}={v}"),
+                None => pkg,
+            };
+            Ok(inv("apt-get", &["install", "-y", "--", &spec]))
+        }
+        ("apt", ProviderOp::Remove) => Ok(inv("apt-get", &["remove", "-y", "--", &require_pkg()?])),
         ("apt", ProviderOp::Update) => Ok(inv(
             "apt-get",
-            &["install", "--only-upgrade", "-y", &require_pkg()?],
+            &["install", "--only-upgrade", "-y", "--", &require_pkg()?],
         )),
         ("apt", ProviderOp::List) => Ok(inv("dpkg-query", &["-W", "-f=${Package}\t${Version}\n"])),
-        ("apt", ProviderOp::Search) => Ok(inv("apt-cache", &["search", target.unwrap_or("")])),
+        ("apt", ProviderOp::Search) => Ok(inv("apt-cache", &["search", "--", &require_query()?])),
         ("apt", ProviderOp::Refresh) => Ok(inv("apt-get", &["update"])),
 
         ("pacman", ProviderOp::Install) => {
-            Ok(inv("pacman", &["-S", "--noconfirm", &require_pkg()?]))
+            Ok(inv("pacman", &["-S", "--noconfirm", "--", &require_pkg()?]))
         }
         ("pacman", ProviderOp::Remove) => {
-            Ok(inv("pacman", &["-R", "--noconfirm", &require_pkg()?]))
+            Ok(inv("pacman", &["-R", "--noconfirm", "--", &require_pkg()?]))
         }
         ("pacman", ProviderOp::Update) => {
-            Ok(inv("pacman", &["-S", "--noconfirm", &require_pkg()?]))
+            Ok(inv("pacman", &["-S", "--noconfirm", "--", &require_pkg()?]))
         }
         ("pacman", ProviderOp::List) => Ok(inv("pacman", &["-Q"])),
-        ("pacman", ProviderOp::Search) => Ok(inv("pacman", &["-Ss", target.unwrap_or("")])),
+        ("pacman", ProviderOp::Search) => Ok(inv("pacman", &["-Ss", "--", &require_query()?])),
         ("pacman", ProviderOp::Refresh) => Ok(inv("pacman", &["-Sy"])),
 
-        ("dnf", ProviderOp::Install) => Ok(inv("dnf", &["install", "-y", &require_pkg()?])),
-        ("dnf", ProviderOp::Remove) => Ok(inv("dnf", &["remove", "-y", &require_pkg()?])),
-        ("dnf", ProviderOp::Update) => Ok(inv("dnf", &["upgrade", "-y", &require_pkg()?])),
+        ("dnf", ProviderOp::Install) => {
+            let pkg = require_pkg()?;
+            let spec = match &ctx.exact_version {
+                Some(v) => format!("{pkg}-{v}"),
+                None => pkg,
+            };
+            Ok(inv("dnf", &["install", "-y", "--", &spec]))
+        }
+        ("dnf", ProviderOp::Remove) => Ok(inv("dnf", &["remove", "-y", "--", &require_pkg()?])),
+        ("dnf", ProviderOp::Update) => Ok(inv("dnf", &["upgrade", "-y", "--", &require_pkg()?])),
         ("dnf", ProviderOp::List) => Ok(inv("dnf", &["list", "--installed"])),
-        ("dnf", ProviderOp::Search) => Ok(inv("dnf", &["search", target.unwrap_or("")])),
+        ("dnf", ProviderOp::Search) => Ok(inv("dnf", &["search", "--", &require_query()?])),
         ("dnf", ProviderOp::Refresh) => Ok(inv("dnf", &["makecache"])),
 
-        ("yum", ProviderOp::Install) => Ok(inv("yum", &["install", "-y", &require_pkg()?])),
-        ("yum", ProviderOp::Remove) => Ok(inv("yum", &["remove", "-y", &require_pkg()?])),
-        ("yum", ProviderOp::Update) => Ok(inv("yum", &["update", "-y", &require_pkg()?])),
+        ("yum", ProviderOp::Install) => {
+            let pkg = require_pkg()?;
+            let spec = match &ctx.exact_version {
+                Some(v) => format!("{pkg}-{v}"),
+                None => pkg,
+            };
+            Ok(inv("yum", &["install", "-y", "--", &spec]))
+        }
+        ("yum", ProviderOp::Remove) => Ok(inv("yum", &["remove", "-y", "--", &require_pkg()?])),
+        ("yum", ProviderOp::Update) => Ok(inv("yum", &["update", "-y", "--", &require_pkg()?])),
         ("yum", ProviderOp::List) => Ok(inv("yum", &["list", "installed"])),
-        ("yum", ProviderOp::Search) => Ok(inv("yum", &["search", target.unwrap_or("")])),
+        ("yum", ProviderOp::Search) => Ok(inv("yum", &["search", "--", &require_query()?])),
         ("yum", ProviderOp::Refresh) => Ok(inv("yum", &["makecache"])),
 
-        ("winget", ProviderOp::Install) => Ok(inv(
+        ("aur", ProviderOp::Install | ProviderOp::Update) => Err(CoreError::Unsupported(
+            "AUR automated install/update disabled: PKGBUILDs are unreviewed scripts",
+        )),
+        ("aur", ProviderOp::Remove) => {
+            Ok(inv("pacman", &["-R", "--noconfirm", "--", &require_pkg()?]))
+        }
+        ("aur", ProviderOp::List) => Ok(inv("pacman", &["-Qm"])),
+        ("aur", ProviderOp::Search) => {
+            let _ = require_query()?;
+            Err(CoreError::Unsupported(
+                "aur search uses HTTPS RPC v5 directly (not an argv command)",
+            ))
+        }
+        ("aur", ProviderOp::Refresh) => Err(CoreError::Unsupported("aur has no local refresh")),
+
+        ("flatpak", ProviderOp::Install) => {
+            let app = require_pkg()?;
+            validate_flatpak_app_id(&app)
+                .map_err(|_| CoreError::InvalidIdentity("invalid reverse-DNS flatpak app id"))?;
+            let scope_flag = match ctx.scope {
+                Some(InstallScope::Global) => "--system",
+                Some(InstallScope::User) | None => "--user",
+            };
+            Ok(inv(
+                "flatpak",
+                &["install", scope_flag, "--noninteractive", "--", &app],
+            ))
+        }
+        ("flatpak", ProviderOp::Remove) => {
+            let app = require_pkg()?;
+            validate_flatpak_app_id(&app)
+                .map_err(|_| CoreError::InvalidIdentity("invalid reverse-DNS flatpak app id"))?;
+            let scope_flag = match ctx.scope {
+                Some(InstallScope::Global) => "--system",
+                Some(InstallScope::User) | None => "--user",
+            };
+            Ok(inv(
+                "flatpak",
+                &["uninstall", scope_flag, "--noninteractive", "--", &app],
+            ))
+        }
+        ("flatpak", ProviderOp::Update) => {
+            let app = require_pkg()?;
+            validate_flatpak_app_id(&app)
+                .map_err(|_| CoreError::InvalidIdentity("invalid reverse-DNS flatpak app id"))?;
+            let scope_flag = match ctx.scope {
+                Some(InstallScope::Global) => "--system",
+                Some(InstallScope::User) | None => "--user",
+            };
+            Ok(inv(
+                "flatpak",
+                &["update", scope_flag, "--noninteractive", "--", &app],
+            ))
+        }
+        ("flatpak", ProviderOp::List) => {
+            let scope_flag = match ctx.scope {
+                Some(InstallScope::Global) => "--system",
+                Some(InstallScope::User) | None => "--user",
+            };
+            Ok(inv(
+                "flatpak",
+                &["list", scope_flag, "--app", "--columns=application,version"],
+            ))
+        }
+        ("flatpak", ProviderOp::Search) => Ok(inv(
+            "flatpak",
+            &[
+                "search",
+                "--columns=application,version",
+                "--",
+                &require_query()?,
+            ],
+        )),
+        ("flatpak", ProviderOp::Refresh) => {
+            let scope_flag = match ctx.scope {
+                Some(InstallScope::Global) => "--system",
+                Some(InstallScope::User) | None => "--user",
+            };
+            Ok(inv(
+                "flatpak",
+                &["update", scope_flag, "--appstream", "--noninteractive"],
+            ))
+        }
+
+        ("winget", ProviderOp::Install) => {
+            let pkg = require_pkg()?;
+            let mut args = vec![
+                "install".to_owned(),
+                "--exact".to_owned(),
+                "--id".to_owned(),
+                pkg,
+                "--accept-package-agreements".to_owned(),
+                "--accept-source-agreements".to_owned(),
+                "--disable-interactivity".to_owned(),
+            ];
+            if let Some(sc) = ctx.scope {
+                args.push("--scope".to_owned());
+                args.push(match sc {
+                    InstallScope::User => "user".to_owned(),
+                    InstallScope::Global => "machine".to_owned(),
+                });
+            }
+            if let Some(ref v) = ctx.exact_version {
+                args.push("--version".to_owned());
+                args.push(v.clone());
+            }
+            Ok(Invocation {
+                program: "winget".to_owned(),
+                args,
+            })
+        }
+        ("winget", ProviderOp::Remove) => Ok(inv(
             "winget",
             &[
-                "install",
+                "uninstall",
                 "--exact",
                 "--id",
                 &require_pkg()?,
-                "--accept-package-agreements",
-                "--accept-source-agreements",
+                "--disable-interactivity",
             ],
-        )),
-        ("winget", ProviderOp::Remove) => Ok(inv(
-            "winget",
-            &["uninstall", "--exact", "--id", &require_pkg()?],
         )),
         ("winget", ProviderOp::Update) => Ok(inv(
             "winget",
@@ -198,58 +371,135 @@ pub fn plan_invocation(
                 &require_pkg()?,
                 "--accept-package-agreements",
                 "--accept-source-agreements",
+                "--disable-interactivity",
             ],
         )),
-        ("winget", ProviderOp::List) => Ok(inv("winget", &["list"])),
-        ("winget", ProviderOp::Search) => Ok(inv("winget", &["search", target.unwrap_or("")])),
+        ("winget", ProviderOp::List) => Ok(inv("winget", &["list", "--accept-source-agreements"])),
+        ("winget", ProviderOp::Search) => Ok(inv(
+            "winget",
+            &["search", &require_query()?, "--accept-source-agreements"],
+        )),
         ("winget", ProviderOp::Refresh) => Ok(inv("winget", &["source", "update"])),
 
         ("chocolatey", ProviderOp::Install) => {
-            Ok(inv("choco", &["install", &require_pkg()?, "-y"]))
+            let pkg = require_pkg()?;
+            let mut args = vec!["install".to_owned(), pkg, "-y".to_owned()];
+            if let Some(ref v) = ctx.exact_version {
+                args.push("--version".to_owned());
+                args.push(v.clone());
+            }
+            Ok(Invocation {
+                program: "choco".to_owned(),
+                args,
+            })
         }
         ("chocolatey", ProviderOp::Remove) => {
             Ok(inv("choco", &["uninstall", &require_pkg()?, "-y"]))
         }
         ("chocolatey", ProviderOp::Update) => Ok(inv("choco", &["upgrade", &require_pkg()?, "-y"])),
-        // Chocolatey v2+ removed `--local-only`.
-        ("chocolatey", ProviderOp::List) => Ok(inv("choco", &["list"])),
-        ("chocolatey", ProviderOp::Search) => Ok(inv("choco", &["search", target.unwrap_or("")])),
+        // Chocolatey v2+ removed `--local-only`; `-r` produces `name|version`.
+        ("chocolatey", ProviderOp::List) => Ok(inv("choco", &["list", "-r"])),
+        ("chocolatey", ProviderOp::Search) => {
+            Ok(inv("choco", &["search", "-r", &require_query()?]))
+        }
         ("chocolatey", ProviderOp::Refresh) => {
             Err(CoreError::Unsupported("chocolatey source refresh"))
         }
 
-        ("scoop", ProviderOp::Install) => Ok(inv("scoop", &["install", &require_pkg()?])),
-        ("scoop", ProviderOp::Remove) => Ok(inv("scoop", &["uninstall", &require_pkg()?])),
-        ("scoop", ProviderOp::Update) => Ok(inv("scoop", &["update", &require_pkg()?])),
+        ("scoop", ProviderOp::Install) => {
+            let pkg = require_pkg()?;
+            let mut args = vec!["install".to_owned()];
+            if ctx.scope == Some(InstallScope::Global) {
+                args.push("--global".to_owned());
+            }
+            args.push(pkg);
+            Ok(Invocation {
+                program: "scoop".to_owned(),
+                args,
+            })
+        }
+        ("scoop", ProviderOp::Remove) => {
+            let pkg = require_pkg()?;
+            let mut args = vec!["uninstall".to_owned()];
+            if ctx.scope == Some(InstallScope::Global) {
+                args.push("--global".to_owned());
+            }
+            args.push(pkg);
+            Ok(Invocation {
+                program: "scoop".to_owned(),
+                args,
+            })
+        }
+        ("scoop", ProviderOp::Update) => {
+            let pkg = require_pkg()?;
+            let mut args = vec!["update".to_owned()];
+            if ctx.scope == Some(InstallScope::Global) {
+                args.push("--global".to_owned());
+            }
+            args.push(pkg);
+            Ok(Invocation {
+                program: "scoop".to_owned(),
+                args,
+            })
+        }
         ("scoop", ProviderOp::List) => Ok(inv("scoop", &["list"])),
-        ("scoop", ProviderOp::Search) => Ok(inv("scoop", &["search", target.unwrap_or("")])),
+        ("scoop", ProviderOp::Search) => Ok(inv("scoop", &["search", &require_query()?])),
         ("scoop", ProviderOp::Refresh) => Ok(inv("scoop", &["update"])),
 
-        ("brew", ProviderOp::Install) => Ok(inv("brew", &["install", &require_pkg()?])),
-        ("brew", ProviderOp::Remove) => Ok(inv("brew", &["uninstall", &require_pkg()?])),
-        ("brew", ProviderOp::Update) => Ok(inv("brew", &["upgrade", &require_pkg()?])),
+        ("brew", ProviderOp::Install) => Ok(inv("brew", &["install", "--", &require_pkg()?])),
+        ("brew", ProviderOp::Remove) => Ok(inv("brew", &["uninstall", "--", &require_pkg()?])),
+        ("brew", ProviderOp::Update) => Ok(inv("brew", &["upgrade", "--", &require_pkg()?])),
         ("brew", ProviderOp::List) => Ok(inv("brew", &["info", "--json=v2", "--installed"])),
-        ("brew", ProviderOp::Search) => Ok(inv("brew", &["search", target.unwrap_or("")])),
+        ("brew", ProviderOp::Search) => Ok(inv("brew", &["search", "--", &require_query()?])),
         ("brew", ProviderOp::Refresh) => Ok(inv("brew", &["update"])),
 
-        ("cargo", ProviderOp::Install) => Ok(inv("cargo", &["install", &require_pkg()?])),
-        ("cargo", ProviderOp::Remove) => Ok(inv("cargo", &["uninstall", &require_pkg()?])),
-        ("cargo", ProviderOp::Update) => Ok(inv("cargo", &["install", &require_pkg()?])),
+        ("cargo", ProviderOp::Install) => {
+            let pkg = require_pkg()?;
+            let mut args = vec!["install".to_owned()];
+            if let Some(ref v) = ctx.exact_version {
+                args.push("--version".to_owned());
+                args.push(v.clone());
+            }
+            args.push("--".to_owned());
+            args.push(pkg);
+            Ok(Invocation {
+                program: "cargo".to_owned(),
+                args,
+            })
+        }
+        ("cargo", ProviderOp::Remove) => Ok(inv("cargo", &["uninstall", "--", &require_pkg()?])),
+        ("cargo", ProviderOp::Update) => Ok(inv("cargo", &["install", "--", &require_pkg()?])),
         ("cargo", ProviderOp::List) => Ok(inv("cargo", &["install", "--list"])),
-        ("cargo", ProviderOp::Search) => Ok(inv("cargo", &["search", target.unwrap_or("")])),
+        ("cargo", ProviderOp::Search) => Ok(inv("cargo", &["search", "--", &require_query()?])),
         ("cargo", ProviderOp::Refresh) => Err(CoreError::Unsupported("cargo source refresh")),
 
         ("go", ProviderOp::Install) => {
             let pkg = target.ok_or_else(|| {
                 CoreError::provider_failure("MISSING_TARGET", "go install requires module@version")
             })?;
-            Ok(inv("go", &["install", pkg]))
+            validate_go_module_target(pkg)?;
+            let spec = match &ctx.exact_version {
+                Some(v) if !pkg.contains('@') => format!("{pkg}@{v}"),
+                _ => pkg.to_owned(),
+            };
+            Ok(inv("go", &["install", &spec]))
         }
         ("go", _) => Err(CoreError::Unsupported("go supports install only")),
 
-        ("pnpm", ProviderOp::Install) => Ok(inv("pnpm", &["add", "-g", &require_pkg()?])),
-        ("pnpm", ProviderOp::Remove) => Ok(inv("pnpm", &["remove", "-g", &require_pkg()?])),
-        ("pnpm", ProviderOp::Update) => Ok(inv("pnpm", &["update", "-g", &require_pkg()?])),
+        ("pnpm", ProviderOp::Install) => {
+            let pkg = require_pnpm_pkg(target)?;
+            let spec = match &ctx.exact_version {
+                Some(v) => format!("{pkg}@{v}"),
+                None => pkg,
+            };
+            Ok(inv("pnpm", &["add", "-g", &spec]))
+        }
+        ("pnpm", ProviderOp::Remove) => {
+            Ok(inv("pnpm", &["remove", "-g", &require_pnpm_pkg(target)?]))
+        }
+        ("pnpm", ProviderOp::Update) => {
+            Ok(inv("pnpm", &["update", "-g", &require_pnpm_pkg(target)?]))
+        }
         ("pnpm", ProviderOp::List) => Ok(inv("pnpm", &["list", "-g", "--json"])),
         ("pnpm", _) => Err(CoreError::Unsupported("pnpm operation unsupported")),
 
@@ -260,20 +510,52 @@ pub fn plan_invocation(
     }
 }
 
-/// Executes a provider operation using `vendor/rs-ospm` native backends where
-/// available (for real execution) or `runner` for extended adapters.
+/// Executes a provider operation using default context.
 pub fn execute_operation(
     provider: &str,
     op: ProviderOp,
     target: Option<&str>,
     runner: Arc<dyn ProcessRunner>,
 ) -> Outcome<CommandOutput> {
+    execute_operation_with_ctx(provider, op, target, &ProviderContext::default(), runner)
+}
+
+/// Executes a provider operation with explicit [`ProviderContext`].
+pub fn execute_operation_with_ctx(
+    provider: &str,
+    op: ProviderOp,
+    target: Option<&str>,
+    ctx: &ProviderContext,
+    runner: Arc<dyn ProcessRunner>,
+) -> Outcome<CommandOutput> {
+    let provider = normalize_provider_name(provider);
+
+    if provider == "aur" && op == ProviderOp::Search {
+        let query = target.unwrap_or("");
+        let aur = Aur::with_backends("pacman", runner, Arc::new(adapters::UreqAurTransport));
+        let pkgs = aur.search(query, &QueryOptions::default()).map_err(|e| {
+            CoreError::provider_failure_with_source("PROVIDER_EXEC", e.to_string(), e)
+        })?;
+        let lines = pkgs
+            .into_iter()
+            .map(|p| format!("{}\t{}", p.name, p.version))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Ok(CommandOutput {
+            code: 0,
+            stdout: lines,
+            stderr: String::new(),
+        });
+    }
+
     match provider {
-        "winget" | "chocolatey" | "dnf" | "yum" | "scoop" => {
-            execute_extended_adapter(provider, op, target, runner)
+        "winget" | "chocolatey" | "dnf" | "yum" | "scoop" | "flatpak" | "aur"
+            if ctx.exact_version.is_none() =>
+        {
+            execute_extended_adapter(provider, op, target, ctx, runner)
         }
         _ => {
-            let invocation = plan_invocation(provider, op, target)?;
+            let invocation = plan_invocation_with_ctx(provider, op, target, ctx)?;
             let out = runner.capture(&invocation).map_err(|e| {
                 CoreError::provider_failure_with_source("PROVIDER_EXEC", e.message.clone(), e)
             })?;
@@ -292,12 +574,12 @@ fn execute_extended_adapter(
     provider: &str,
     op: ProviderOp,
     target: Option<&str>,
+    ctx: &ProviderContext,
     runner: Arc<dyn ProcessRunner>,
 ) -> Outcome<CommandOutput> {
-    let inv = plan_invocation(provider, op, target)?;
     match provider {
         "winget" => {
-            let adapter = Winget::with_runner("winget", runner.clone());
+            let adapter = Winget::with_runner("winget", runner).with_scope(ctx.scope);
             run_via_trait(
                 &adapter,
                 &adapter,
@@ -307,12 +589,10 @@ fn execute_extended_adapter(
                 Some(&adapter),
                 op,
                 target,
-                &inv,
-                runner,
             )
         }
         "chocolatey" => {
-            let adapter = Chocolatey::with_runner("choco", runner.clone());
+            let adapter = Chocolatey::with_runner("choco", runner).with_scope(ctx.scope);
             run_via_trait(
                 &adapter,
                 &adapter,
@@ -322,12 +602,10 @@ fn execute_extended_adapter(
                 None::<&Winget>,
                 op,
                 target,
-                &inv,
-                runner,
             )
         }
         "dnf" => {
-            let adapter = Dnf::with_runner("dnf", runner.clone());
+            let adapter = Dnf::with_runner("dnf", runner).with_scope(ctx.scope);
             run_via_trait(
                 &adapter,
                 &adapter,
@@ -337,12 +615,10 @@ fn execute_extended_adapter(
                 Some(&adapter),
                 op,
                 target,
-                &inv,
-                runner,
             )
         }
         "yum" => {
-            let adapter = Yum::with_runner("yum", runner.clone());
+            let adapter = Yum::with_runner("yum", runner).with_scope(ctx.scope);
             run_via_trait(
                 &adapter,
                 &adapter,
@@ -352,12 +628,10 @@ fn execute_extended_adapter(
                 Some(&adapter),
                 op,
                 target,
-                &inv,
-                runner,
             )
         }
         "scoop" => {
-            let adapter = Scoop::with_runner("scoop", runner.clone());
+            let adapter = Scoop::with_runner("scoop", runner).with_scope(ctx.scope);
             run_via_trait(
                 &adapter,
                 &adapter,
@@ -367,8 +641,33 @@ fn execute_extended_adapter(
                 Some(&adapter),
                 op,
                 target,
-                &inv,
-                runner,
+            )
+        }
+        "flatpak" => {
+            let adapter = Flatpak::with_runner("flatpak", runner).with_scope(ctx.scope);
+            run_via_trait(
+                &adapter,
+                &adapter,
+                &adapter,
+                &adapter,
+                &adapter,
+                Some(&adapter),
+                op,
+                target,
+            )
+        }
+        "aur" => {
+            let adapter =
+                Aur::with_backends("pacman", runner, Arc::new(adapters::UreqAurTransport));
+            run_via_trait(
+                &adapter,
+                &adapter,
+                &adapter,
+                &adapter,
+                &adapter,
+                None::<&Winget>,
+                op,
+                target,
             )
         }
         _ => unreachable!(),
@@ -385,8 +684,6 @@ fn run_via_trait<I, R, U, L, S, F>(
     refresh: Option<&F>,
     op: ProviderOp,
     target: Option<&str>,
-    _inv: &Invocation,
-    _runner: Arc<dyn ProcessRunner>,
 ) -> Outcome<CommandOutput>
 where
     I: Install<Error = AdapterError>,
@@ -396,8 +693,9 @@ where
     S: Search<Error = AdapterError>,
     F: UpdateSources<Error = AdapterError>,
 {
-    let map_err = |e: AdapterError| {
-        CoreError::provider_failure_with_source("PROVIDER_EXEC", e.to_string(), e)
+    let map_err = |e: AdapterError| match e {
+        AdapterError::Unsupported(msg) => CoreError::Unsupported(msg),
+        other => CoreError::provider_failure_with_source("PROVIDER_EXEC", other.to_string(), other),
     };
     let make_pkg = |t: Option<&str>| -> Outcome<PackageName> {
         let name = t.ok_or_else(|| {
@@ -474,6 +772,46 @@ where
             })
         }
     }
+}
+
+fn validate_go_module_target(raw: &str) -> Outcome<()> {
+    if raw.is_empty()
+        || raw.len() > 256
+        || raw.starts_with('-')
+        || raw.contains("..")
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+        || !raw.contains('/')
+    {
+        return Err(CoreError::InvalidIdentity("invalid Go module target"));
+    }
+    Ok(())
+}
+
+fn require_pnpm_pkg(target: Option<&str>) -> Outcome<String> {
+    let raw = target.ok_or_else(|| {
+        CoreError::provider_failure("MISSING_TARGET", "pnpm operation requires a package name")
+    })?;
+    if raw.is_empty()
+        || raw.len() > 214
+        || raw.starts_with('-')
+        || raw.contains("..")
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(CoreError::InvalidIdentity("invalid pnpm package name"));
+    }
+    if let Some(rest) = raw.strip_prefix('@') {
+        let Some((scope, name)) = rest.split_once('/') else {
+            return Err(CoreError::InvalidIdentity(
+                "invalid scoped npm package name",
+            ));
+        };
+        if scope.is_empty() || name.is_empty() || name.contains('/') {
+            return Err(CoreError::InvalidIdentity(
+                "invalid scoped npm package name",
+            ));
+        }
+    }
+    Ok(raw.to_owned())
 }
 
 fn inv(program: &str, args: &[&str]) -> Invocation {

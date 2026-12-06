@@ -1,0 +1,367 @@
+//! Shared hardened archive extraction engine with cumulative size/entry/ratio
+//! budgets, no-symlink/traversal checks, and case-insensitive collision guards.
+
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read};
+use std::path::{Component, Path, PathBuf};
+
+use flate2::read::GzDecoder;
+use tar::Archive;
+use vaelget_core::{CoreError, Outcome, validate_relative_path};
+use vaelget_manifest::ArchiveFormat;
+use xz2::read::XzDecoder;
+use zip::ZipArchive;
+
+use crate::safety::{OverwrittenFileBackup, atomic_write_bytes, resolve_contained_file};
+
+/// Maximum single extracted file size (256 MiB).
+pub const MAX_EXTRACTED_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum cumulative extracted bytes across all archive extractions in one install (1 GiB).
+pub const MAX_TOTAL_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024;
+/// Maximum cumulative archive entries across one install.
+pub const MAX_ARCHIVE_ENTRIES: usize = 16_384;
+
+/// Shared cumulative budget across chained nested archive extractions.
+#[derive(Clone, Debug)]
+pub struct ExtractionBudget {
+    /// Remaining byte budget.
+    pub remaining_bytes: u64,
+    /// Remaining entry count budget.
+    pub remaining_entries: usize,
+}
+
+impl Default for ExtractionBudget {
+    fn default() -> Self {
+        Self {
+            remaining_bytes: MAX_TOTAL_EXTRACTED_BYTES,
+            remaining_entries: MAX_ARCHIVE_ENTRIES,
+        }
+    }
+}
+
+/// Extracted regular file record returned when extracting into a persistent root.
+#[derive(Clone, Debug)]
+pub struct ExtractedFileRecord {
+    /// Absolute path written.
+    pub abs_path: PathBuf,
+    /// SHA-256 hex digest of written bytes.
+    pub sha256: String,
+    /// Optional backup if an existing file was overwritten.
+    pub backup: Option<OverwrittenFileBackup>,
+}
+
+/// Sink abstraction so extraction works identically for staging/tmp AND journaled persistent roots.
+pub trait ExtractionSink {
+    /// Writes one extracted regular file `rel_path` with `bytes` and `executable` bit.
+    fn write_entry(&mut self, rel_path: &Path, bytes: &[u8], executable: bool) -> Outcome<()>;
+}
+
+/// Simple filesystem sink used for ephemeral staging/tmp directories.
+pub struct EphemeralDirSink {
+    /// Root directory (already created and contained).
+    pub root: PathBuf,
+    /// Allow overwriting existing files inside tmp/staging.
+    pub overwrite: bool,
+}
+
+impl ExtractionSink for EphemeralDirSink {
+    fn write_entry(&mut self, rel_path: &Path, bytes: &[u8], executable: bool) -> Outcome<()> {
+        let mut created = Vec::new();
+        let abs = resolve_contained_file(&self.root, rel_path, &mut created)?;
+        let _ = atomic_write_bytes(&abs, bytes, executable, self.overwrite)?;
+        Ok(())
+    }
+}
+
+/// Persistent root sink recording every newly created directory and extracted file.
+pub struct PersistentRootSink<'a> {
+    /// Target safe root base path.
+    pub root: &'a Path,
+    /// Subdirectory prefix (`Path::new("")` for `"."`).
+    pub dest_prefix: &'a Path,
+    /// Allow overwriting pre-existing files.
+    pub overwrite: bool,
+    /// Newly created directories (forwarded to `PendingJournal`).
+    pub created_dirs: &'a mut Vec<PathBuf>,
+    /// Extracted file records (forwarded to `PendingJournal`).
+    pub extracted_files: &'a mut Vec<ExtractedFileRecord>,
+}
+
+impl ExtractionSink for PersistentRootSink<'_> {
+    fn write_entry(&mut self, rel_path: &Path, bytes: &[u8], executable: bool) -> Outcome<()> {
+        let combined = if self.dest_prefix.as_os_str().is_empty() {
+            rel_path.to_path_buf()
+        } else {
+            self.dest_prefix.join(rel_path)
+        };
+        let abs = resolve_contained_file(self.root, &combined, self.created_dirs)?;
+        let (sha256, backup) = atomic_write_bytes(&abs, bytes, executable, self.overwrite)?;
+        self.extracted_files.push(ExtractedFileRecord {
+            abs_path: abs,
+            sha256,
+            backup,
+        });
+        Ok(())
+    }
+}
+
+/// Streams and extracts an archive file from `archive_path` into `sink`.
+pub fn extract_archive_file(
+    archive_path: &Path,
+    format: ArchiveFormat,
+    strip_components: u32,
+    members: &[String],
+    budget: &mut ExtractionBudget,
+    sink: &mut dyn ExtractionSink,
+) -> Outcome<()> {
+    let meta = fs::symlink_metadata(archive_path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CoreError::Archive(format!(
+            "archive path {} is not a regular file",
+            archive_path.display()
+        )));
+    }
+    let compressed_len = meta.len();
+    let file = File::open(archive_path)?;
+
+    match format {
+        ArchiveFormat::Raw => Err(CoreError::Archive(
+            "extract_archive_file does not accept ArchiveFormat::Raw".to_owned(),
+        )),
+        ArchiveFormat::Tar => extract_tar(
+            BufReader::new(file),
+            compressed_len,
+            strip_components,
+            members,
+            budget,
+            sink,
+        ),
+        ArchiveFormat::TarGz => extract_tar(
+            GzDecoder::new(BufReader::new(file)),
+            compressed_len,
+            strip_components,
+            members,
+            budget,
+            sink,
+        ),
+        ArchiveFormat::TarZst => {
+            let dec = zstd::stream::read::Decoder::new(BufReader::new(file))
+                .map_err(|e| CoreError::Archive(format!("zstd init failed: {e}")))?;
+            extract_tar(dec, compressed_len, strip_components, members, budget, sink)
+        }
+        ArchiveFormat::TarXz => extract_tar(
+            XzDecoder::new(BufReader::new(file)),
+            compressed_len,
+            strip_components,
+            members,
+            budget,
+            sink,
+        ),
+        ArchiveFormat::Zip => extract_zip(
+            file,
+            compressed_len,
+            strip_components,
+            members,
+            budget,
+            sink,
+        ),
+    }
+}
+
+fn check_bomb_ratio(compressed_len: u64, extracted_so_far: u64) -> Outcome<()> {
+    if compressed_len > 1024 * 1024 && extracted_so_far > compressed_len.saturating_mul(100) {
+        return Err(CoreError::Archive(
+            "archive exceeded 100:1 expansion ratio guard".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn extract_tar<R: Read>(
+    reader: R,
+    compressed_len: u64,
+    strip_components: u32,
+    members: &[String],
+    budget: &mut ExtractionBudget,
+    sink: &mut dyn ExtractionSink,
+) -> Outcome<()> {
+    let mut archive = Archive::new(BufReader::new(reader));
+    let entries = archive
+        .entries()
+        .map_err(|e| CoreError::Archive(format!("failed to read tar entries: {e}")))?;
+
+    let mut seen_lower: BTreeSet<String> = BTreeSet::new();
+    let mut total_this_archive = 0u64;
+
+    for entry_res in entries {
+        if budget.remaining_entries == 0 {
+            return Err(CoreError::Archive("archive exceeds entry limit".to_owned()));
+        }
+        budget.remaining_entries -= 1;
+
+        let mut entry =
+            entry_res.map_err(|e| CoreError::Archive(format!("corrupt tar entry: {e}")))?;
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_dir() {
+            continue;
+        }
+        if !entry_type.is_file() {
+            return Err(CoreError::Archive(format!(
+                "refusing non-regular tar entry (symlink/hardlink/device): {:?}",
+                entry.path().ok()
+            )));
+        }
+
+        let raw_path = entry
+            .path()
+            .map_err(|e| CoreError::Archive(format!("invalid tar path: {e}")))?
+            .into_owned();
+        let Some(rel_dest) = sanitize_and_strip(&raw_path, strip_components)? else {
+            continue;
+        };
+        if !matches_members(&rel_dest, members) {
+            continue;
+        }
+
+        let key_lower = rel_dest.to_string_lossy().to_ascii_lowercase();
+        if !seen_lower.insert(key_lower) {
+            return Err(CoreError::Archive(format!(
+                "case-insensitive path collision in archive: {}",
+                rel_dest.display()
+            )));
+        }
+
+        let declared_size = entry.header().size().unwrap_or(0);
+        if declared_size > MAX_EXTRACTED_FILE_BYTES {
+            return Err(CoreError::Archive(
+                "tar entry exceeds 256 MiB file size cap".to_owned(),
+            ));
+        }
+
+        let mut buf = Vec::new();
+        let max_read = MAX_EXTRACTED_FILE_BYTES.min(budget.remaining_bytes);
+        let copied = io::copy(&mut (&mut entry).take(max_read + 1), &mut buf)?;
+        if copied > MAX_EXTRACTED_FILE_BYTES || copied > budget.remaining_bytes {
+            return Err(CoreError::Archive(
+                "archive exceeded file or cumulative extraction byte limit".to_owned(),
+            ));
+        }
+        budget.remaining_bytes -= copied;
+        total_this_archive = total_this_archive.saturating_add(copied);
+        check_bomb_ratio(compressed_len, total_this_archive)?;
+
+        let executable = entry.header().mode().is_ok_and(|m| (m & 0o111) != 0);
+        sink.write_entry(&rel_dest, &buf, executable)?;
+    }
+    Ok(())
+}
+
+fn extract_zip(
+    file: File,
+    compressed_len: u64,
+    strip_components: u32,
+    members: &[String],
+    budget: &mut ExtractionBudget,
+    sink: &mut dyn ExtractionSink,
+) -> Outcome<()> {
+    let mut archive = ZipArchive::new(BufReader::new(file))
+        .map_err(|e| CoreError::Archive(format!("invalid zip archive: {e}")))?;
+    if archive.len() > budget.remaining_entries {
+        return Err(CoreError::Archive("zip exceeds entry limit".to_owned()));
+    }
+
+    let mut seen_lower: BTreeSet<String> = BTreeSet::new();
+    let mut total_this_archive = 0u64;
+
+    for i in 0..archive.len() {
+        budget.remaining_entries -= 1;
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| CoreError::Archive(format!("corrupt zip entry: {e}")))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let entry_name = entry
+            .name()
+            .map_err(|e| CoreError::Archive(format!("invalid zip entry name: {e}")))?
+            .into_owned();
+        if entry.is_symlink() {
+            return Err(CoreError::Archive(format!(
+                "refusing symlink entry in zip: {entry_name}"
+            )));
+        }
+        let raw_path = PathBuf::from(&entry_name);
+        let Some(rel_dest) = sanitize_and_strip(&raw_path, strip_components)? else {
+            continue;
+        };
+        if !matches_members(&rel_dest, members) {
+            continue;
+        }
+
+        let key_lower = rel_dest.to_string_lossy().to_ascii_lowercase();
+        if !seen_lower.insert(key_lower) {
+            return Err(CoreError::Archive(format!(
+                "case-insensitive path collision in zip: {}",
+                rel_dest.display()
+            )));
+        }
+
+        if entry.size() > MAX_EXTRACTED_FILE_BYTES {
+            return Err(CoreError::Archive(
+                "zip entry exceeds 256 MiB file size cap".to_owned(),
+            ));
+        }
+
+        let mut buf = Vec::new();
+        let max_read = MAX_EXTRACTED_FILE_BYTES.min(budget.remaining_bytes);
+        let copied = io::copy(&mut (&mut entry).take(max_read + 1), &mut buf)?;
+        if copied > MAX_EXTRACTED_FILE_BYTES || copied > budget.remaining_bytes {
+            return Err(CoreError::Archive(
+                "zip exceeded file or cumulative extraction byte limit".to_owned(),
+            ));
+        }
+        budget.remaining_bytes -= copied;
+        total_this_archive = total_this_archive.saturating_add(copied);
+        check_bomb_ratio(compressed_len, total_this_archive)?;
+
+        let executable = entry.unix_mode().is_some_and(|m| (m & 0o111) != 0);
+        sink.write_entry(&rel_dest, &buf, executable)?;
+    }
+    Ok(())
+}
+
+fn sanitize_and_strip(raw: &Path, strip_components: u32) -> Outcome<Option<PathBuf>> {
+    let mut normal_segs = Vec::new();
+    for comp in raw.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(s) => {
+                let text = s
+                    .to_str()
+                    .ok_or_else(|| CoreError::Archive("non-UTF8 archive path".to_owned()))?;
+                normal_segs.push(text.to_owned());
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(CoreError::Archive(format!(
+                    "unsafe archive path {}",
+                    raw.display()
+                )));
+            }
+        }
+    }
+    if normal_segs.len() <= strip_components as usize {
+        return Ok(None);
+    }
+    let joined = normal_segs[strip_components as usize..].join("/");
+    let rel = validate_relative_path(&joined)?;
+    Ok(Some(rel))
+}
+
+fn matches_members(rel: &Path, members: &[String]) -> bool {
+    if members.is_empty() {
+        return true;
+    }
+    let s = rel.to_string_lossy().replace('\\', "/");
+    members.iter().any(|m| m == &s)
+}

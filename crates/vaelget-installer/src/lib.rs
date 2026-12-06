@@ -1,28 +1,49 @@
-//! Transactional cross-platform installer, verifier, and journaled uninstaller.
+//! Transactional cross-platform installer, hardened archive extractor,
+//! verifier, and reverse-journal uninstaller.
 #![forbid(unsafe_code)]
 
+pub mod archive;
 pub mod desktop;
 pub mod download;
+pub mod permissions;
+pub mod registry;
 pub mod safety;
+pub mod service;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use tempfile::TempDir;
 use vaelget_config::PlatformRoots;
 use vaelget_core::{
-    Checksum, CoreError, InstallScope, Outcome, PackageId, SafeRoot, TargetOs, validate_extension,
-    validate_filename, validate_relative_path,
+    Checksum, CoreError, InstallScope, Outcome, PackageId, SafeRoot, SourceRef, TargetOs,
+    validate_extension, validate_filename, validate_relative_path,
 };
-use vaelget_manifest::{InstallAction, InstallPlan, validate_action};
+use vaelget_manifest::{InstallAction, InstallPlan, ManifestDemands, validate_action_with_demands};
 use vaelget_state::{InstalledArtifact, InstalledPackage, StateStore, now_epoch_string};
 
+use crate::archive::{
+    EphemeralDirSink, ExtractedFileRecord, ExtractionBudget, PersistentRootSink,
+    extract_archive_file,
+};
 use crate::desktop::{
-    FileExtensionEntry, LauncherEntry, render_file_extension, render_launcher_entry,
+    FileExtensionEntry, LauncherEntry, render_file_extension, render_launcher_files,
+};
+use crate::permissions::{
+    PermissionRequest, PermissionSnapshot, apply_permissions, restore_permission_snapshot,
+};
+use crate::registry::{
+    RegKeyRecord, RegValueRecord, apply_registry_value, revert_registry_key, revert_registry_value,
 };
 use crate::safety::{
-    atomic_write_bytes, collect_staging_dir, ensure_contained_dir, read_staging_file,
-    resolve_contained_file,
+    OverwrittenFileBackup, atomic_write_bytes, collect_source_dir, ensure_contained_dir,
+    ensure_removable_permissions, read_source_file, resolve_contained_file, resolve_source_path,
+    verify_no_symlinks_path,
+};
+use crate::service::{
+    ServiceInstallRequest, ServiceUnitRecord, deactivate_service, install_service,
 };
 
 /// Options controlling package installation.
@@ -30,7 +51,7 @@ use crate::safety::{
 pub struct InstallOptions {
     /// Target installation scope.
     pub scope: InstallScope,
-    /// Target OS formatting (for desktop/menu/MIME artifacts).
+    /// Target OS formatting (for desktop/menu/MIME/service/registry artifacts).
     pub target_os: TargetOs,
     /// Package kind label (`package` or `external`).
     pub package_kind: String,
@@ -40,6 +61,10 @@ pub struct InstallOptions {
     pub manifest_sha256: String,
     /// Allow overwriting existing files (e.g., during upgrades or explicit `--force`).
     pub force_overwrite: bool,
+    /// Whether this installation is running inside an isolated `--root` sandbox.
+    pub sandboxed: bool,
+    /// Explicit `[demands]` capability policy enforced during execution.
+    pub demands: ManifestDemands,
 }
 
 /// Summary returned after an install transaction commits.
@@ -75,6 +100,8 @@ impl VerifyReport {
 
 struct PendingJournal {
     created_dirs: Vec<PathBuf>,
+    owned_paths: BTreeSet<PathBuf>,
+    backups: Vec<OverwrittenFileBackup>,
     artifacts: Vec<InstalledArtifact>,
     seq: i64,
 }
@@ -83,6 +110,8 @@ impl PendingJournal {
     fn new() -> Self {
         Self {
             created_dirs: Vec::new(),
+            owned_paths: BTreeSet::new(),
+            backups: Vec::new(),
             artifacts: Vec::new(),
             seq: 0,
         }
@@ -91,6 +120,7 @@ impl PendingJournal {
     fn flush_new_dirs(&mut self) {
         let dirs = std::mem::take(&mut self.created_dirs);
         for d in dirs {
+            self.owned_paths.insert(d.clone());
             self.seq += 1;
             self.artifacts.push(InstalledArtifact {
                 seq: self.seq,
@@ -99,12 +129,22 @@ impl PendingJournal {
                 sha256: None,
                 metadata_json: r#"{"created":true}"#.to_owned(),
             });
-            // Track in created_dirs rollback list by retaining in artifacts.
         }
     }
 
-    fn record_file(&mut self, kind: &str, path: PathBuf, sha256: String, meta: &str) {
+    fn record_file(
+        &mut self,
+        kind: &str,
+        path: PathBuf,
+        sha256: String,
+        meta: &str,
+        backup: Option<OverwrittenFileBackup>,
+    ) {
         self.flush_new_dirs();
+        self.owned_paths.insert(path.clone());
+        if let Some(b) = backup {
+            self.backups.push(b);
+        }
         self.seq += 1;
         self.artifacts.push(InstalledArtifact {
             seq: self.seq,
@@ -115,16 +155,30 @@ impl PendingJournal {
         });
     }
 
+    fn record_meta_artifact(&mut self, kind: &str, path: String, meta_json: String) {
+        self.flush_new_dirs();
+        self.seq += 1;
+        self.artifacts.push(InstalledArtifact {
+            seq: self.seq,
+            kind: kind.to_owned(),
+            path,
+            sha256: None,
+            metadata_json: meta_json,
+        });
+    }
+
     fn rollback(&self) {
+        let mut restored_backups: BTreeSet<PathBuf> = BTreeSet::new();
         for art in self.artifacts.iter().rev() {
-            let p = Path::new(&art.path);
-            if art.kind == "dir" {
-                let _ = fs::remove_dir(p);
-            } else {
-                let _ = fs::remove_file(p);
+            let _ = revert_artifact(art);
+        }
+        for backup in self.backups.iter().rev() {
+            if restored_backups.insert(backup.path.clone()) {
+                let _ = atomic_write_bytes(&backup.path, &backup.bytes, backup.executable, true);
             }
         }
         for d in self.created_dirs.iter().rev() {
+            let _ = ensure_removable_permissions(d);
             let _ = fs::remove_dir(d);
         }
     }
@@ -132,7 +186,8 @@ impl PendingJournal {
 
 /// Executes `plan` transactionally against `roots` and persists the artifact journal in `store`.
 ///
-/// Any failure mid-install automatically rolls back written files and newly created directories.
+/// Any failure mid-install automatically rolls back written files, restored backups,
+/// permissions, services, registry mutations, newly created directories, and ephemeral `SafeRoot::Tmp`.
 pub fn execute_plan(
     plan: &InstallPlan,
     staging_dir: &Path,
@@ -141,11 +196,46 @@ pub fn execute_plan(
     opts: &InstallOptions,
 ) -> Outcome<InstallReport> {
     for action in &plan.actions {
-        validate_action(action)?;
+        validate_action_with_demands(action, opts.scope, &opts.demands)?;
     }
 
+    // Create an ephemeral `0o700` TempDir for `SafeRoot::Tmp` if needed (RAII cleans it on return).
+    let tmp_holder: Option<TempDir> = if opts.demands.tmp {
+        let td = tempfile::Builder::new().prefix("vaelget-tmp-").tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(td.path(), fs::Permissions::from_mode(0o700))?;
+        }
+        Some(td)
+    } else {
+        None
+    };
+
+    let tmp_path = tmp_holder.as_ref().map(|d| d.path().to_path_buf());
+    let effective_roots = match &tmp_path {
+        Some(p) => roots.with_override(SafeRoot::Tmp, p.clone()),
+        None => roots.clone(),
+    };
+
+    // Seed owned_paths with any pre-existing artifacts of this package if upgrading with --force.
     let mut journal = PendingJournal::new();
-    let result = apply_actions(plan, staging_dir, roots, opts, &mut journal);
+    if opts.force_overwrite
+        && let Ok(existing_arts) = store.get_artifacts(&plan.package_id, opts.scope)
+    {
+        for a in existing_arts {
+            journal.owned_paths.insert(PathBuf::from(a.path));
+        }
+    }
+
+    let result = apply_actions(
+        plan,
+        staging_dir,
+        tmp_path.as_deref(),
+        &effective_roots,
+        opts,
+        &mut journal,
+    );
     if let Err(err) = result {
         journal.rollback();
         return Err(err);
@@ -176,16 +266,24 @@ pub fn execute_plan(
 fn apply_actions(
     plan: &InstallPlan,
     staging_dir: &Path,
+    tmp_dir: Option<&Path>,
     roots: &PlatformRoots,
     opts: &InstallOptions,
     journal: &mut PendingJournal,
 ) -> Outcome<()> {
+    let mut extract_budget = ExtractionBudget::default();
+
     for action in &plan.actions {
         match action {
             InstallAction::CreateDir { root, path } => {
                 let rel = validate_relative_path(path)?;
-                ensure_contained_dir(roots.get(*root), &rel, &mut journal.created_dirs)?;
-                journal.flush_new_dirs();
+                if *root == SafeRoot::Tmp {
+                    let mut tmp_dirs = Vec::new();
+                    ensure_contained_dir(roots.get(SafeRoot::Tmp), &rel, &mut tmp_dirs)?;
+                } else {
+                    ensure_contained_dir(roots.get(*root), &rel, &mut journal.created_dirs)?;
+                    journal.flush_new_dirs();
+                }
             }
             InstallAction::CopyFile {
                 src,
@@ -194,17 +292,32 @@ fn apply_actions(
                 executable,
                 overwrite,
             } => {
-                let bytes = read_staging_file(staging_dir, src)?;
+                let bytes = read_source_file(staging_dir, tmp_dir, src)?;
                 let rel_dest = validate_relative_path(dest)?;
-                let abs_dest =
-                    resolve_contained_file(roots.get(*root), &rel_dest, &mut journal.created_dirs)?;
-                let sha = atomic_write_bytes(
-                    &abs_dest,
-                    &bytes,
-                    *executable,
-                    *overwrite || opts.force_overwrite,
-                )?;
-                journal.record_file("file", abs_dest, sha, "{}");
+                if *root == SafeRoot::Tmp {
+                    let mut tmp_dirs = Vec::new();
+                    let abs =
+                        resolve_contained_file(roots.get(SafeRoot::Tmp), &rel_dest, &mut tmp_dirs)?;
+                    let _ = atomic_write_bytes(
+                        &abs,
+                        &bytes,
+                        *executable,
+                        *overwrite || opts.force_overwrite,
+                    )?;
+                } else {
+                    let abs_dest = resolve_contained_file(
+                        roots.get(*root),
+                        &rel_dest,
+                        &mut journal.created_dirs,
+                    )?;
+                    let (sha, backup) = atomic_write_bytes(
+                        &abs_dest,
+                        &bytes,
+                        *executable,
+                        *overwrite || opts.force_overwrite,
+                    )?;
+                    journal.record_file("file", abs_dest, sha, "{}", backup);
+                }
             }
             InstallAction::CopyDir {
                 src,
@@ -212,22 +325,37 @@ fn apply_actions(
                 dest,
                 overwrite,
             } => {
-                let files = collect_staging_dir(staging_dir, src)?;
+                let files = collect_source_dir(staging_dir, tmp_dir, src)?;
                 let rel_dest_root = validate_relative_path(dest)?;
-                for (sub_rel, bytes) in files {
+                for (sub_rel, bytes, executable) in files {
                     let combined = rel_dest_root.join(&sub_rel);
-                    let abs_dest = resolve_contained_file(
-                        roots.get(*root),
-                        &combined,
-                        &mut journal.created_dirs,
-                    )?;
-                    let sha = atomic_write_bytes(
-                        &abs_dest,
-                        &bytes,
-                        false,
-                        *overwrite || opts.force_overwrite,
-                    )?;
-                    journal.record_file("file", abs_dest, sha, "{}");
+                    if *root == SafeRoot::Tmp {
+                        let mut tmp_dirs = Vec::new();
+                        let abs = resolve_contained_file(
+                            roots.get(SafeRoot::Tmp),
+                            &combined,
+                            &mut tmp_dirs,
+                        )?;
+                        let _ = atomic_write_bytes(
+                            &abs,
+                            &bytes,
+                            executable,
+                            *overwrite || opts.force_overwrite,
+                        )?;
+                    } else {
+                        let abs_dest = resolve_contained_file(
+                            roots.get(*root),
+                            &combined,
+                            &mut journal.created_dirs,
+                        )?;
+                        let (sha, backup) = atomic_write_bytes(
+                            &abs_dest,
+                            &bytes,
+                            executable,
+                            *overwrite || opts.force_overwrite,
+                        )?;
+                        journal.record_file("file", abs_dest, sha, "{}", backup);
+                    }
                 }
             }
             InstallAction::WriteFile {
@@ -238,22 +366,41 @@ fn apply_actions(
                 overwrite,
             } => {
                 let rel_dest = validate_relative_path(dest)?;
-                let abs_dest =
-                    resolve_contained_file(roots.get(*root), &rel_dest, &mut journal.created_dirs)?;
-                let sha = atomic_write_bytes(
-                    &abs_dest,
-                    content.as_bytes(),
-                    *executable,
-                    *overwrite || opts.force_overwrite,
-                )?;
-                journal.record_file("file", abs_dest, sha, "{}");
+                if *root == SafeRoot::Tmp {
+                    let mut tmp_dirs = Vec::new();
+                    let abs =
+                        resolve_contained_file(roots.get(SafeRoot::Tmp), &rel_dest, &mut tmp_dirs)?;
+                    let _ = atomic_write_bytes(
+                        &abs,
+                        content.as_bytes(),
+                        *executable,
+                        *overwrite || opts.force_overwrite,
+                    )?;
+                } else {
+                    let abs_dest = resolve_contained_file(
+                        roots.get(*root),
+                        &rel_dest,
+                        &mut journal.created_dirs,
+                    )?;
+                    let (sha, backup) = atomic_write_bytes(
+                        &abs_dest,
+                        content.as_bytes(),
+                        *executable,
+                        *overwrite || opts.force_overwrite,
+                    )?;
+                    journal.record_file("file", abs_dest, sha, "{}", backup);
+                }
             }
             InstallAction::InstallBin { src, name } => {
-                let bytes = read_staging_file(staging_dir, src)?;
+                let bytes = read_source_file(staging_dir, tmp_dir, src)?;
+                let parsed = SourceRef::parse(src)?;
+                let fallback_src = match parsed {
+                    SourceRef::Staging(p) | SourceRef::Tmp(p) => p,
+                };
                 let bin_name = match name {
                     Some(n) => validate_filename(n)?,
                     None => {
-                        let base = Path::new(src)
+                        let base = fallback_src
                             .file_name()
                             .and_then(|s| s.to_str())
                             .ok_or_else(|| {
@@ -267,8 +414,9 @@ fn apply_actions(
                     Path::new(&bin_name),
                     &mut journal.created_dirs,
                 )?;
-                let sha = atomic_write_bytes(&abs_dest, &bytes, true, opts.force_overwrite)?;
-                journal.record_file("bin", abs_dest.clone(), sha, "{}");
+                let (sha, backup) =
+                    atomic_write_bytes(&abs_dest, &bytes, true, opts.force_overwrite)?;
+                journal.record_file("bin", abs_dest.clone(), sha, "{}", backup);
 
                 if opts.target_os == TargetOs::Windows
                     && !bin_name.to_ascii_lowercase().ends_with(".exe")
@@ -280,21 +428,31 @@ fn apply_actions(
                         &mut journal.created_dirs,
                     )?;
                     let shim_body = format!("@echo off\r\n\"%~dp0\\{bin_name}\" %*\r\n");
-                    let shim_sha = atomic_write_bytes(
+                    let (shim_sha, shim_backup) = atomic_write_bytes(
                         &shim_path,
                         shim_body.as_bytes(),
                         false,
                         opts.force_overwrite,
                     )?;
-                    journal.record_file("bin", shim_path, shim_sha, r#"{"shim":true}"#);
+                    journal.record_file(
+                        "bin",
+                        shim_path,
+                        shim_sha,
+                        r#"{"shim":true}"#,
+                        shim_backup,
+                    );
                 }
             }
             InstallAction::InstallFont { src, name } => {
-                let bytes = read_staging_file(staging_dir, src)?;
+                let bytes = read_source_file(staging_dir, tmp_dir, src)?;
+                let parsed = SourceRef::parse(src)?;
+                let fallback_src = match parsed {
+                    SourceRef::Staging(p) | SourceRef::Tmp(p) => p,
+                };
                 let font_name = match name {
                     Some(n) => validate_filename(n)?,
                     None => {
-                        let base = Path::new(src)
+                        let base = fallback_src
                             .file_name()
                             .and_then(|s| s.to_str())
                             .ok_or_else(|| CoreError::Installer("invalid font basename".into()))?;
@@ -306,11 +464,12 @@ fn apply_actions(
                     Path::new(&font_name),
                     &mut journal.created_dirs,
                 )?;
-                let sha = atomic_write_bytes(&abs_dest, &bytes, false, opts.force_overwrite)?;
-                journal.record_file("font", abs_dest, sha, "{}");
+                let (sha, backup) =
+                    atomic_write_bytes(&abs_dest, &bytes, false, opts.force_overwrite)?;
+                journal.record_file("font", abs_dest, sha, "{}", backup);
             }
             InstallAction::InstallIcon { src, name, size } => {
-                let bytes = read_staging_file(staging_dir, src)?;
+                let bytes = read_source_file(staging_dir, tmp_dir, src)?;
                 let icon_name = validate_filename(name)?;
                 let rel = match size {
                     Some(sz) => PathBuf::from(validate_filename(sz)?).join(icon_name),
@@ -321,8 +480,9 @@ fn apply_actions(
                     &rel,
                     &mut journal.created_dirs,
                 )?;
-                let sha = atomic_write_bytes(&abs_dest, &bytes, false, opts.force_overwrite)?;
-                journal.record_file("icon", abs_dest, sha, "{}");
+                let (sha, backup) =
+                    atomic_write_bytes(&abs_dest, &bytes, false, opts.force_overwrite)?;
+                journal.record_file("icon", abs_dest, sha, "{}", backup);
             }
             InstallAction::InstallDesktopIcon {
                 name,
@@ -332,7 +492,7 @@ fn apply_actions(
                 categories,
                 terminal,
             } => {
-                let (rel_name, body, executable) = render_launcher_entry(&LauncherEntry {
+                let files = render_launcher_files(&LauncherEntry {
                     os: opts.target_os,
                     package_id: plan.package_id.as_str(),
                     name,
@@ -343,14 +503,17 @@ fn apply_actions(
                     terminal: *terminal,
                     mime_types: &[],
                 });
-                let rel = validate_relative_path(&rel_name)?;
-                let abs_dest = resolve_contained_file(
-                    roots.get(SafeRoot::Desktop),
-                    &rel,
-                    &mut journal.created_dirs,
-                )?;
-                let sha = atomic_write_bytes(&abs_dest, &body, executable, opts.force_overwrite)?;
-                journal.record_file("desktop", abs_dest, sha, "{}");
+                for (rel_name, body, executable) in files {
+                    let rel = validate_relative_path(&rel_name)?;
+                    let abs_dest = resolve_contained_file(
+                        roots.get(SafeRoot::Desktop),
+                        &rel,
+                        &mut journal.created_dirs,
+                    )?;
+                    let (sha, backup) =
+                        atomic_write_bytes(&abs_dest, &body, executable, opts.force_overwrite)?;
+                    journal.record_file("desktop", abs_dest, sha, "{}", backup);
+                }
             }
             InstallAction::InstallMenuEntry {
                 name,
@@ -361,7 +524,7 @@ fn apply_actions(
                 terminal,
                 mime_types,
             } => {
-                let (rel_name, body, executable) = render_launcher_entry(&LauncherEntry {
+                let files = render_launcher_files(&LauncherEntry {
                     os: opts.target_os,
                     package_id: plan.package_id.as_str(),
                     name,
@@ -372,14 +535,17 @@ fn apply_actions(
                     terminal: *terminal,
                     mime_types,
                 });
-                let rel = validate_relative_path(&rel_name)?;
-                let abs_dest = resolve_contained_file(
-                    roots.get(SafeRoot::Menu),
-                    &rel,
-                    &mut journal.created_dirs,
-                )?;
-                let sha = atomic_write_bytes(&abs_dest, &body, executable, opts.force_overwrite)?;
-                journal.record_file("menu", abs_dest, sha, "{}");
+                for (rel_name, body, executable) in files {
+                    let rel = validate_relative_path(&rel_name)?;
+                    let abs_dest = resolve_contained_file(
+                        roots.get(SafeRoot::Menu),
+                        &rel,
+                        &mut journal.created_dirs,
+                    )?;
+                    let (sha, backup) =
+                        atomic_write_bytes(&abs_dest, &body, executable, opts.force_overwrite)?;
+                    journal.record_file("menu", abs_dest, sha, "{}", backup);
+                }
             }
             InstallAction::RegisterFileExtension {
                 extension,
@@ -406,13 +572,169 @@ fn apply_actions(
                     &rel,
                     &mut journal.created_dirs,
                 )?;
-                let sha = atomic_write_bytes(&abs_dest, &body, false, opts.force_overwrite)?;
+                let (sha, backup) =
+                    atomic_write_bytes(&abs_dest, &body, false, opts.force_overwrite)?;
                 let meta = serde_json::json!({
                     "extension": norm_ext,
                     "mime_type": mime_type,
                 })
                 .to_string();
-                journal.record_file("mime", abs_dest, sha, &meta);
+                journal.record_file("mime", abs_dest, sha, &meta, backup);
+            }
+            InstallAction::ExtractArchive {
+                src,
+                format,
+                root,
+                dest,
+                strip_components,
+                members,
+                sha256,
+                overwrite,
+            } => {
+                let archive_path = resolve_source_path(staging_dir, tmp_dir, src)?;
+                if let Some(expected) = sha256 {
+                    Checksum::sha256(expected)?.verify_file(&archive_path)?;
+                }
+                if *root == SafeRoot::Tmp {
+                    let tmp_root = roots.get(SafeRoot::Tmp);
+                    let target_dir = if dest == "." {
+                        tmp_root.to_path_buf()
+                    } else {
+                        let mut dummy = Vec::new();
+                        ensure_contained_dir(tmp_root, &validate_relative_path(dest)?, &mut dummy)?
+                    };
+                    let mut sink = EphemeralDirSink {
+                        root: target_dir,
+                        overwrite: *overwrite || opts.force_overwrite,
+                    };
+                    extract_archive_file(
+                        &archive_path,
+                        *format,
+                        *strip_components,
+                        members,
+                        &mut extract_budget,
+                        &mut sink,
+                    )?;
+                } else {
+                    let dest_prefix = if dest == "." {
+                        PathBuf::new()
+                    } else {
+                        validate_relative_path(dest)?
+                    };
+                    let mut extracted: Vec<ExtractedFileRecord> = Vec::new();
+                    {
+                        let mut sink = PersistentRootSink {
+                            root: roots.get(*root),
+                            dest_prefix: &dest_prefix,
+                            overwrite: *overwrite || opts.force_overwrite,
+                            created_dirs: &mut journal.created_dirs,
+                            extracted_files: &mut extracted,
+                        };
+                        extract_archive_file(
+                            &archive_path,
+                            *format,
+                            *strip_components,
+                            members,
+                            &mut extract_budget,
+                            &mut sink,
+                        )?;
+                    }
+                    journal.flush_new_dirs();
+                    for rec in extracted {
+                        journal.record_file("file", rec.abs_path, rec.sha256, "{}", rec.backup);
+                    }
+                }
+            }
+            InstallAction::SetPermissions {
+                root,
+                path,
+                preset,
+                unix_mode,
+                windows_acl,
+                recursive,
+            } => {
+                journal.flush_new_dirs();
+                let snaps = apply_permissions(
+                    &PermissionRequest {
+                        root: *root,
+                        root_dir: roots.get(*root),
+                        rel_path: path,
+                        preset: *preset,
+                        unix_mode: *unix_mode,
+                        windows_acl: windows_acl.as_ref(),
+                        recursive: *recursive,
+                    },
+                    &journal.owned_paths,
+                )?;
+                for snap in snaps {
+                    let meta = serde_json::to_string(&snap)
+                        .map_err(|e| CoreError::Installer(e.to_string()))?;
+                    journal.record_meta_artifact("perm", snap.path, meta);
+                }
+            }
+            InstallAction::InstallService(spec) => {
+                let rendered = install_service(
+                    &ServiceInstallRequest {
+                        package_id: plan.package_id.as_str(),
+                        spec,
+                        target_os: opts.target_os,
+                        scope: opts.scope,
+                        roots,
+                        sandboxed: opts.sandboxed,
+                        force_overwrite: opts.force_overwrite,
+                    },
+                    &mut journal.created_dirs,
+                )?;
+                for (abs_path, sha, backup) in rendered.files {
+                    journal.record_file("service_file", abs_path, sha, "{}", backup);
+                }
+                let unit_meta = serde_json::to_string(&rendered.unit_record)
+                    .map_err(|e| CoreError::Installer(e.to_string()))?;
+                journal.record_meta_artifact(
+                    "service_unit",
+                    rendered.unit_record.unit_id,
+                    unit_meta,
+                );
+            }
+            InstallAction::SetRegistryValue {
+                hive,
+                subkey,
+                name,
+                value,
+                overwrite,
+            } => {
+                let use_live =
+                    cfg!(windows) && !opts.sandboxed && opts.target_os == TargetOs::Windows;
+                let applied = apply_registry_value(
+                    *hive,
+                    subkey,
+                    name,
+                    value,
+                    *overwrite || opts.force_overwrite,
+                    roots.get(SafeRoot::Registry),
+                    use_live,
+                )?;
+                for k in applied.created_keys {
+                    let meta = serde_json::to_string(&k)
+                        .map_err(|e| CoreError::Installer(e.to_string()))?;
+                    journal.record_meta_artifact(
+                        "reg_key",
+                        format!("{}\\{}", k.hive.as_str(), k.subkey),
+                        meta,
+                    );
+                }
+                let v_meta = serde_json::to_string(&applied.value_record)
+                    .map_err(|e| CoreError::Installer(e.to_string()))?;
+                journal.record_meta_artifact(
+                    "reg_value",
+                    format!(
+                        "{}\\{}\\{}",
+                        applied.value_record.hive.as_str(),
+                        applied.value_record.subkey,
+                        applied.value_record.name
+                    ),
+                    v_meta,
+                );
             }
         }
     }
@@ -439,14 +761,20 @@ pub fn verify_package(
         mismatched: Vec::new(),
     };
     for art in artifacts {
-        if art.kind == "dir" {
+        if matches!(
+            art.kind.as_str(),
+            "dir" | "perm" | "service_unit" | "reg_key" | "reg_value"
+        ) {
             continue;
         }
         report.checked_files += 1;
         let path = Path::new(&art.path);
-        if !path.is_file() {
-            report.missing.push(art.path);
-            continue;
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => {}
+            _ => {
+                report.missing.push(art.path);
+                continue;
+            }
         }
         if let Some(expected) = art.sha256 {
             let csum = Checksum::sha256(expected)?;
@@ -458,8 +786,9 @@ pub fn verify_package(
     Ok(report)
 }
 
-/// Uninstalls `(id, scope)` by replaying its recorded artifacts in reverse order
-/// and removing the package from `store`. Returns the number of artifacts removed.
+/// Uninstalls `(id, scope)` by replaying its recorded artifacts in exact reverse order
+/// (deactivating services, reverting registry values/keys, restoring permissions,
+/// removing files without following symlinks, and removing empty created directories).
 pub fn uninstall_package(
     id: &PackageId,
     scope: InstallScope,
@@ -474,16 +803,81 @@ pub fn uninstall_package(
     let artifacts = store.get_artifacts(id, scope)?;
     let mut removed = 0usize;
     for art in artifacts.iter().rev() {
-        let path = Path::new(&art.path);
-        if art.kind == "dir" {
-            if path.is_dir() && fs::remove_dir(path).is_ok() {
-                removed += 1;
-            }
-        } else if path.exists() {
-            fs::remove_file(path)?;
+        if revert_artifact(art)? {
             removed += 1;
         }
     }
     store.remove_installed(id, scope)?;
     Ok(removed)
+}
+
+fn revert_artifact(art: &InstalledArtifact) -> Outcome<bool> {
+    match art.kind.as_str() {
+        "service_unit" => {
+            let rec: ServiceUnitRecord = serde_json::from_str(&art.metadata_json)
+                .map_err(|e| CoreError::Installer(format!("invalid service_unit metadata: {e}")))?;
+            deactivate_service(&rec)?;
+            Ok(true)
+        }
+        "reg_value" => {
+            let rec: RegValueRecord = serde_json::from_str(&art.metadata_json)
+                .map_err(|e| CoreError::Installer(format!("invalid reg_value metadata: {e}")))?;
+            revert_registry_value(&rec)?;
+            Ok(true)
+        }
+        "reg_key" => {
+            let rec: RegKeyRecord = serde_json::from_str(&art.metadata_json)
+                .map_err(|e| CoreError::Installer(format!("invalid reg_key metadata: {e}")))?;
+            revert_registry_key(&rec)?;
+            Ok(true)
+        }
+        "perm" => {
+            let snap: PermissionSnapshot = serde_json::from_str(&art.metadata_json)
+                .map_err(|e| CoreError::Installer(format!("invalid perm metadata: {e}")))?;
+            restore_permission_snapshot(&snap)?;
+            Ok(true)
+        }
+        "dir" => {
+            let path = Path::new(&art.path);
+            let meta = match fs::symlink_metadata(path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(CoreError::Io(e)),
+            };
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::Installer(format!(
+                    "refusing symlink directory removal at {}",
+                    path.display()
+                )));
+            }
+            if meta.is_dir() {
+                let _ = ensure_removable_permissions(path);
+                if fs::remove_dir(path).is_ok() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        _ => {
+            let path = Path::new(&art.path);
+            if let Some(parent) = path.parent() {
+                verify_no_symlinks_path(None, parent)?;
+                let _ = ensure_removable_permissions(parent);
+            }
+            let meta = match fs::symlink_metadata(path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(CoreError::Io(e)),
+            };
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::Installer(format!(
+                    "refusing symlink file removal at {}",
+                    path.display()
+                )));
+            }
+            ensure_removable_permissions(path)?;
+            fs::remove_file(path)?;
+            Ok(true)
+        }
+    }
 }

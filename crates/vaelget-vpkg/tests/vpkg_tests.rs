@@ -54,3 +54,29 @@ script = "scripts/install.js"
     assert!(unpacked.install_script.is_some());
     assert!(staging.join("bin/hello").is_file());
 }
+
+#[test]
+fn rejects_case_insensitive_path_collisions_in_vpkg() {
+    let tmp = tempdir().unwrap();
+    let src = tmp.path().join("collide");
+    fs::create_dir_all(src.join("files/bin")).unwrap();
+    fs::write(
+        src.join("vpkg.toml"),
+        r#"
+schema_version = 1
+[package]
+id = "collide"
+name = "Collide"
+version = "0.1.0"
+kind = "package"
+"#,
+    )
+    .unwrap();
+    fs::write(src.join("files/bin/Tool"), b"A").unwrap();
+    fs::write(src.join("files/bin/tool"), b"B").unwrap();
+
+    let vpkg = tmp.path().join("collide.vpkg");
+    pack(&src, &vpkg).unwrap();
+    let staging = tmp.path().join("staging");
+    assert!(verify_and_extract(&vpkg, None, &staging).is_err());
+}

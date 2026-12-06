@@ -22,6 +22,18 @@ pub fn compile_declarative_actions(
             path: d.path.clone(),
         });
     }
+    for e in &spec.extract_archives {
+        actions.push(InstallAction::ExtractArchive {
+            src: e.src.clone(),
+            format: e.format,
+            root: e.root,
+            dest: e.dest.clone(),
+            strip_components: e.strip_components,
+            members: e.members.clone(),
+            sha256: e.sha256.clone(),
+            overwrite: e.overwrite,
+        });
+    }
     for f in &spec.files {
         actions.push(InstallAction::CopyFile {
             src: f.src.clone(),
@@ -101,6 +113,28 @@ pub fn compile_declarative_actions(
             content: rendered,
             executable: false,
             overwrite: c.overwrite,
+        });
+    }
+    for p in &spec.permissions {
+        actions.push(InstallAction::SetPermissions {
+            root: p.root,
+            path: p.path.clone(),
+            preset: p.preset,
+            unix_mode: p.unix_mode,
+            windows_acl: p.windows_acl.clone(),
+            recursive: p.recursive,
+        });
+    }
+    for svc in &spec.services {
+        actions.push(InstallAction::InstallService(svc.clone()));
+    }
+    for reg in &spec.win_registry {
+        actions.push(InstallAction::SetRegistryValue {
+            hive: reg.hive,
+            subkey: reg.subkey.clone(),
+            name: reg.name.clone(),
+            value: reg.value.clone(),
+            overwrite: reg.overwrite,
         });
     }
 

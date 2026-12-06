@@ -7,6 +7,7 @@ Vaelget embeds `vaeljs-lite-core` (QuickJS) instead of allowing arbitrary `bash`
 `vaeljs-lite-core` is compiled with `default-features = false` and **excludes**:
 - `vael-exec` (no shell or child processes)
 - `vael-fs` real host filesystem (replaced by `virtual-fs` in-memory filesystem)
+- `vael-archive` (nested archive extraction runs in Rust via `vg.extractArchive` against `SafeRoot::Tmp` or demanded `allow_extract` folders)
 - `vael-fetch`, `vael-ssh`, `remote`, `npm` (no network access)
 - `vael-os`, `node-compat`
 
@@ -21,7 +22,7 @@ Enabled safe modules:
 Install scripts export `install(vg)` (sync or `async` Promise-chain) and emit declarative [`InstallAction`](../crates/vaelget-manifest/src/action.rs) records via:
 
 - `vg.mkdir(root, path)`
-- `vg.copyFile(src, root, dest, opts?)`
+- `vg.copyFile(src, root, dest, opts?)` (supports `tmp:<rel>` sources when `[demands] tmp = true`)
 - `vg.copyDir(src, root, dest, opts?)`
 - `vg.writeConfig(dest, content, opts?)` / `vg.writeFile(root, dest, content, opts?)`
 - `vg.installBin(src, name?)`
@@ -30,5 +31,9 @@ Install scripts export `install(vg)` (sync or `async` Promise-chain) and emit de
 - `vg.installDesktopIcon({ name, exec, icon?, comment?, categories?, terminal? })`
 - `vg.installMenuEntry({ name, exec, icon?, comment?, categories?, terminal?, mimeTypes? })`
 - `vg.registerFileExtension({ extension, mimeType, appName, exec, icon?, description? })`
+- `vg.extractArchive({ src, format, root, dest, stripComponents?, members?, sha256?, overwrite? })`
+- `vg.setPermissions({ root, path, preset?, unixMode?, windowsAcl?, recursive? })`
+- `vg.installService({ name, description, exec, args?, workingDir?, env?, trigger, enable?, startNow? })`
+- `vg.setRegistryValue({ hive, subkey, name, value, overwrite? })`
 
-Every emitted action is validated by `vaelget-manifest::validate_action` before `vaelget-installer` touches the filesystem.
+Every emitted action is validated against `[demands]` and `InstallScope` by `vaelget-manifest::validate_action_with_demands` before `vaelget-installer` touches disk.

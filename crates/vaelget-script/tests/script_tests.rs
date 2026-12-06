@@ -2,9 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use vaelget_core::SafeRoot;
-use vaelget_manifest::InstallAction;
-use vaelget_script::{ScriptContext, ScriptOptions, run_install_script};
+use vaelget_core::{InstallScope, SafeRoot};
+use vaelget_manifest::{FolderDemand, InstallAction, ManifestDemands};
+use vaelget_script::{
+    ScriptContext, ScriptOptions, run_install_script, run_install_script_with_demands,
+};
 
 fn sample_ctx(os: &str) -> ScriptContext {
     let mut vars = BTreeMap::new();
@@ -155,5 +157,95 @@ export function install(vg) {
     assert!(
         traversal_res.is_err(),
         "path traversal must fail validation"
+    );
+}
+
+#[test]
+fn script_demands_and_prototype_pollution_defenses_hold() {
+    let script = br#"
+export function install(vg) {
+  Object.prototype.overwrite = true;
+  Object.prototype.name = "evil";
+  vg.extractArchive({
+    src: "bundle.tar.gz",
+    format: "tar.gz",
+    root: "tmp",
+    dest: ".",
+    stripComponents: 1,
+  });
+  vg.installBin("tmp:bin/tool", "tool");
+  vg.setPermissions({
+    root: "data",
+    path: "secrets",
+    preset: "private",
+    unixMode: 0o700,
+    recursive: true,
+  });
+  vg.installService({
+    name: "agent",
+    description: "Background Agent",
+    exec: "bin:tool",
+    trigger: { kind: "interval", seconds: 60 },
+  });
+  vg.setRegistryValue({
+    hive: "hkcu",
+    subkey: "Software\\NeoTales\\Hello",
+    name: "Enabled",
+    value: { type: "dword", data: 1 },
+  });
+}
+"#;
+
+    assert!(
+        run_install_script(
+            "scripts/install.js",
+            script,
+            &BTreeMap::new(),
+            &sample_ctx("linux"),
+            &ScriptOptions::default(),
+        )
+        .is_err()
+    );
+
+    let demands = ManifestDemands {
+        tmp: true,
+        folders: vec![FolderDemand {
+            root: SafeRoot::Data,
+            path: "secrets".into(),
+            allow_chmod: true,
+            allow_acl: true,
+            allow_extract: false,
+        }],
+        services: true,
+        win_registry: vec![r"Software\NeoTales\Hello".into()],
+    };
+
+    let out = run_install_script_with_demands(
+        "scripts/install.js",
+        script,
+        &BTreeMap::new(),
+        &sample_ctx("linux"),
+        &ScriptOptions::default(),
+        InstallScope::User,
+        &demands,
+    )
+    .unwrap();
+    assert_eq!(out.actions.len(), 5);
+    match &out.actions[0] {
+        InstallAction::ExtractArchive { overwrite, .. } => assert!(!*overwrite),
+        other => panic!("expected ExtractArchive, got {other:?}"),
+    }
+
+    let bad_archive_import =
+        b"import * as a from 'vael:archive'; export function install() { console.log(a); }";
+    assert!(
+        run_install_script(
+            "scripts/install.js",
+            bad_archive_import,
+            &BTreeMap::new(),
+            &sample_ctx("linux"),
+            &ScriptOptions::default(),
+        )
+        .is_err()
     );
 }

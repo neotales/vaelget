@@ -1,6 +1,6 @@
 //! `vpm` — Universal OS package manager CLI powered by `vendor/rs-ospm`,
-//! extended adapters (`winget`, `chocolatey`, `dnf`, `yum`, `scoop`), and
-//! ported Neoget configuration validation + SQLite state persistence.
+//! extended adapters (`winget`, `chocolatey`, `dnf`, `yum`, `scoop`, `flatpak`,
+//! `aur`), and ported Neoget configuration validation + SQLite state persistence.
 #![forbid(unsafe_code)]
 
 use std::fs;
@@ -10,10 +10,12 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use vaelget_config::{Format, parse_bundle, parse_neoenv_tools};
-use vaelget_core::{CoreError, Outcome, PackageIdentity, PackageTarget, ProviderId, TargetOs};
+use vaelget_core::{
+    CoreError, InstallScope, Outcome, PackageIdentity, PackageTarget, ProviderId, TargetOs,
+};
 use vaelget_ospm::{
-    PathExecutableProbe, ProviderOp, SystemRunner, execute_operation, list_providers,
-    plan_invocation,
+    PathExecutableProbe, ProviderContext, ProviderOp, SystemRunner, execute_operation_with_ctx,
+    list_providers, normalize_provider_name, plan_invocation_with_ctx,
 };
 use vaelget_state::{Source, StateStore};
 
@@ -24,13 +26,17 @@ use vaelget_state::{Source, StateStore};
     about = "Universal OS package manager CLI (rs-ospm + Neoget foundations)"
 )]
 struct Cli {
-    /// Select a provider driver (`apt`, `pacman`, `dnf`, `yum`, `winget`, `chocolatey`, `scoop`, `brew`, `cargo`, `go`, `pnpm`), never a directory.
+    /// Select a provider driver (`apt`, `pacman`, `dnf`, `yum`, `aur`, `flatpak`, `winget`, `chocolatey`, `scoop`, `brew`, `cargo`, `go`, `pnpm`), never a directory.
     #[arg(short = 'D', long = "driver", global = true)]
     driver: Option<String>,
 
     /// Select the VPM configuration/state root directory.
     #[arg(long, global = true)]
     root: Option<PathBuf>,
+
+    /// Target scope (`user` or `global`) for scope-aware providers (e.g., `flatpak`, `winget`, `scoop`).
+    #[arg(long, global = true)]
+    scope: Option<ScopeArg>,
 
     /// Select an explicit bundle configuration file.
     #[arg(long, global = true)]
@@ -46,6 +52,21 @@ struct Cli {
 
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ScopeArg {
+    User,
+    Global,
+}
+
+impl From<ScopeArg> for InstallScope {
+    fn from(value: ScopeArg) -> Self {
+        match value {
+            ScopeArg::User => Self::User,
+            ScopeArg::Global => Self::Global,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -157,9 +178,6 @@ enum SourcesCmd {
         name: String,
         /// Source URL/location.
         url: String,
-        /// Source scope (`user` or `global`).
-        #[arg(long, default_value = "user")]
-        scope: String,
     },
     /// Remove a persisted source entry.
     Remove {
@@ -167,9 +185,6 @@ enum SourcesCmd {
         driver: String,
         /// Source name.
         name: String,
-        /// Source scope.
-        #[arg(long, default_value = "user")]
-        scope: String,
     },
 }
 
@@ -233,6 +248,7 @@ fn run(cli: Cli) -> Outcome<()> {
         parse_bundle(&raw, fmt)?;
     }
 
+    let scope: Option<InstallScope> = cli.scope.map(Into::into);
     let runner = Arc::new(SystemRunner::default());
 
     match &cli.command {
@@ -300,27 +316,20 @@ fn run(cli: Cli) -> Outcome<()> {
                     }
                     Ok(())
                 }
-                SourcesCmd::Add {
-                    driver,
-                    name,
-                    url,
-                    scope,
-                } => {
+                SourcesCmd::Add { driver, name, url } => {
+                    let sc = scope.unwrap_or(InstallScope::User).as_str().to_owned();
                     store.import_sources(&[Source {
                         driver: driver.clone(),
-                        scope: scope.clone(),
+                        scope: sc,
                         name: name.clone(),
                         location: url.clone(),
                     }])?;
                     println!("saved source {driver}:{name}");
                     Ok(())
                 }
-                SourcesCmd::Remove {
-                    driver,
-                    name,
-                    scope,
-                } => {
-                    store.remove_source(driver, scope, name)?;
+                SourcesCmd::Remove { driver, name } => {
+                    let sc = scope.unwrap_or(InstallScope::User).as_str();
+                    store.remove_source(driver, sc, name)?;
                     println!("removed source {driver}:{name}");
                     Ok(())
                 }
@@ -396,7 +405,11 @@ fn run(cli: Cli) -> Outcome<()> {
                     (drv, None, None)
                 }
             };
-            let inv = plan_invocation(&driver, op, pkg_name.as_deref())?;
+            let ctx = ProviderContext {
+                scope,
+                exact_version: exact_ver.clone(),
+            };
+            let inv = plan_invocation_with_ctx(&driver, op, pkg_name.as_deref(), &ctx)?;
             if let Some(ref name) = pkg_name
                 && matches!(op, ProviderOp::Install | ProviderOp::Update)
             {
@@ -436,18 +449,24 @@ fn run(cli: Cli) -> Outcome<()> {
                 CoreError::provider_failure("PLAN_NOT_FOUND", "no plan with that digest")
             })?;
             for intent in &plan.intents {
-                let inv = plan_invocation(
+                let ctx = ProviderContext {
+                    scope,
+                    exact_version: intent.exact_version().map(str::to_owned),
+                };
+                let inv = plan_invocation_with_ctx(
                     intent.provider().as_str(),
                     ProviderOp::Install,
                     Some(intent.name()),
+                    &ctx,
                 )?;
                 if cli.dry_run {
                     println!("[dry-run] {} {}", inv.program, inv.args.join(" "));
                 } else {
-                    let out = execute_operation(
+                    let out = execute_operation_with_ctx(
                         intent.provider().as_str(),
                         ProviderOp::Install,
                         Some(intent.name()),
+                        &ctx,
                         runner.clone(),
                     )?;
                     print!("{}", out.stdout);
@@ -469,6 +488,7 @@ fn run(cli: Cli) -> Outcome<()> {
             cli.driver.as_deref(),
             Some(query),
             ProviderOp::Search,
+            scope,
             cli.dry_run,
             cli.json,
             runner,
@@ -477,6 +497,7 @@ fn run(cli: Cli) -> Outcome<()> {
             cli.driver.as_deref(),
             Some(target),
             ProviderOp::Install,
+            scope,
             cli.dry_run,
             cli.json,
             runner,
@@ -485,6 +506,7 @@ fn run(cli: Cli) -> Outcome<()> {
             cli.driver.as_deref(),
             Some(target),
             ProviderOp::Remove,
+            scope,
             cli.dry_run,
             cli.json,
             runner,
@@ -493,6 +515,7 @@ fn run(cli: Cli) -> Outcome<()> {
             cli.driver.as_deref(),
             Some(target),
             ProviderOp::Update,
+            scope,
             cli.dry_run,
             cli.json,
             runner,
@@ -501,6 +524,7 @@ fn run(cli: Cli) -> Outcome<()> {
             cli.driver.as_deref(),
             query.as_deref(),
             ProviderOp::List,
+            scope,
             cli.dry_run,
             cli.json,
             runner,
@@ -509,6 +533,7 @@ fn run(cli: Cli) -> Outcome<()> {
             cli.driver.as_deref(),
             None,
             ProviderOp::Refresh,
+            scope,
             cli.dry_run,
             cli.json,
             runner,
@@ -524,20 +549,34 @@ fn run_provider_target(
     cli_driver: Option<&str>,
     raw_target: Option<&str>,
     op: ProviderOp,
+    scope: Option<InstallScope>,
     dry_run: bool,
     json: bool,
     runner: Arc<SystemRunner>,
 ) -> Outcome<()> {
-    let (driver, pkg_name) = match raw_target {
+    let (driver, pkg_name, exact_ver) = match raw_target {
         Some(raw) => {
-            let parsed = PackageTarget::parse(raw)?;
-            let drv = choose_driver(cli_driver, parsed.provider.as_ref())?;
-            (drv, Some(parsed.name))
+            if op == ProviderOp::Search {
+                if let Some((drv, q)) = raw.split_once(':') {
+                    let drv = choose_driver(cli_driver, Some(&ProviderId::new(drv)?))?;
+                    (drv, Some(q.to_owned()), None)
+                } else {
+                    (choose_driver(cli_driver, None)?, Some(raw.to_owned()), None)
+                }
+            } else {
+                let parsed = PackageTarget::parse(raw)?;
+                let drv = choose_driver(cli_driver, parsed.provider.as_ref())?;
+                (drv, Some(parsed.name), parsed.exact_version)
+            }
         }
-        None => (choose_driver(cli_driver, None)?, None),
+        None => (choose_driver(cli_driver, None)?, None, None),
     };
 
-    let inv = plan_invocation(&driver, op, pkg_name.as_deref())?;
+    let ctx = ProviderContext {
+        scope,
+        exact_version: exact_ver,
+    };
+    let inv = plan_invocation_with_ctx(&driver, op, pkg_name.as_deref(), &ctx)?;
     if dry_run {
         if json {
             println!(
@@ -551,7 +590,7 @@ fn run_provider_target(
         return Ok(());
     }
 
-    let out = execute_operation(&driver, op, pkg_name.as_deref(), runner)?;
+    let out = execute_operation_with_ctx(&driver, op, pkg_name.as_deref(), &ctx, runner)?;
     if json {
         println!(
             "{}",
@@ -576,11 +615,13 @@ fn choose_driver(
     target_provider: Option<&ProviderId>,
 ) -> Outcome<String> {
     match (cli_driver, target_provider) {
-        (Some(d), Some(p)) if d != p.as_str() => Err(CoreError::InvalidIdentity(
-            "conflicting -D/--driver and target provider prefix",
-        )),
-        (Some(d), _) => Ok(d.to_owned()),
-        (None, Some(p)) => Ok(p.as_str().to_owned()),
+        (Some(d), Some(p)) if normalize_provider_name(d) != normalize_provider_name(p.as_str()) => {
+            Err(CoreError::InvalidIdentity(
+                "conflicting -D/--driver and target provider prefix",
+            ))
+        }
+        (Some(d), _) => Ok(normalize_provider_name(d).to_owned()),
+        (None, Some(p)) => Ok(normalize_provider_name(p.as_str()).to_owned()),
         (None, None) => Err(CoreError::provider_failure(
             "MISSING_DRIVER",
             "explicit driver required: pass -D <driver> or use <driver>:<package>",

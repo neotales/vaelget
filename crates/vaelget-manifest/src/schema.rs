@@ -1,4 +1,4 @@
-//! Cross-platform `VaelManifest` schema, parsing, and strict validation.
+//! Cross-platform `VaelManifest` schema, parsing, `[demands]`, and strict validation.
 
 use std::path::Path;
 
@@ -6,11 +6,15 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use vaelget_core::checksum::normalize_hex_64;
 use vaelget_core::{
-    CoreError, Outcome, PackageId, ProviderId, SafeRoot, TargetArch, TargetOs, validate_filename,
-    validate_relative_path, validate_safe_label,
+    CoreError, InstallScope, Outcome, PackageId, ProviderId, SafeRoot, TargetArch, TargetOs,
+    validate_filename, validate_registry_subkey, validate_relative_path, validate_safe_label,
 };
 
-use crate::action::{InstallAction, validate_action};
+use crate::action::{
+    InstallAction, PermissionPreset, RegistryHive, RegistryValueData, ServiceSpec, WindowsAclSpec,
+    validate_action_with_demands,
+};
+use crate::compiler::compile_declarative_actions;
 
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 
@@ -69,6 +73,47 @@ impl PackageKind {
     }
 }
 
+/// Explicit capability demands declared upfront in `vpkg.toml`.
+///
+/// Both declarative `[install]` items and constrained `vaeljs-lite` scripts
+/// are forbidden from using `tmp`, folder permissions/nested extraction, OS
+/// services, or Windows Registry entries unless declared here.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestDemands {
+    /// Allow ephemeral `SafeRoot::Tmp` scratch dir and `tmp:<rel>` source chaining.
+    #[serde(default)]
+    pub tmp: bool,
+    /// Package-private folders demanded for `chmod`/`ACL` and/or nested archive extraction.
+    #[serde(default)]
+    pub folders: Vec<FolderDemand>,
+    /// Allow installing OS services (`systemd`, Windows Task Scheduler, `launchd`).
+    #[serde(default)]
+    pub services: bool,
+    /// Allowlisted Windows Registry subkey prefixes under `Software\<Vendor>`.
+    #[serde(default)]
+    pub win_registry: Vec<String>,
+}
+
+/// One demanded package-private folder and its granted operations.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FolderDemand {
+    /// Package-private root (`app`, `data`, `config`, or `cache`).
+    pub root: SafeRoot,
+    /// Safe relative folder path inside `root` (or `"."` for the package root itself).
+    pub path: String,
+    /// Permit `SetPermissions` Unix `chmod` / portable preset on owned files/dirs here.
+    #[serde(default)]
+    pub allow_chmod: bool,
+    /// Permit `SetPermissions` Windows ACL / portable preset on owned files/dirs here.
+    #[serde(default)]
+    pub allow_acl: bool,
+    /// Permit `ExtractArchive` directly into this folder.
+    #[serde(default)]
+    pub allow_extract: bool,
+}
+
 /// Top-level cross-platform Vaelget manifest (`schema_version = 1`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,6 +122,9 @@ pub struct VaelManifest {
     pub schema_version: u32,
     /// Package identity & metadata.
     pub package: PackageMetadata,
+    /// Explicit capability demands (`tmp`, `folders`, `services`, `win_registry`).
+    #[serde(default)]
+    pub demands: ManifestDemands,
     /// Optional dependencies filtered by OS/arch.
     #[serde(default)]
     pub dependencies: Vec<DependencySpec>,
@@ -173,7 +221,7 @@ pub struct MetaTarget {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OspmTarget {
-    /// Provider ID (`apt`, `pacman`, `winget`, `chocolatey`, `dnf`, `yum`, `scoop`, `brew`).
+    /// Provider ID (`apt`, `pacman`, `winget`, `chocolatey`, etc.).
     pub provider: ProviderId,
     /// Provider-native package name.
     pub package: String,
@@ -182,13 +230,15 @@ pub struct OspmTarget {
     pub version: Option<String>,
 }
 
-/// Archive format for external upstream software downloads.
+/// Archive format for external upstream software downloads and nested extraction.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ArchiveFormat {
-    /// Single raw file or binary (no archive extraction).
+    /// Single raw file or binary (valid for external URL downloads; rejected by `extract_archive`).
     #[default]
     Raw,
+    /// Uncompressed tar archive (`.tar`).
+    Tar,
     /// Gzipped tar archive (`.tar.gz` / `.tgz`).
     #[serde(rename = "tar.gz", alias = "tgz")]
     TarGz,
@@ -224,7 +274,7 @@ pub struct ExternalSource {
     /// Optional additional 64-hex BLAKE3 digest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blake3: Option<String>,
-    /// Download format (`raw`, `tar.gz`, `tar.zst`, `tar.xz`, `zip`).
+    /// Download format (`raw`, `tar`, `tar.gz`, `tar.zst`, `tar.xz`, `zip`).
     #[serde(default)]
     pub format: ArchiveFormat,
     /// Number of leading directory components to strip when extracting archives.
@@ -290,6 +340,83 @@ pub struct InstallSpec {
     /// Generated configuration files (with optional safe `{{key}}` templating).
     #[serde(default)]
     pub configs: Vec<ConfigFileSpec>,
+    /// Nested archives to extract into `SafeRoot::Tmp` or `demands.folders` (`allow_extract`).
+    #[serde(default)]
+    pub extract_archives: Vec<ExtractArchiveSpec>,
+    /// Bounded chmod / Windows ACL updates on demanded package-owned paths.
+    #[serde(default)]
+    pub permissions: Vec<PermissionSpec>,
+    /// OS background services / scheduled tasks (`demands.services = true`).
+    #[serde(default)]
+    pub services: Vec<ServiceSpec>,
+    /// Windows Registry values under `demands.win_registry`.
+    #[serde(default)]
+    pub win_registry: Vec<WinRegistrySpec>,
+}
+
+/// Declarative nested archive extraction item.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtractArchiveSpec {
+    /// Archive source (`<rel>` or `tmp:<rel>`).
+    pub src: String,
+    /// Archive format (`tar`, `tar.gz`, `tar.zst`, `tar.xz`, `zip`).
+    pub format: ArchiveFormat,
+    /// Target safe root (`tmp` or demanded package-private root).
+    pub root: SafeRoot,
+    /// Target relative subdirectory (or `"."`).
+    pub dest: String,
+    /// Leading directory components to strip.
+    #[serde(default)]
+    pub strip_components: u32,
+    /// Optional explicit member allowlist.
+    #[serde(default)]
+    pub members: Vec<String>,
+    /// Optional expected SHA-256 hex digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Allow overwriting existing files.
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+/// Declarative permission update item.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionSpec {
+    /// Demanded package-private root.
+    pub root: SafeRoot,
+    /// Relative path covered by `demands.folders` (or `"."`).
+    pub path: String,
+    /// Portable permission preset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<PermissionPreset>,
+    /// Explicit Unix mode (`0o400..=0o777`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unix_mode: Option<u32>,
+    /// Explicit Windows ACL rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_acl: Option<WindowsAclSpec>,
+    /// Apply recursively to owned descendants.
+    #[serde(default)]
+    pub recursive: bool,
+}
+
+/// Declarative Windows Registry value item.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WinRegistrySpec {
+    /// Registry hive (`hkcu` or `hklm`).
+    pub hive: RegistryHive,
+    /// Safe subkey under `Software\<Vendor>`.
+    pub subkey: String,
+    /// Value name (`""` for default).
+    pub name: String,
+    /// Typed value payload.
+    pub value: RegistryValueData,
+    /// Allow overwriting existing value (snapshotted for rollback).
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
 /// Declarative directory creation item.
@@ -306,7 +433,7 @@ pub struct DirSpec {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileCopySpec {
-    /// Relative source path in staging.
+    /// Relative source path in staging or `tmp:<rel>`.
     pub src: String,
     /// Destination safe root.
     pub root: SafeRoot,
@@ -324,7 +451,7 @@ pub struct FileCopySpec {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DirCopySpec {
-    /// Relative source directory in staging.
+    /// Relative source directory in staging or `tmp:<rel>`.
     pub src: String,
     /// Destination safe root.
     pub root: SafeRoot,
@@ -339,7 +466,7 @@ pub struct DirCopySpec {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BinSpec {
-    /// Relative source binary path in staging.
+    /// Relative source binary path in staging or `tmp:<rel>`.
     pub src: String,
     /// Optional target binary filename.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -350,7 +477,7 @@ pub struct BinSpec {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FontSpec {
-    /// Relative source font path in staging.
+    /// Relative source font path in staging or `tmp:<rel>`.
     pub src: String,
     /// Optional target font filename.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -361,7 +488,7 @@ pub struct FontSpec {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IconSpec {
-    /// Relative source icon path in staging.
+    /// Relative source icon path in staging or `tmp:<rel>`.
     pub src: String,
     /// Target icon filename.
     pub name: String,
@@ -376,7 +503,7 @@ pub struct IconSpec {
 pub struct DesktopEntrySpec {
     /// Shortcut display name.
     pub name: String,
-    /// Executable command or binary name.
+    /// Validated executable reference.
     pub exec: String,
     /// Optional icon name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -398,7 +525,7 @@ pub struct DesktopEntrySpec {
 pub struct MenuEntrySpec {
     /// Menu display name.
     pub name: String,
-    /// Executable command or binary name.
+    /// Validated executable reference.
     pub exec: String,
     /// Optional icon name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -427,7 +554,7 @@ pub struct FileExtensionSpec {
     pub mime_type: String,
     /// Human-readable application name.
     pub app_name: String,
-    /// Command or binary to launch.
+    /// Validated executable reference.
     pub exec: String,
     /// Optional icon name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -468,6 +595,10 @@ impl InstallSpec {
             && self.menu_entries.is_empty()
             && self.file_extensions.is_empty()
             && self.configs.is_empty()
+            && self.extract_archives.is_empty()
+            && self.permissions.is_empty()
+            && self.services.is_empty()
+            && self.win_registry.is_empty()
     }
 }
 
@@ -498,7 +629,7 @@ impl VaelManifest {
         Self::parse(&content, format)
     }
 
-    /// Validates all fields, SemVer version, kind-specific invariants, and actions.
+    /// Validates all fields, SemVer version, `[demands]`, kind invariants, and actions.
     pub fn validate(&self) -> Outcome<()> {
         if self.schema_version != 1 {
             return Err(CoreError::Manifest(format!(
@@ -522,6 +653,8 @@ impl VaelManifest {
         if let Some(ref lic) = self.package.license {
             validate_safe_label(lic, "package.license", 128)?;
         }
+
+        validate_demands(&self.demands)?;
 
         for dep in &self.dependencies {
             if let Some(ref req) = dep.version_req {
@@ -577,9 +710,51 @@ impl VaelManifest {
         for source in &self.sources {
             validate_external_source(source)?;
         }
-        validate_install_spec(&self.install)?;
+
+        if let Some(ref script) = self.install.script {
+            validate_script_path(script, "install.script")?;
+        }
+        if let Some(ref script) = self.install.uninstall_script {
+            validate_script_path(script, "install.uninstall_script")?;
+        }
+
+        let actions = compile_declarative_actions(&self.install, &Default::default())?;
+        for action in &actions {
+            let check_scope = match action {
+                InstallAction::SetRegistryValue {
+                    hive: RegistryHive::Hklm,
+                    ..
+                } => InstallScope::Global,
+                _ => InstallScope::User,
+            };
+            validate_action_with_demands(action, check_scope, &self.demands)?;
+        }
         Ok(())
     }
+}
+
+fn validate_demands(demands: &ManifestDemands) -> Outcome<()> {
+    for f in &demands.folders {
+        if !f.root.is_package_private() {
+            return Err(CoreError::Manifest(format!(
+                "demands.folders root `{}` must be a package-private root (app, data, config, or cache)",
+                f.root
+            )));
+        }
+        if f.path != "." {
+            validate_relative_path(&f.path)?;
+        }
+        if !f.allow_chmod && !f.allow_acl && !f.allow_extract {
+            return Err(CoreError::Manifest(format!(
+                "demands.folders entry `{}/{}` must enable at least one of allow_chmod, allow_acl, or allow_extract",
+                f.root, f.path
+            )));
+        }
+    }
+    for prefix in &demands.win_registry {
+        validate_registry_subkey(prefix)?;
+    }
+    Ok(())
 }
 
 fn validate_meta_target(target: &MetaTarget) -> Outcome<()> {
@@ -653,98 +828,6 @@ fn validate_external_source(source: &ExternalSource) -> Outcome<()> {
     }
     if let Some(ref verify_bin) = source.verify_bin {
         validate_relative_path(verify_bin)?;
-    }
-    Ok(())
-}
-
-fn validate_install_spec(spec: &InstallSpec) -> Outcome<()> {
-    if let Some(ref script) = spec.script {
-        validate_script_path(script, "install.script")?;
-    }
-    if let Some(ref script) = spec.uninstall_script {
-        validate_script_path(script, "install.uninstall_script")?;
-    }
-    for d in &spec.dirs {
-        validate_action(&InstallAction::CreateDir {
-            root: d.root,
-            path: d.path.clone(),
-        })?;
-    }
-    for f in &spec.files {
-        validate_action(&InstallAction::CopyFile {
-            src: f.src.clone(),
-            root: f.root,
-            dest: f.dest.clone(),
-            executable: f.executable,
-            overwrite: f.overwrite,
-        })?;
-    }
-    for d in &spec.copy_dirs {
-        validate_action(&InstallAction::CopyDir {
-            src: d.src.clone(),
-            root: d.root,
-            dest: d.dest.clone(),
-            overwrite: d.overwrite,
-        })?;
-    }
-    for b in &spec.bins {
-        validate_action(&InstallAction::InstallBin {
-            src: b.src.clone(),
-            name: b.name.clone(),
-        })?;
-    }
-    for f in &spec.fonts {
-        validate_action(&InstallAction::InstallFont {
-            src: f.src.clone(),
-            name: f.name.clone(),
-        })?;
-    }
-    for i in &spec.icons {
-        validate_action(&InstallAction::InstallIcon {
-            src: i.src.clone(),
-            name: i.name.clone(),
-            size: i.size.clone(),
-        })?;
-    }
-    for d in &spec.desktop_icons {
-        validate_action(&InstallAction::InstallDesktopIcon {
-            name: d.name.clone(),
-            exec: d.exec.clone(),
-            icon: d.icon.clone(),
-            comment: d.comment.clone(),
-            categories: d.categories.clone(),
-            terminal: d.terminal,
-        })?;
-    }
-    for m in &spec.menu_entries {
-        validate_action(&InstallAction::InstallMenuEntry {
-            name: m.name.clone(),
-            exec: m.exec.clone(),
-            icon: m.icon.clone(),
-            comment: m.comment.clone(),
-            categories: m.categories.clone(),
-            terminal: m.terminal,
-            mime_types: m.mime_types.clone(),
-        })?;
-    }
-    for e in &spec.file_extensions {
-        validate_action(&InstallAction::RegisterFileExtension {
-            extension: e.extension.clone(),
-            mime_type: e.mime_type.clone(),
-            app_name: e.app_name.clone(),
-            exec: e.exec.clone(),
-            icon: e.icon.clone(),
-            description: e.description.clone(),
-        })?;
-    }
-    for c in &spec.configs {
-        validate_action(&InstallAction::WriteFile {
-            root: SafeRoot::Config,
-            dest: c.path.clone(),
-            content: c.content.clone(),
-            executable: false,
-            overwrite: c.overwrite,
-        })?;
     }
     Ok(())
 }

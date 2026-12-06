@@ -1,0 +1,53 @@
+schema_version = 1
+
+[package]
+id = "advanced-vpkg"
+name = "Advanced Vpkg Example"
+version = "0.1.0"
+kind = "package"
+description = "Demonstrates [demands] for tmp scratch, folder permissions, OS service, and Windows registry"
+license = "MIT"
+tags = ["example", "demands", "service"]
+
+[demands]
+tmp = true
+services = true
+win_registry = ["Software\\NeoTales\\AdvancedVpkg"]
+
+[[demands.folders]]
+root = "data"
+path = "secrets"
+allow_chmod = true
+allow_acl = true
+
+[[install.dirs]]
+root = "data"
+path = "secrets"
+
+[[install.bins]]
+src = "bin/adv-daemon"
+name = "adv-daemon"
+
+[[install.files]]
+src = "config/token.txt"
+root = "data"
+dest = "secrets/token.txt"
+overwrite = true
+
+[[install.permissions]]
+root = "data"
+path = "secrets"
+preset = "private"
+recursive = true
+
+[[install.services]]
+name = "daemon"
+description = "Advanced Vpkg Background Worker"
+exec = "bin:adv-daemon"
+working_dir = "data"
+enable = true
+start_now = false
+
+[install.services.trigger]
+kind = "interval"
+seconds = 300

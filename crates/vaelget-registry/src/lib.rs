@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
-use vaelget_core::{CoreError, Outcome, PackageId, TargetTriple, sha256_hex};
+use vaelget_core::{
+    CoreError, Outcome, PackageId, TargetTriple, sha256_hex, validate_relative_path,
+};
 use vaelget_manifest::{ExternalSource, ManifestFormat, OspmTarget, PackageKind, VaelManifest};
 use vaelget_vpkg::inspect;
 
@@ -459,6 +461,12 @@ impl RegistryClient {
         }
 
         let idx = self.show(id)?;
+        if idx.id != *id {
+            return Err(CoreError::Registry(format!(
+                "index id mismatch: expected {}, got {}",
+                id, idx.id
+            )));
+        }
         let req = match version_req {
             Some(r) => Some(
                 VersionReq::parse(r)
@@ -488,7 +496,24 @@ impl RegistryClient {
                 ))
             })?;
 
+        validate_relative_path(&selected.artifact)?;
         let manifest = VaelManifest::parse(&selected.manifest_toml, ManifestFormat::Toml)?;
+        if manifest.package.id != *id || manifest.package.version != selected.version {
+            return Err(CoreError::Registry(format!(
+                "manifest identity mismatch in registry index for {}",
+                id
+            )));
+        }
+        if matches!(
+            manifest.package.kind,
+            PackageKind::Meta | PackageKind::External
+        ) && sha256_hex(selected.manifest_toml.as_bytes()) != selected.sha256
+        {
+            return Err(CoreError::Registry(format!(
+                "manifest sha256 mismatch in registry index for {} {}",
+                id, selected.version
+            )));
+        }
 
         match manifest.package.kind {
             PackageKind::Package => Ok(ResolvedArtifact::Vpkg {
@@ -562,24 +587,53 @@ impl RegistryClient {
                 Ok(fs::read_to_string(path)?)
             }
             Self::Https(base) => {
-                let url = format!("{base}/{}", rel.trim_start_matches('/'));
+                let mut current = format!("{base}/{}", rel.trim_start_matches('/'));
                 let agent = ureq::AgentBuilder::new()
                     .timeout(Duration::from_secs(30))
+                    .redirects(0)
                     .build();
-                let resp = agent.get(&url).call().map_err(|e| {
-                    CoreError::Registry(format!("HTTPS fetch failed for {url}: {e}"))
-                })?;
-                let mut buf = Vec::new();
-                resp.into_reader()
-                    .take(MAX_FETCH_BYTES + 1)
-                    .read_to_end(&mut buf)?;
-                if buf.len() as u64 > MAX_FETCH_BYTES {
-                    return Err(CoreError::Registry(
-                        "registry index exceeds size limit".to_owned(),
-                    ));
+                for hop in 0..=5 {
+                    if !current.starts_with("https://") {
+                        return Err(CoreError::Registry(format!(
+                            "refusing non-HTTPS registry URL: {current}"
+                        )));
+                    }
+                    let resp = agent.get(&current).call().map_err(|e| {
+                        CoreError::Registry(format!("HTTPS fetch failed for {current}: {e}"))
+                    })?;
+                    if (300..400).contains(&resp.status()) {
+                        if hop == 5 {
+                            return Err(CoreError::Registry(
+                                "too many HTTPS redirects from registry".to_owned(),
+                            ));
+                        }
+                        let loc = resp.header("Location").ok_or_else(|| {
+                            CoreError::Registry("redirect missing Location header".to_owned())
+                        })?;
+                        if !loc.starts_with("https://") {
+                            return Err(CoreError::Registry(format!(
+                                "refusing registry redirect away from HTTPS: {loc}"
+                            )));
+                        }
+                        current = loc.to_owned();
+                        continue;
+                    }
+                    let mut buf = Vec::new();
+                    resp.into_reader()
+                        .take(MAX_FETCH_BYTES + 1)
+                        .read_to_end(&mut buf)?;
+                    if buf.len() as u64 > MAX_FETCH_BYTES {
+                        return Err(CoreError::Registry(
+                            "registry index exceeds size limit".to_owned(),
+                        ));
+                    }
+                    return String::from_utf8(buf).map_err(|_| {
+                        CoreError::Registry("registry document is not UTF-8".to_owned())
+                    });
                 }
-                String::from_utf8(buf)
-                    .map_err(|_| CoreError::Registry("registry document is not UTF-8".to_owned()))
+                Err(CoreError::Registry(
+                    "registry HTTPS redirect loop exceeded".to_owned(),
+                ))
             }
         }
     }

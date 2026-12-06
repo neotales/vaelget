@@ -1,13 +1,14 @@
-//! Integration tests for `vaelget-ospm` adapters and `vendor/rs-ospm` bindings.
+//! Integration tests for `vaelget-ospm` adapters, `SystemRunner`, and `vendor/rs-ospm` bindings.
 
 use std::sync::{Arc, Mutex};
 
-use neotales_ospm_core::{Install, List, PackageName, QueryOptions};
-use vaelget_core::TargetOs;
+use neotales_ospm_core::{Install, List, PackageName, QueryOptions, Search};
+use vaelget_core::{InstallScope, TargetOs};
 use vaelget_ospm::{
-    Apt, Brew, CancellationToken, Cargo, Chocolatey, Dnf, ExecutableProbe, Go, Invocation, Pacman,
-    Pnpm, ProcessError, ProcessEvent, ProcessRunner, ProviderOp, Scoop, Winget, Yum,
-    execute_operation, list_providers, plan_invocation,
+    AdapterError, Apt, Aur, AurRpcTransport, Brew, CancellationToken, Cargo, Chocolatey, Dnf,
+    ExecutableProbe, Flatpak, Go, Invocation, Pacman, Pnpm, ProcessError, ProcessEvent,
+    ProcessRunner, ProviderContext, ProviderOp, Scoop, SystemRunner, Winget, Yum,
+    execute_operation, list_providers, plan_invocation_with_ctx,
 };
 
 #[derive(Debug)]
@@ -44,6 +45,15 @@ impl ProcessRunner for MockRunner {
     }
 }
 
+#[derive(Debug)]
+struct MockAurRpc(String);
+impl AurRpcTransport for MockAurRpc {
+    fn get_json(&self, url: &str) -> Result<String, AdapterError> {
+        assert!(url.starts_with("https://aur.archlinux.org/rpc/v5/search/"));
+        Ok(self.0.clone())
+    }
+}
+
 struct FakeProbe(&'static [&'static str]);
 impl ExecutableProbe for FakeProbe {
     fn available(&self, executable: &str) -> bool {
@@ -53,21 +63,32 @@ impl ExecutableProbe for FakeProbe {
 
 #[test]
 fn plans_and_executes_extended_ospm_providers() {
-    let choco_plan = plan_invocation("chocolatey", ProviderOp::List, None).unwrap();
+    let choco_plan =
+        plan_invocation_with_ctx("choco", ProviderOp::List, None, &ProviderContext::default())
+            .unwrap();
     assert_eq!(choco_plan.program, "choco");
-    assert_eq!(choco_plan.args, vec!["list"]);
+    assert_eq!(choco_plan.args, vec!["list", "-r"]);
     assert!(!choco_plan.args.contains(&"--local-only".to_owned()));
+
+    let choco_runner = Arc::new(MockRunner::new("ripgrep|14.1.0\ngit|2.45.0\n"));
+    let choco_list = Chocolatey::with_runner("choco", choco_runner)
+        .list("", &QueryOptions::default())
+        .unwrap();
+    assert_eq!(choco_list.len(), 2);
+    assert_eq!(choco_list[0].name, "ripgrep");
+    assert_eq!(choco_list[0].version, "14.1.0");
 
     let winget_runner = Arc::new(MockRunner::new(
         "Name Version\n---- -------\nripgrep 14.1.0\n",
     ));
-    let winget = Winget::with_runner("winget", winget_runner.clone());
+    let winget =
+        Winget::with_runner("winget", winget_runner.clone()).with_scope(Some(InstallScope::User));
     winget
         .install(&PackageName::new("BurntSushi.ripgrep.MSVC").unwrap())
         .unwrap();
-    let listed = winget.list("", &QueryOptions::default()).unwrap();
-    assert_eq!(listed[0].name, "ripgrep");
-    assert_eq!(winget_runner.take_calls()[0].args[0], "install");
+    let w_calls = winget_runner.take_calls();
+    assert!(w_calls[0].args.contains(&"--scope".to_owned()));
+    assert!(w_calls[0].args.contains(&"user".to_owned()));
 
     for (prov, expected_bin) in [
         ("chocolatey", "choco"),
@@ -82,30 +103,108 @@ fn plans_and_executes_extended_ospm_providers() {
         assert_eq!(runner.take_calls()[0].program, expected_bin);
     }
 
-    // Verify trait calls directly on Dnf/Yum/Scoop/Chocolatey.
-    let runner = Arc::new(MockRunner::new("ripgrep 14.1.0\n"));
-    let _ = Chocolatey::with_runner("choco", runner.clone())
+    // Dnf & Yum reject leading-`-` queries and include `--` separator.
+    let dnf_runner = Arc::new(MockRunner::new("ripgrep.x86_64 14.1.0\n"));
+    let dnf = Dnf::with_runner("dnf", dnf_runner.clone());
+    assert!(
+        dnf.search("--exclude=bad", &QueryOptions::default())
+            .is_err()
+    );
+    dnf.search("ripgrep", &QueryOptions::default()).unwrap();
+    assert!(dnf_runner.take_calls()[0].args.contains(&"--".to_owned()));
+
+    let yum_runner = Arc::new(MockRunner::new("ripgrep.x86_64 14.1.0\n"));
+    let _ = Yum::with_runner("yum", yum_runner)
         .list("", &QueryOptions::default())
         .unwrap();
-    let _ = Dnf::with_runner("dnf", runner.clone())
-        .list("", &QueryOptions::default())
+
+    // Scoop rejects cmd.exe metacharacters in queries and supports --global.
+    let scoop_runner = Arc::new(MockRunner::new("ripgrep 14.1.0\n"));
+    let scoop =
+        Scoop::with_runner("scoop", scoop_runner.clone()).with_scope(Some(InstallScope::Global));
+    assert!(
+        scoop
+            .search("foo & calc", &QueryOptions::default())
+            .is_err()
+    );
+    scoop
+        .install(&PackageName::new("ripgrep").unwrap())
         .unwrap();
-    let _ = Yum::with_runner("yum", runner.clone())
-        .list("", &QueryOptions::default())
+    assert!(
+        scoop_runner.take_calls()[0]
+            .args
+            .contains(&"--global".to_owned())
+    );
+}
+
+#[test]
+fn flatpak_and_aur_enforce_scope_and_safety_boundaries() {
+    let flatpak_runner = Arc::new(MockRunner::new("org.mozilla.firefox\t132.0\n"));
+    let fp = Flatpak::with_runner("flatpak", flatpak_runner.clone())
+        .with_scope(Some(InstallScope::Global));
+    fp.install(&PackageName::new("org.mozilla.firefox").unwrap())
         .unwrap();
-    let _ = Scoop::with_runner("scoop", runner)
-        .list("", &QueryOptions::default())
-        .unwrap();
+    let calls = flatpak_runner.take_calls();
+    assert!(calls[0].args.contains(&"--system".to_owned()));
+    assert!(calls[0].args.contains(&"--noninteractive".to_owned()));
+    assert!(
+        fp.install(&PackageName::new("not-reverse-dns").unwrap())
+            .is_err()
+    );
+
+    let listed = fp.list("", &QueryOptions::default()).unwrap();
+    assert_eq!(listed[0].name, "org.mozilla.firefox");
+    assert_eq!(listed[0].version, "132.0");
+
+    // AUR: RPC v5 search + pacman -Qm list work; automated install fails closed!
+    let aur_runner = Arc::new(MockRunner::new("yay-bin 12.4.2-1\n"));
+    let aur_rpc = Arc::new(MockAurRpc(
+        r#"{"results":[{"Name":"yay-bin","Version":"12.4.2-1","Description":"AUR helper"}]}"#
+            .to_owned(),
+    ));
+    let aur = Aur::with_backends("pacman", aur_runner, aur_rpc);
+    let hits = aur.search("yay", &QueryOptions::default()).unwrap();
+    assert_eq!(hits[0].name, "yay-bin");
+    let foreign = aur.list("", &QueryOptions::default()).unwrap();
+    assert_eq!(foreign[0].name, "yay-bin");
+    assert!(matches!(
+        aur.install(&PackageName::new("yay-bin").unwrap()),
+        Err(AdapterError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn system_runner_handles_large_output_without_pipe_deadlock() {
+    let runner = SystemRunner::default();
+    // Emit >200 KiB on stdout (exceeding typical 64 KiB Linux pipe buffer).
+    let inv = Invocation {
+        program: "python3".into(),
+        args: vec![
+            "-c".into(),
+            "import sys; sys.stdout.write('x' * 220000); sys.stderr.write('y' * 20000)".into(),
+        ],
+    };
+    let out = runner.capture(&inv).unwrap();
+    assert_eq!(out.code, 0);
+    assert_eq!(out.stdout.len(), 220_000);
+    assert_eq!(out.stderr.len(), 20_000);
 }
 
 #[test]
 fn lists_providers_with_applicability_and_availability() {
-    let probe = FakeProbe(&["apt-get", "cargo"]);
+    let probe = FakeProbe(&["apt-get", "cargo", "flatpak"]);
     let providers = list_providers(TargetOs::Linux, &probe);
     let apt = providers.iter().find(|p| p.id == "apt").unwrap();
     assert!(apt.applies_to_host);
     assert!(apt.available);
     assert_eq!(apt.origin, "rs-ospm");
+
+    let flatpak = providers.iter().find(|p| p.id == "flatpak").unwrap();
+    assert!(flatpak.applies_to_host);
+    assert!(flatpak.available);
+
+    let aur = providers.iter().find(|p| p.id == "aur").unwrap();
+    assert!(aur.applies_to_host);
 
     let winget = providers.iter().find(|p| p.id == "winget").unwrap();
     assert!(!winget.applies_to_host);

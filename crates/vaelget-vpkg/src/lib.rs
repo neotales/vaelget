@@ -2,7 +2,7 @@
 //! and checksum-verified extractor.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufReader, Cursor, Read, Write};
 use std::path::{Component, Path};
@@ -225,7 +225,13 @@ pub fn verify_and_extract(
     let mut staging_files = Vec::new();
     let mut script_modules = BTreeMap::new();
 
+    let mut seen_lower = BTreeSet::new();
     for (rel, bytes) in &entries {
+        if !seen_lower.insert(rel.to_ascii_lowercase()) {
+            return Err(CoreError::Archive(format!(
+                "case-insensitive path collision in .vpkg: {rel}"
+            )));
+        }
         if rel == "vpkg.toml" || rel == "CHECKSUMS.sha256" {
             continue;
         }
@@ -240,15 +246,18 @@ pub fn verify_and_extract(
         } else if let Some(script_rel) = rel.strip_prefix("scripts/") {
             validate_relative_path(script_rel)?;
             script_modules.insert(rel.clone(), bytes.clone());
-            script_modules.insert(script_rel.to_owned(), bytes.clone());
         }
     }
 
     let install_script = match &manifest.install.script {
         Some(script_path) => {
+            let normalized_rel = script_path
+                .strip_prefix("scripts/")
+                .unwrap_or(script_path.as_str())
+                .to_owned();
             let bytes = entries
                 .get(script_path)
-                .or_else(|| entries.get(&format!("scripts/{script_path}")))
+                .or_else(|| entries.get(&format!("scripts/{normalized_rel}")))
                 .cloned()
                 .ok_or_else(|| {
                     CoreError::Archive(format!(
@@ -256,7 +265,7 @@ pub fn verify_and_extract(
                         script_path
                     ))
                 })?;
-            Some((script_path.clone(), bytes))
+            Some((normalized_rel, bytes))
         }
         None => None,
     };
@@ -302,6 +311,15 @@ fn decode_vpkg_entries(raw_archive: &[u8]) -> Outcome<BTreeMap<String, Vec<u8>>>
             .map_err(|e| CoreError::Archive(format!("invalid path in .vpkg: {e}")))?
             .into_owned();
         let norm = normalize_tar_rel_path(&raw_path)?;
+        if norm != "vpkg.toml"
+            && norm != "CHECKSUMS.sha256"
+            && !norm.starts_with("files/")
+            && !norm.starts_with("scripts/")
+        {
+            return Err(CoreError::Archive(format!(
+                "unexpected entry outside vpkg.toml/files/scripts in .vpkg: {norm}"
+            )));
+        }
 
         let size = entry.header().size().unwrap_or(0);
         if size > MAX_VPKG_FILE_BYTES {

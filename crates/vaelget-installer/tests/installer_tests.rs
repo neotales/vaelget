@@ -1,5 +1,7 @@
-//! Integration tests for `vaelget-installer` transactions, verification, and download.
+//! Integration tests for `vaelget-installer` transactions, verification, permissions,
+//! nested archives, services, Windows registry, and reverse-journal uninstall.
 
+use std::collections::BTreeMap;
 use std::fs;
 
 use flate2::Compression;
@@ -11,7 +13,10 @@ use vaelget_core::{
 };
 use vaelget_installer::download::fetch_and_extract_external;
 use vaelget_installer::{InstallOptions, execute_plan, uninstall_package, verify_package};
-use vaelget_manifest::{ArchiveFormat, ExternalSource, InstallAction, InstallPlan};
+use vaelget_manifest::{
+    ArchiveFormat, ExternalSource, FolderDemand, InstallAction, InstallPlan, ManifestDemands,
+    PermissionPreset, RegistryHive, RegistryValueData, ServiceSpec, ServiceTrigger,
+};
 use vaelget_state::StateStore;
 
 #[test]
@@ -44,6 +49,7 @@ fn installs_verifies_and_cleanly_uninstalls_all_artifact_types() {
         version: "0.1.0".into(),
         target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
         scope: InstallScope::User,
+        demands: ManifestDemands::default(),
         actions: vec![
             InstallAction::CreateDir {
                 root: SafeRoot::Data,
@@ -102,6 +108,8 @@ fn installs_verifies_and_cleanly_uninstalls_all_artifact_types() {
             source_label: "test".into(),
             manifest_sha256: "0".repeat(64),
             force_overwrite: false,
+            sandboxed: true,
+            demands: ManifestDemands::default(),
         },
     )
     .unwrap();
@@ -125,7 +133,6 @@ fn installs_verifies_and_cleanly_uninstalls_all_artifact_types() {
     let v1 = verify_package(&pkg_id, InstallScope::User, &store).unwrap();
     assert!(v1.is_ok());
 
-    // Tamper with installed font and confirm verification catches it.
     fs::write(roots.get(SafeRoot::Fonts).join("Vael.ttf"), b"TAMPERED").unwrap();
     let v2 = verify_package(&pkg_id, InstallScope::User, &store).unwrap();
     assert!(!v2.is_ok());
@@ -143,19 +150,7 @@ fn external_download_verifies_sha256_before_extraction() {
     let archive_path = tmp.path().join("tool.tar.gz");
     let staging = tmp.path().join("staging");
 
-    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-    {
-        let mut tar = tar::Builder::new(&mut enc);
-        let data = b"binary-content";
-        let mut hdr = tar::Header::new_gnu();
-        hdr.set_size(data.len() as u64);
-        hdr.set_mode(0o755);
-        hdr.set_cksum();
-        tar.append_data(&mut hdr, "tool-1.0/bin/demo", &data[..])
-            .unwrap();
-        tar.finish().unwrap();
-    }
-    let tar_gz_bytes = enc.finish().unwrap();
+    let tar_gz_bytes = build_tar_gz(&[("tool-1.0/bin/demo", b"binary-content", 0o755)]);
     fs::write(&archive_path, &tar_gz_bytes).unwrap();
     let good_sha = sha256_hex(&tar_gz_bytes);
 
@@ -183,4 +178,351 @@ fn external_download_verifies_sha256_before_extraction() {
         fs::read(staging.join("bin/demo")).unwrap(),
         b"binary-content"
     );
+}
+
+#[test]
+fn nested_archive_tmp_chaining_permissions_services_and_registry_reverse_cleanly() {
+    let tmp = tempdir().unwrap();
+    let staging = tmp.path().join("staging");
+    let sandbox = tmp.path().join("sandbox");
+    let db_path = tmp.path().join("state.sqlite");
+
+    fs::create_dir_all(&staging).unwrap();
+    let nested_tgz = build_tar_gz(&[
+        ("inner/bin/worker", b"#!/bin/sh\necho worker\n", 0o755),
+        ("inner/assets/logo.txt", b"logo", 0o644),
+    ]);
+    fs::write(staging.join("payload.tar.gz"), &nested_tgz).unwrap();
+
+    let pkg_id = PackageId::new("advanced-app").unwrap();
+    let demands = ManifestDemands {
+        tmp: true,
+        folders: vec![FolderDemand {
+            root: SafeRoot::Data,
+            path: "vault".into(),
+            allow_chmod: true,
+            allow_acl: true,
+            allow_extract: true,
+        }],
+        services: true,
+        win_registry: vec![r"Software\NeoTales\Advanced".into()],
+    };
+
+    // Test on Linux (systemd .service + .timer) and Windows (registry + Task Scheduler XML)
+    let linux_roots = PlatformRoots::resolve(
+        InstallScope::User,
+        TargetOs::Linux,
+        &PlatformEnvBases::default(),
+        &pkg_id,
+        Some(&sandbox),
+    )
+    .unwrap();
+    let mut store = StateStore::open(&db_path).unwrap();
+
+    let linux_plan = InstallPlan {
+        package_id: pkg_id.clone(),
+        version: "0.2.0".into(),
+        target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
+        scope: InstallScope::User,
+        demands: demands.clone(),
+        actions: vec![
+            // Extract into ephemeral tmp, then install binary from tmp:
+            InstallAction::ExtractArchive {
+                src: "payload.tar.gz".into(),
+                format: ArchiveFormat::TarGz,
+                root: SafeRoot::Tmp,
+                dest: ".".into(),
+                strip_components: 1,
+                members: vec![],
+                sha256: Some(sha256_hex(&nested_tgz)),
+                overwrite: false,
+            },
+            InstallAction::InstallBin {
+                src: "tmp:bin/worker".into(),
+                name: Some("adv-worker".into()),
+            },
+            // Extract into demanded Data/vault, then lock down permissions to PrivateReadOnly (0o500/0o400)!
+            InstallAction::ExtractArchive {
+                src: "payload.tar.gz".into(),
+                format: ArchiveFormat::TarGz,
+                root: SafeRoot::Data,
+                dest: "vault".into(),
+                strip_components: 1,
+                members: vec!["assets/logo.txt".into()],
+                sha256: None,
+                overwrite: false,
+            },
+            InstallAction::SetPermissions {
+                root: SafeRoot::Data,
+                path: "vault".into(),
+                preset: Some(PermissionPreset::PrivateReadOnly),
+                unix_mode: None,
+                windows_acl: None,
+                recursive: true,
+            },
+            // Install systemd service + timer
+            InstallAction::InstallService(ServiceSpec {
+                name: "sync".into(),
+                description: "Sync Worker".into(),
+                exec: "bin:adv-worker".into(),
+                args: vec!["--once".into()],
+                working_dir: Some(SafeRoot::Data),
+                env: BTreeMap::from([("VAEL_ENV".into(), "prod".into())]),
+                trigger: ServiceTrigger::Interval { seconds: 300 },
+                enable: true,
+                start_now: false,
+            }),
+        ],
+    };
+
+    execute_plan(
+        &linux_plan,
+        &staging,
+        &linux_roots,
+        &mut store,
+        &InstallOptions {
+            scope: InstallScope::User,
+            target_os: TargetOs::Linux,
+            package_kind: "package".into(),
+            source_label: "test".into(),
+            manifest_sha256: "1".repeat(64),
+            force_overwrite: false,
+            sandboxed: true,
+            demands: demands.clone(),
+        },
+    )
+    .unwrap();
+
+    assert!(linux_roots.get(SafeRoot::Bin).join("adv-worker").is_file());
+    assert!(
+        linux_roots
+            .get(SafeRoot::Data)
+            .join("vault/assets/logo.txt")
+            .is_file()
+    );
+    assert!(
+        linux_roots
+            .get(SafeRoot::Services)
+            .join("vaelget-advanced-app-sync.service")
+            .is_file()
+    );
+    assert!(
+        linux_roots
+            .get(SafeRoot::Services)
+            .join("vaelget-advanced-app-sync.timer")
+            .is_file()
+    );
+
+    assert!(
+        verify_package(&pkg_id, InstallScope::User, &store)
+            .unwrap()
+            .is_ok()
+    );
+
+    // Uninstall MUST succeed even though `vault` was marked PrivateReadOnly (0o500/0o400)!
+    uninstall_package(&pkg_id, InstallScope::User, &mut store).unwrap();
+    assert!(!linux_roots.get(SafeRoot::Bin).join("adv-worker").exists());
+    assert!(!linux_roots.get(SafeRoot::Data).join("vault").exists());
+    assert!(
+        !linux_roots
+            .get(SafeRoot::Services)
+            .join("vaelget-advanced-app-sync.service")
+            .exists()
+    );
+
+    // Now test Windows registry snapshotting & restoration + Task Scheduler XML under sandbox.
+    let win_sandbox = tmp.path().join("win-sandbox");
+    let win_roots = PlatformRoots::resolve(
+        InstallScope::User,
+        TargetOs::Windows,
+        &PlatformEnvBases::default(),
+        &pkg_id,
+        Some(&win_sandbox),
+    )
+    .unwrap();
+
+    // Pre-seed an existing registry value to verify exact restoration on uninstall!
+    fs::create_dir_all(win_roots.get(SafeRoot::Registry)).unwrap();
+    fs::write(
+        win_roots.get(SafeRoot::Registry).join("registry.json"),
+        r#"{
+  "keys": {
+    "HKCU\\Software\\NeoTales\\Advanced": {
+      "ExistingKey": { "type": "string", "data": "original-val" }
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let win_plan = InstallPlan {
+        package_id: pkg_id.clone(),
+        version: "0.2.0".into(),
+        target: TargetTriple::new(TargetOs::Windows, TargetArch::X86_64, None).unwrap(),
+        scope: InstallScope::User,
+        demands: demands.clone(),
+        actions: vec![
+            InstallAction::SetRegistryValue {
+                hive: RegistryHive::Hkcu,
+                subkey: r"Software\NeoTales\Advanced".into(),
+                name: "ExistingKey".into(),
+                value: RegistryValueData::String("overwritten-val".into()),
+                overwrite: true,
+            },
+            InstallAction::SetRegistryValue {
+                hive: RegistryHive::Hkcu,
+                subkey: r"Software\NeoTales\Advanced\NewSub".into(),
+                name: "Port".into(),
+                value: RegistryValueData::Dword(8080),
+                overwrite: false,
+            },
+            InstallAction::InstallService(ServiceSpec {
+                name: "sync".into(),
+                description: "Sync Worker".into(),
+                exec: "adv-worker".into(),
+                args: vec![],
+                working_dir: None,
+                env: BTreeMap::new(),
+                trigger: ServiceTrigger::Daily {
+                    hour: 3,
+                    minute: 30,
+                },
+                enable: true,
+                start_now: false,
+            }),
+        ],
+    };
+
+    execute_plan(
+        &win_plan,
+        &staging,
+        &win_roots,
+        &mut store,
+        &InstallOptions {
+            scope: InstallScope::User,
+            target_os: TargetOs::Windows,
+            package_kind: "package".into(),
+            source_label: "test".into(),
+            manifest_sha256: "2".repeat(64),
+            force_overwrite: false,
+            sandboxed: true,
+            demands,
+        },
+    )
+    .unwrap();
+
+    let reg_after_install =
+        fs::read_to_string(win_roots.get(SafeRoot::Registry).join("registry.json")).unwrap();
+    assert!(reg_after_install.contains("overwritten-val"));
+    assert!(reg_after_install.contains("8080"));
+    assert!(
+        win_roots
+            .get(SafeRoot::Services)
+            .join("vaelget-advanced-app-sync.xml")
+            .is_file()
+    );
+
+    uninstall_package(&pkg_id, InstallScope::User, &mut store).unwrap();
+
+    let reg_after_uninstall =
+        fs::read_to_string(win_roots.get(SafeRoot::Registry).join("registry.json")).unwrap();
+    assert!(reg_after_uninstall.contains("original-val"));
+    assert!(!reg_after_uninstall.contains("overwritten-val"));
+    assert!(!reg_after_uninstall.contains("NewSub"));
+    assert!(
+        !win_roots
+            .get(SafeRoot::Services)
+            .join("vaelget-advanced-app-sync.xml")
+            .exists()
+    );
+}
+
+#[test]
+fn rollback_restores_overwritten_files_instead_of_deleting_them() {
+    let tmp = tempdir().unwrap();
+    let staging = tmp.path().join("staging");
+    let sandbox = tmp.path().join("sandbox");
+    let db_path = tmp.path().join("state.sqlite");
+
+    fs::create_dir_all(&staging).unwrap();
+    fs::write(staging.join("new.conf"), b"new-content").unwrap();
+
+    let pkg_id = PackageId::new("rollback-test").unwrap();
+    let roots = PlatformRoots::resolve(
+        InstallScope::User,
+        TargetOs::Linux,
+        &PlatformEnvBases::default(),
+        &pkg_id,
+        Some(&sandbox),
+    )
+    .unwrap();
+    let mut store = StateStore::open(&db_path).unwrap();
+
+    // Pre-existing user config file.
+    fs::create_dir_all(roots.get(SafeRoot::Config)).unwrap();
+    let user_cfg = roots.get(SafeRoot::Config).join("app.conf");
+    fs::write(&user_cfg, b"precious-user-config").unwrap();
+
+    // First action overwrites app.conf; second action fails due to missing staging file.
+    let failing_plan = InstallPlan {
+        package_id: pkg_id,
+        version: "0.1.0".into(),
+        target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
+        scope: InstallScope::User,
+        demands: ManifestDemands::default(),
+        actions: vec![
+            InstallAction::CopyFile {
+                src: "new.conf".into(),
+                root: SafeRoot::Config,
+                dest: "app.conf".into(),
+                executable: false,
+                overwrite: true,
+            },
+            InstallAction::CopyFile {
+                src: "does-not-exist.txt".into(),
+                root: SafeRoot::Data,
+                dest: "fail.txt".into(),
+                executable: false,
+                overwrite: false,
+            },
+        ],
+    };
+
+    assert!(
+        execute_plan(
+            &failing_plan,
+            &staging,
+            &roots,
+            &mut store,
+            &InstallOptions {
+                scope: InstallScope::User,
+                target_os: TargetOs::Linux,
+                package_kind: "package".into(),
+                source_label: "test".into(),
+                manifest_sha256: "3".repeat(64),
+                force_overwrite: false,
+                sandboxed: true,
+                demands: ManifestDemands::default(),
+            },
+        )
+        .is_err()
+    );
+
+    assert_eq!(fs::read(&user_cfg).unwrap(), b"precious-user-config");
+}
+
+fn build_tar_gz(files: &[(&str, &[u8], u32)]) -> Vec<u8> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    {
+        let mut tar = tar::Builder::new(&mut enc);
+        for (path, data, mode) in files {
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(data.len() as u64);
+            hdr.set_mode(*mode);
+            hdr.set_cksum();
+            tar.append_data(&mut hdr, path, *data).unwrap();
+        }
+        tar.finish().unwrap();
+    }
+    enc.finish().unwrap()
 }
