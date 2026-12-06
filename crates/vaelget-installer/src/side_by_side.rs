@@ -1,0 +1,353 @@
+//! Side-by-side multi-version package installation and shim switching
+//! (similar to `mise` / `vaelhearth`).
+//!
+//! Each version installs isolated under `<installs>/<package-id>/<version>/`,
+//! with active binary shims projected into the scope's shared `SafeRoot::Bin`
+//! (`~/.local/bin`, `/usr/local/bin`, `%LOCALAPPDATA%\Vaelget\bin`, etc.).
+#![forbid(unsafe_code)]
+
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use semver::Version;
+use serde::{Deserialize, Serialize};
+use tempfile::tempdir;
+use vaelget_config::{PlatformEnvBases, PlatformRoots};
+use vaelget_core::{
+    CoreError, InstallJournal, InstallScope, InstalledVersion, Outcome, PackageId, SafeRoot,
+    TargetOs, now_epoch_string, validate_filename,
+};
+
+use crate::pipeline::{
+    BinaryInstall, CompiledPackage, PackageSource, PrepareOptions, prepare_binary, prepare_package,
+};
+use crate::safety::{
+    atomic_write_bytes, ensure_removable_permissions, resolve_contained_file,
+    verify_no_symlinks_path,
+};
+use crate::{InstallReport, execute_plan_with_commit, revert_artifact};
+
+/// Result returned by [`install_side_by_side`] and [`install_binary_side_by_side`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SideBySideInstallReport {
+    /// Stored version record (including `install_dir`, `bins`, and `active` state).
+    pub version: InstalledVersion,
+    /// Underlying transactional install report for the versioned slot.
+    pub report: InstallReport,
+}
+
+/// Installs `source` into an isolated side-by-side directory `<installs>/<id>/<version>/`
+/// for `options.scope` and records it in `journal`. When `activate` is `true`, updates the
+/// shared `SafeRoot::Bin` shims to point to this version.
+pub fn install_side_by_side<J: InstallJournal>(
+    source: PackageSource<'_>,
+    bases: &PlatformEnvBases,
+    sandbox_root: Option<&Path>,
+    journal: &mut J,
+    options: &PrepareOptions,
+    activate: bool,
+    force_overwrite: bool,
+) -> Outcome<SideBySideInstallReport> {
+    let staging = tempdir()?;
+    let compiled = prepare_package(source, staging.path(), options)?;
+    commit_compiled_side_by_side(
+        compiled,
+        staging.path(),
+        bases,
+        sandbox_root,
+        journal,
+        activate,
+        force_overwrite,
+    )
+}
+
+/// Installs a single standalone binary side-by-side (`<installs>/<id>/<version>/bin/<bin_name>`)
+/// for `options.scope` without needing any manifest file or `.vpkg` archive.
+pub fn install_binary_side_by_side<J: InstallJournal>(
+    bin: &BinaryInstall<'_>,
+    bases: &PlatformEnvBases,
+    sandbox_root: Option<&Path>,
+    journal: &mut J,
+    options: &PrepareOptions,
+    activate: bool,
+    force_overwrite: bool,
+) -> Outcome<SideBySideInstallReport> {
+    let staging = tempdir()?;
+    let compiled = prepare_binary(bin, staging.path(), options)?;
+    commit_compiled_side_by_side(
+        compiled,
+        staging.path(),
+        bases,
+        sandbox_root,
+        journal,
+        activate,
+        force_overwrite,
+    )
+}
+
+/// Commits an already-prepared [`CompiledPackage`] into an isolated side-by-side slot
+/// `<installs>/<id>/<version>/` and optionally activates its shims in `SafeRoot::Bin`.
+pub fn commit_compiled_side_by_side<J: InstallJournal>(
+    compiled: CompiledPackage,
+    staging_dir: &Path,
+    bases: &PlatformEnvBases,
+    sandbox_root: Option<&Path>,
+    journal: &mut J,
+    activate: bool,
+    force_overwrite: bool,
+) -> Outcome<SideBySideInstallReport> {
+    let id = &compiled.manifest.package.id;
+    let version = &compiled.manifest.package.version;
+    let scope = compiled.plan.scope;
+    let os = compiled.plan.target.os;
+    let version_dir = PlatformRoots::version_dir(scope, os, bases, id, version, sandbox_root)?;
+    let versioned_roots =
+        PlatformRoots::resolve_versioned(scope, os, bases, id, version, sandbox_root)?;
+
+    let install_opts = compiled.install_options(force_overwrite, sandbox_root.is_some());
+    let plan = compiled.plan.clone();
+
+    let existing = if force_overwrite {
+        journal.get_version_artifacts(id, version, scope)?
+    } else {
+        Vec::new()
+    };
+
+    let version_bin_dir = versioned_roots.get(SafeRoot::Bin).to_path_buf();
+    let prev_active = journal
+        .get_version(id, version, scope)?
+        .is_some_and(|v| v.active);
+
+    let report = execute_plan_with_commit(
+        &plan,
+        staging_dir,
+        &versioned_roots,
+        &install_opts,
+        &existing,
+        |artifacts| {
+            let mut bins = Vec::new();
+            for art in artifacts {
+                if art.kind == "bin" {
+                    let p = Path::new(&art.path);
+                    if p.parent() == Some(version_bin_dir.as_path())
+                        && let Some(fname) = p.file_name().and_then(|s| s.to_str())
+                        && !bins.contains(&fname.to_owned())
+                    {
+                        bins.push(fname.to_owned());
+                    }
+                }
+            }
+            let record = InstalledVersion {
+                id: id.as_str().to_owned(),
+                version: version.clone(),
+                scope,
+                kind: install_opts.package_kind.clone(),
+                source: install_opts.source_label.clone(),
+                manifest_sha256: install_opts.manifest_sha256.clone(),
+                install_dir: version_dir.to_string_lossy().into_owned(),
+                bins,
+                active: prev_active,
+                installed_at: now_epoch_string(),
+            };
+            journal.record_version(&record, artifacts)
+        },
+    )?;
+
+    let version_record = if activate {
+        activate_version(id, version, scope, os, bases, sandbox_root, journal)?
+    } else {
+        journal
+            .get_version(id, version, scope)?
+            .ok_or_else(|| CoreError::Installer("installed version record vanished".to_owned()))?
+    };
+
+    Ok(SideBySideInstallReport {
+        version: version_record,
+        report,
+    })
+}
+
+/// Switches the active shims in `SafeRoot::Bin` for `(id, scope)` to point to `version`,
+/// removing stale shims left behind by a previously active version.
+pub fn activate_version<J: InstallJournal>(
+    id: &PackageId,
+    version: &str,
+    scope: InstallScope,
+    target_os: TargetOs,
+    bases: &PlatformEnvBases,
+    sandbox_root: Option<&Path>,
+    journal: &mut J,
+) -> Outcome<InstalledVersion> {
+    let target = journal.get_version(id, version, scope)?.ok_or_else(|| {
+        CoreError::Installer(format!(
+            "version {} {} ({}) is not installed",
+            id, version, scope
+        ))
+    })?;
+
+    let all_versions = journal.list_versions(Some(id), Some(scope))?;
+    let shared_roots = PlatformRoots::resolve(scope, target_os, bases, id, sandbox_root)?;
+    let shim_dir = shared_roots.get(SafeRoot::Bin);
+
+    // Collect binary names from previously active version(s) that are no longer provided by target.
+    let target_bins: BTreeSet<&str> = target.bins.iter().map(String::as_str).collect();
+    for old in &all_versions {
+        if old.active && old.version != version {
+            for old_bin in &old.bins {
+                if !target_bins.contains(old_bin.as_str()) {
+                    remove_shim_file(shim_dir, old_bin, target_os)?;
+                }
+            }
+        }
+    }
+
+    let mut created_dirs = Vec::new();
+    let version_bin_dir = Path::new(&target.install_dir).join("bin");
+    for bin_name in &target.bins {
+        let safe_bin = validate_filename(bin_name)?;
+        let target_exe = version_bin_dir.join(&safe_bin);
+        write_version_shim(
+            shim_dir,
+            &safe_bin,
+            &target_exe,
+            target_os,
+            &mut created_dirs,
+        )?;
+    }
+
+    journal.set_active_version(id, version, scope)?;
+    journal
+        .get_version(id, version, scope)?
+        .ok_or_else(|| CoreError::Installer("activated version record vanished".to_owned()))
+}
+
+/// Uninstalls a single side-by-side version `(id, version, scope)` cleanly.
+///
+/// If the removed version was currently active, removes its shared shims and
+/// automatically switches active shims to the highest remaining installed SemVer version.
+pub fn uninstall_version<J: InstallJournal>(
+    id: &PackageId,
+    version: &str,
+    scope: InstallScope,
+    target_os: TargetOs,
+    bases: &PlatformEnvBases,
+    sandbox_root: Option<&Path>,
+    journal: &mut J,
+) -> Outcome<usize> {
+    let target = journal.get_version(id, version, scope)?.ok_or_else(|| {
+        CoreError::Installer(format!(
+            "version {} {} ({}) is not installed",
+            id, version, scope
+        ))
+    })?;
+
+    let artifacts = journal.get_version_artifacts(id, version, scope)?;
+    let mut removed = 0usize;
+    for art in artifacts.iter().rev() {
+        if revert_artifact(art)? {
+            removed += 1;
+        }
+    }
+
+    // Remove the empty version root directory (<installs>/<id>/<version>) if leftover.
+    let ver_dir = Path::new(&target.install_dir);
+    if ver_dir.exists() {
+        let _ = fs::remove_dir(ver_dir);
+    }
+
+    journal.remove_version(id, version, scope)?;
+
+    if target.active {
+        let shared_roots = PlatformRoots::resolve(scope, target_os, bases, id, sandbox_root)?;
+        let shim_dir = shared_roots.get(SafeRoot::Bin);
+        for bin_name in &target.bins {
+            remove_shim_file(shim_dir, bin_name, target_os)?;
+        }
+
+        let mut remaining = journal.list_versions(Some(id), Some(scope))?;
+        remaining.sort_by(|a, b| compare_versions(&b.version, &a.version));
+        if let Some(next_best) = remaining.first() {
+            let _ = activate_version(
+                id,
+                &next_best.version,
+                scope,
+                target_os,
+                bases,
+                sandbox_root,
+                journal,
+            )?;
+        }
+    }
+
+    Ok(removed)
+}
+
+fn write_version_shim(
+    shim_dir: &Path,
+    bin_name: &str,
+    target_exe: &Path,
+    target_os: TargetOs,
+    created_dirs: &mut Vec<PathBuf>,
+) -> Outcome<()> {
+    let target_str = target_exe.to_string_lossy();
+    if target_str.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(CoreError::Installer(
+            "versioned binary path contains control characters".to_owned(),
+        ));
+    }
+
+    if target_os == TargetOs::Windows {
+        let stem = bin_name
+            .strip_suffix(".exe")
+            .or_else(|| bin_name.strip_suffix(".EXE"))
+            .unwrap_or(bin_name);
+        let shim_name = validate_filename(&format!("{stem}.cmd"))?;
+        let shim_path = resolve_contained_file(shim_dir, Path::new(&shim_name), created_dirs)?;
+        let body = format!("@echo off\r\n\"{target_str}\" %*\r\n");
+        let _ = atomic_write_bytes(&shim_path, body.as_bytes(), false, true)?;
+    } else {
+        let shim_path = resolve_contained_file(shim_dir, Path::new(bin_name), created_dirs)?;
+        let escaped = target_str.replace('\'', "'\"'\"'");
+        let body = format!("#!/bin/sh\nexec '{escaped}' \"$@\"\n");
+        let _ = atomic_write_bytes(&shim_path, body.as_bytes(), true, true)?;
+    }
+    Ok(())
+}
+
+fn remove_shim_file(shim_dir: &Path, bin_name: &str, target_os: TargetOs) -> Outcome<()> {
+    let filename = if target_os == TargetOs::Windows {
+        let stem = bin_name
+            .strip_suffix(".exe")
+            .or_else(|| bin_name.strip_suffix(".EXE"))
+            .unwrap_or(bin_name);
+        validate_filename(&format!("{stem}.cmd"))?
+    } else {
+        validate_filename(bin_name)?
+    };
+    let path = shim_dir.join(filename);
+    verify_no_symlinks_path(Some(shim_dir), shim_dir)?;
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(CoreError::Installer(format!(
+                "refusing symlink shim removal at {}",
+                path.display()
+            )));
+        }
+        Ok(_) => {
+            ensure_removable_permissions(&path)?;
+            fs::remove_file(&path)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(CoreError::Io(e)),
+    }
+    Ok(())
+}
+
+fn compare_versions(a: &str, b: &str) -> Ordering {
+    match (Version::parse(a), Version::parse(b)) {
+        (Ok(va), Ok(vb)) => va.cmp(&vb),
+        _ => a.cmp(b),
+    }
+}

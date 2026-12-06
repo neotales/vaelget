@@ -1,8 +1,8 @@
 //! Integration tests for `vaelget-state` SQLite persistence.
 
 use tempfile::tempdir;
-use vaelget_core::{InstallScope, PackageId, PackageIdentity, ProviderId};
-use vaelget_state::{InstalledArtifact, InstalledPackage, Source, StateStore};
+use vaelget_core::{InstallJournal, InstallScope, PackageId, PackageIdentity, ProviderId};
+use vaelget_state::{InstalledArtifact, InstalledPackage, InstalledVersion, Source, StateStore};
 
 #[test]
 fn sources_pins_and_bundle_plans_roundtrip() {
@@ -119,7 +119,95 @@ fn migrates_v1_database_to_v2_without_losing_data() {
     assert_eq!(pins[0].name, "git");
     drop(store);
 
-    // Reopening migrated v2 database succeeds cleanly.
+    // Reopening migrated v3 database succeeds cleanly.
     let reopened = StateStore::open(&db).unwrap();
     assert_eq!(reopened.pins().unwrap().len(), 1);
+}
+
+#[test]
+fn side_by_side_versions_journal_roundtrip_and_activation() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("versions.sqlite");
+    let mut store = StateStore::open(&db).unwrap();
+    let id = PackageId::new("rg").unwrap();
+
+    let v1 = InstalledVersion {
+        id: id.as_str().into(),
+        version: "14.0.0".into(),
+        scope: InstallScope::User,
+        kind: "package".into(),
+        source: "local".into(),
+        manifest_sha256: "1".repeat(64),
+        install_dir: "/tmp/installs/rg/14.0.0".into(),
+        bins: vec!["rg".into()],
+        active: false,
+        installed_at: "1700000000".into(),
+    };
+    let v2 = InstalledVersion {
+        version: "14.1.0".into(),
+        manifest_sha256: "2".repeat(64),
+        install_dir: "/tmp/installs/rg/14.1.0".into(),
+        active: true,
+        ..v1.clone()
+    };
+
+    let arts = vec![InstalledArtifact {
+        seq: 1,
+        kind: "bin".into(),
+        path: "/tmp/installs/rg/14.0.0/bin/rg".into(),
+        sha256: Some("a".repeat(64)),
+        metadata_json: "{}".into(),
+    }];
+    store.record_version(&v1, &arts).unwrap();
+    store.record_version(&v2, &[]).unwrap();
+
+    let list = InstallJournal::list_versions(&store, Some(&id), Some(InstallScope::User)).unwrap();
+    assert_eq!(list.len(), 2);
+    assert!(
+        !store
+            .get_version(&id, "14.0.0", InstallScope::User)
+            .unwrap()
+            .unwrap()
+            .active
+    );
+    assert!(
+        store
+            .get_version(&id, "14.1.0", InstallScope::User)
+            .unwrap()
+            .unwrap()
+            .active
+    );
+
+    InstallJournal::set_active_version(&mut store, &id, "14.0.0", InstallScope::User).unwrap();
+    assert!(
+        store
+            .get_version(&id, "14.0.0", InstallScope::User)
+            .unwrap()
+            .unwrap()
+            .active
+    );
+    assert!(
+        !store
+            .get_version(&id, "14.1.0", InstallScope::User)
+            .unwrap()
+            .unwrap()
+            .active
+    );
+    assert_eq!(
+        store
+            .get_version_artifacts(&id, "14.0.0", InstallScope::User)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    store
+        .remove_version(&id, "14.0.0", InstallScope::User)
+        .unwrap();
+    assert!(
+        store
+            .get_version(&id, "14.0.0", InstallScope::User)
+            .unwrap()
+            .is_none()
+    );
 }

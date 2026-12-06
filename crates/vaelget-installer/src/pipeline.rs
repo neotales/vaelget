@@ -14,12 +14,13 @@ use serde::{Deserialize, Serialize};
 use tempfile::tempdir;
 use vaelget_config::PlatformRoots;
 use vaelget_core::{
-    Checksum, CoreError, InstallJournal, InstallScope, Outcome, TargetTriple, sha256_hex,
-    validate_relative_path,
+    Checksum, CoreError, InstallJournal, InstallScope, Outcome, PackageId, TargetTriple,
+    sha256_hex, validate_filename, validate_relative_path,
 };
 use vaelget_manifest::{
-    InstallAction, InstallPlan, ManifestFormat, PackageKind, VaelManifest,
-    compile_declarative_actions, validate_action_with_demands,
+    BinEntry, InstallAction, InstallPlan, InstallSpec, ManifestDemands, ManifestFormat,
+    PackageKind, PackageMetadata, VaelManifest, compile_declarative_actions_for_target,
+    validate_action_with_demands,
 };
 #[cfg(feature = "script")]
 use vaelget_script::{ScriptContext, ScriptOptions, run_install_script_with_demands};
@@ -60,6 +61,20 @@ pub enum PackageSource<'a> {
     },
 }
 
+/// Standalone executable specification for [`prepare_binary`], [`install_binary`],
+/// and [`crate::install_binary_side_by_side`].
+#[derive(Clone, Debug)]
+pub struct BinaryInstall<'a> {
+    /// Path to the executable binary file on disk.
+    pub path: &'a Path,
+    /// Validated package identifier.
+    pub id: PackageId,
+    /// SemVer package version string.
+    pub version: &'a str,
+    /// Optional target filename inside `SafeRoot::Bin` (defaults to `path` filename).
+    pub bin_name: Option<&'a str>,
+}
+
 /// Options controlling package preparation and compilation into an [`InstallPlan`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PrepareOptions {
@@ -71,6 +86,10 @@ pub struct PrepareOptions {
     pub allow_file_urls: bool,
     /// Optional SHA-256 hex verification digest (for `.vpkg` or standalone manifest inputs).
     pub expected_sha256: Option<String>,
+    /// Refuse manifests or `.vpkg` archives that declare an install/uninstall script.
+    pub deny_scripts: bool,
+    /// Refuse manifests that declare OS background services / scheduled tasks.
+    pub deny_services: bool,
 }
 
 impl Default for PrepareOptions {
@@ -80,6 +99,8 @@ impl Default for PrepareOptions {
             target: TargetTriple::current(),
             allow_file_urls: false,
             expected_sha256: None,
+            deny_scripts: false,
+            deny_services: false,
         }
     }
 }
@@ -221,6 +242,107 @@ pub fn plan_package(
     prepare_package(source, staging.path(), options)
 }
 
+/// Compiles a standalone single binary file directly into a [`CompiledPackage`] without
+/// requiring a manifest file or `.vpkg` container, staging it under `staging_dir`.
+pub fn prepare_binary(
+    bin: &BinaryInstall<'_>,
+    staging_dir: &Path,
+    options: &PrepareOptions,
+) -> Outcome<CompiledPackage> {
+    let meta = fs::symlink_metadata(bin.path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CoreError::Installer(format!(
+            "binary source {} must be a real regular file",
+            bin.path.display()
+        )));
+    }
+    let resolved_name = match bin.bin_name {
+        Some(n) => validate_filename(n)?,
+        None => {
+            let base = bin
+                .path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| CoreError::Installer("invalid binary filename".to_owned()))?;
+            validate_filename(base)?
+        }
+    };
+
+    fs::create_dir_all(staging_dir)?;
+    let bytes = fs::read(bin.path)?;
+    let bin_sha = sha256_hex(&bytes);
+    fs::write(staging_dir.join(&resolved_name), &bytes)?;
+
+    let pkg_name = bin.id.as_str().to_owned();
+    let manifest = VaelManifest {
+        schema_version: 1,
+        package: PackageMetadata {
+            id: bin.id.clone(),
+            name: pkg_name,
+            version: bin.version.to_owned(),
+            kind: PackageKind::Package,
+            description: None,
+            homepage: None,
+            license: None,
+            authors: Vec::new(),
+            tags: Vec::new(),
+        },
+        demands: ManifestDemands::default(),
+        dependencies: Vec::new(),
+        targets: Vec::new(),
+        sources: Vec::new(),
+        install: InstallSpec {
+            bin: Some(BinEntry::Path(resolved_name)),
+            ..Default::default()
+        },
+    };
+    manifest.validate()?;
+    let actions = compile_actions(
+        &manifest,
+        None,
+        &BTreeMap::new(),
+        &[],
+        options.scope,
+        &options.target,
+    )?;
+
+    Ok(CompiledPackage {
+        plan: InstallPlan {
+            package_id: bin.id.clone(),
+            version: bin.version.to_owned(),
+            target: options.target.clone(),
+            scope: options.scope,
+            demands: ManifestDemands::default(),
+            actions,
+        },
+        manifest,
+        source_label: format!("bin:{}", bin.path.display()),
+        manifest_sha256: bin_sha,
+    })
+}
+
+/// Installs a standalone binary file transactionally against `roots` and `journal`.
+pub fn install_binary<J: InstallJournal>(
+    bin: &BinaryInstall<'_>,
+    roots: &PlatformRoots,
+    journal: &mut J,
+    options: &PrepareOptions,
+    force_overwrite: bool,
+    sandboxed: bool,
+) -> Outcome<(CompiledPackage, InstallReport)> {
+    let staging = tempdir()?;
+    let compiled = prepare_binary(bin, staging.path(), options)?;
+    let install_opts = compiled.install_options(force_overwrite, sandboxed);
+    let report = execute_plan(
+        &compiled.plan,
+        staging.path(),
+        roots,
+        journal,
+        &install_opts,
+    )?;
+    Ok((compiled, report))
+}
+
 /// Prepares `source` into an ephemeral staging directory and executes it transactionally
 /// against `roots` and `journal`.
 pub fn install_package<J: InstallJournal>(
@@ -244,6 +366,27 @@ pub fn install_package<J: InstallJournal>(
     Ok((compiled, report))
 }
 
+fn enforce_prepare_policy(manifest: &VaelManifest, options: &PrepareOptions) -> Outcome<()> {
+    if options.deny_scripts
+        && (manifest.demands.script
+            || manifest.install.script.is_some()
+            || manifest.install.uninstall_script.is_some())
+    {
+        return Err(CoreError::Installer(
+            "manifest declares an install/uninstall script, which is blocked by --deny-scripts"
+                .to_owned(),
+        ));
+    }
+    if options.deny_services && (manifest.demands.services || !manifest.install.services.is_empty())
+    {
+        return Err(CoreError::Installer(
+            "manifest declares OS service/scheduler entries, which are blocked by --deny-services"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(feature = "vpkg")]
 fn compile_unpacked_vpkg(
     unpacked: vaelget_vpkg::UnpackedVpkg,
@@ -251,6 +394,7 @@ fn compile_unpacked_vpkg(
     options: &PrepareOptions,
     source_label: String,
 ) -> Outcome<CompiledPackage> {
+    enforce_prepare_policy(&unpacked.manifest, options)?;
     match unpacked.manifest.package.kind {
         PackageKind::Meta => {
             return Err(CoreError::Manifest(
@@ -299,6 +443,7 @@ fn compile_from_manifest(
     staging_dir: &Path,
     options: &PrepareOptions,
 ) -> Outcome<CompiledPackage> {
+    enforce_prepare_policy(&manifest, options)?;
     let mut staging_files = Vec::new();
     match manifest.package.kind {
         PackageKind::Meta => {
@@ -430,7 +575,7 @@ pub fn compile_actions(
     vars.insert("scope".to_owned(), scope.as_str().to_owned());
 
     #[cfg_attr(not(feature = "script"), allow(unused_mut))]
-    let mut actions = compile_declarative_actions(&manifest.install, &vars)?;
+    let mut actions = compile_declarative_actions_for_target(&manifest.install, target, &vars)?;
 
     if let Some((script_rel, script_bytes)) = install_script {
         #[cfg(feature = "script")]

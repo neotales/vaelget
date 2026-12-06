@@ -218,6 +218,7 @@ export function install(vg) {
         }],
         services: true,
         win_registry: vec![r"Software\NeoTales\Hello".into()],
+        ..Default::default()
     };
 
     let out = run_install_script_with_demands(

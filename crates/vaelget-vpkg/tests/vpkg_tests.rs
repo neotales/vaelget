@@ -5,9 +5,10 @@ use std::fs;
 use std::io::Cursor;
 
 use tempfile::tempdir;
+use vaelget_core::PackageId;
 use vaelget_manifest::{ManifestFormat, VaelManifest};
 use vaelget_vpkg::{
-    VpkgBuilder, inspect, inspect_bytes, inspect_reader, pack, verify_and_extract,
+    VpkgBuilder, inspect, inspect_bytes, inspect_reader, pack, pack_binary, verify_and_extract,
     verify_and_extract_bytes, verify_and_extract_reader,
 };
 
@@ -243,4 +244,27 @@ package = "ext-tool"
     let meta_parsed = meta_info.manifest;
     let mut meta_builder = VpkgBuilder::new(meta_parsed).unwrap();
     assert!(meta_builder.add_script("install.js", b"".to_vec()).is_err());
+}
+
+#[test]
+fn packs_single_binary_without_manifest_file() {
+    let tmp = tempdir().unwrap();
+    let bin_file = tmp.path().join("mycli");
+    fs::write(&bin_file, b"#!/bin/sh\necho mycli\n").unwrap();
+
+    let out_vpkg = tmp.path().join("mycli.vpkg");
+    let meta = pack_binary(
+        &bin_file,
+        PackageId::new("mycli").unwrap(),
+        "0.3.0",
+        None,
+        &out_vpkg,
+    )
+    .unwrap();
+    assert_eq!(meta.file_count, 1);
+
+    let info = inspect(&out_vpkg).unwrap();
+    assert_eq!(info.manifest.package.id.as_str(), "mycli");
+    assert_eq!(info.manifest.package.version, "0.3.0");
+    assert!(info.manifest.install.bin.is_some());
 }

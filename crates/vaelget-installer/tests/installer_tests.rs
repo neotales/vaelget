@@ -14,12 +14,14 @@ use vaelget_core::{
 };
 use vaelget_installer::download::fetch_and_extract_external;
 use vaelget_installer::{
-    InstallOptions, PackageSource, PrepareOptions, execute_plan, install_package, plan_package,
-    uninstall_package, verify_package,
+    BinaryInstall, InstallOptions, PackageSource, PrepareOptions, activate_version, execute_plan,
+    install_binary, install_binary_side_by_side, install_package, install_side_by_side,
+    plan_package, uninstall_package, uninstall_version, verify_package,
 };
 use vaelget_manifest::{
-    ArchiveFormat, ExternalSource, FolderDemand, InstallAction, InstallPlan, ManifestDemands,
-    PermissionPreset, RegistryHive, RegistryValueData, ServiceSpec, ServiceTrigger,
+    ArchiveFormat, CompletionShell, ExternalSource, FolderDemand, InstallAction, InstallPlan,
+    ManifestDemands, PermissionPreset, RegistryHive, RegistryValueData, ServiceSpec,
+    ServiceTrigger,
 };
 use vaelget_state::StateStore;
 
@@ -210,6 +212,7 @@ fn nested_archive_tmp_chaining_permissions_services_and_registry_reverse_cleanly
         }],
         services: true,
         win_registry: vec![r"Software\NeoTales\Advanced".into()],
+        ..Default::default()
     };
 
     // Test on Linux (systemd .service + .timer) and Windows (registry + Task Scheduler XML)
@@ -275,6 +278,8 @@ fn nested_archive_tmp_chaining_permissions_services_and_registry_reverse_cleanly
                 trigger: ServiceTrigger::Interval { seconds: 300 },
                 enable: true,
                 start_now: false,
+                os: None,
+                arch: None,
             }),
         ],
     };
@@ -393,6 +398,8 @@ fn nested_archive_tmp_chaining_permissions_services_and_registry_reverse_cleanly
                 },
                 enable: true,
                 start_now: false,
+                os: None,
+                arch: None,
             }),
         ],
     };
@@ -570,6 +577,7 @@ src = "bin/hi"
         target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
         allow_file_urls: false,
         expected_sha256: None,
+        ..Default::default()
     };
 
     let planned = plan_package(PackageSource::ManifestFile(&manifest_path), &opts).unwrap();
@@ -649,6 +657,7 @@ src = "bin/hearth-tool"
         target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
         allow_file_urls: false,
         expected_sha256: Some(emb_meta.sha256.clone()),
+        ..Default::default()
     };
 
     let mut journal = MemoryJournal::new();
@@ -724,6 +733,7 @@ src = "bin/tool"
         target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
         allow_file_urls: true,
         expected_sha256: Some(ext_meta.sha256),
+        ..Default::default()
     };
 
     let (ext_compiled, ext_report) = install_package(
@@ -752,4 +762,386 @@ src = "bin/tool"
     );
     uninstall_package(&ext_id, InstallScope::User, &mut journal).unwrap();
     assert!(!ext_roots.get(SafeRoot::Bin).join("tool").exists());
+}
+
+#[test]
+fn side_by_side_multi_version_installs_switch_shims_and_uninstall_cleanly() {
+    let tmp = tempdir().unwrap();
+    let sandbox = tmp.path().join("sbs-sandbox");
+    let bases = PlatformEnvBases::default();
+
+    let bin_v1 = tmp.path().join("mytool-v1");
+    let bin_v2 = tmp.path().join("mytool-v2");
+    fs::write(&bin_v1, b"#!/bin/sh\necho 1.0.0\n").unwrap();
+    fs::write(&bin_v2, b"#!/bin/sh\necho 2.0.0\n").unwrap();
+
+    let pkg_id = PackageId::new("mytool").unwrap();
+    let opts = PrepareOptions {
+        scope: InstallScope::User,
+        target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
+        ..Default::default()
+    };
+    let mut journal = MemoryJournal::new();
+
+    let r1 = install_binary_side_by_side(
+        &BinaryInstall {
+            path: &bin_v1,
+            id: pkg_id.clone(),
+            version: "1.0.0",
+            bin_name: Some("mytool"),
+        },
+        &bases,
+        Some(&sandbox),
+        &mut journal,
+        &opts,
+        true,
+        false,
+    )
+    .unwrap();
+    assert!(r1.version.active);
+    let shim_path = sandbox.join("user/bin/mytool");
+    assert!(
+        fs::read_to_string(&shim_path)
+            .unwrap()
+            .contains("mytool/1.0.0/bin/mytool")
+    );
+
+    // Install v2 side-by-side and activate it; v1 remains untouched on disk.
+    let r2 = install_binary_side_by_side(
+        &BinaryInstall {
+            path: &bin_v2,
+            id: pkg_id.clone(),
+            version: "2.0.0",
+            bin_name: Some("mytool"),
+        },
+        &bases,
+        Some(&sandbox),
+        &mut journal,
+        &opts,
+        true,
+        false,
+    )
+    .unwrap();
+    assert!(r2.version.active);
+    assert!(
+        sandbox
+            .join("user/installs/mytool/1.0.0/bin/mytool")
+            .is_file()
+    );
+    assert!(
+        sandbox
+            .join("user/installs/mytool/2.0.0/bin/mytool")
+            .is_file()
+    );
+    assert!(
+        fs::read_to_string(&shim_path)
+            .unwrap()
+            .contains("mytool/2.0.0/bin/mytool")
+    );
+
+    // Switch back to 1.0.0 cleanly via activate_version.
+    let active = activate_version(
+        &pkg_id,
+        "1.0.0",
+        InstallScope::User,
+        TargetOs::Linux,
+        &bases,
+        Some(&sandbox),
+        &mut journal,
+    )
+    .unwrap();
+    assert!(active.active);
+    assert!(
+        fs::read_to_string(&shim_path)
+            .unwrap()
+            .contains("mytool/1.0.0/bin/mytool")
+    );
+
+    // Uninstalling active 1.0.0 automatically falls back to 2.0.0.
+    uninstall_version(
+        &pkg_id,
+        "1.0.0",
+        InstallScope::User,
+        TargetOs::Linux,
+        &bases,
+        Some(&sandbox),
+        &mut journal,
+    )
+    .unwrap();
+    assert!(
+        !sandbox
+            .join("user/installs/mytool/1.0.0/bin/mytool")
+            .exists()
+    );
+    assert!(
+        fs::read_to_string(&shim_path)
+            .unwrap()
+            .contains("mytool/2.0.0/bin/mytool")
+    );
+
+    // Uninstalling final 2.0.0 removes shim cleanly.
+    uninstall_version(
+        &pkg_id,
+        "2.0.0",
+        InstallScope::User,
+        TargetOs::Linux,
+        &bases,
+        Some(&sandbox),
+        &mut journal,
+    )
+    .unwrap();
+    assert!(!shim_path.exists());
+    assert!(
+        journal
+            .list_versions(Some(&pkg_id), Some(InstallScope::User))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn installs_completions_man_env_extended_schedulers_and_machine_scope() {
+    let tmp = tempdir().unwrap();
+    let staging = tmp.path().join("staging");
+    let sandbox = tmp.path().join("sandbox");
+    let db_path = tmp.path().join("state.sqlite");
+
+    fs::create_dir_all(staging.join("bin")).unwrap();
+    fs::create_dir_all(staging.join("comp")).unwrap();
+    fs::create_dir_all(staging.join("man")).unwrap();
+    fs::write(staging.join("bin/daemon.exe"), b"MZ-STUB").unwrap();
+    fs::write(staging.join("bin/daemon"), b"#!/bin/sh\necho ok\n").unwrap();
+    fs::write(staging.join("comp/_daemon"), b"#compdef daemon\n").unwrap();
+    fs::write(staging.join("man/daemon.1"), b".TH DAEMON 1\n").unwrap();
+
+    let pkg_id = PackageId::new("cross-svc").unwrap();
+    let mut store = StateStore::open(&db_path).unwrap();
+
+    let demands = ManifestDemands {
+        services: true,
+        env: true,
+        machine: true,
+        ..Default::default()
+    };
+
+    let plan = InstallPlan {
+        package_id: pkg_id.clone(),
+        version: "1.0.0".into(),
+        target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
+        scope: InstallScope::Global,
+        demands: demands.clone(),
+        actions: vec![
+            InstallAction::InstallBin {
+                src: "bin/daemon".into(),
+                name: None,
+            },
+            InstallAction::InstallCompletion {
+                src: "comp/_daemon".into(),
+                shell: CompletionShell::Zsh,
+                name: None,
+            },
+            InstallAction::InstallManPage {
+                src: "man/daemon.1".into(),
+                section: 1,
+                name: None,
+            },
+            InstallAction::SetEnv {
+                key: "CROSS_SVC_MODE".into(),
+                value: "machine'quoted".into(),
+            },
+            InstallAction::AddToPath {
+                root: SafeRoot::Bin,
+                rel_path: None,
+            },
+            InstallAction::InstallService(ServiceSpec {
+                name: "weekly-job".into(),
+                description: "Weekly Job".into(),
+                exec: "daemon".into(),
+                args: vec![],
+                working_dir: None,
+                env: BTreeMap::new(),
+                trigger: ServiceTrigger::Weekly {
+                    weekday: 3,
+                    hour: 4,
+                    minute: 30,
+                },
+                enable: true,
+                start_now: false,
+                os: None,
+                arch: None,
+            }),
+            InstallAction::InstallService(ServiceSpec {
+                name: "boot-job".into(),
+                description: "Boot Job".into(),
+                exec: "daemon".into(),
+                args: vec![],
+                working_dir: None,
+                env: BTreeMap::new(),
+                trigger: ServiceTrigger::OnBoot,
+                enable: true,
+                start_now: false,
+                os: None,
+                arch: None,
+            }),
+        ],
+    };
+
+    // demands.machine rejects User scope!
+    let user_roots = PlatformRoots::resolve(
+        InstallScope::User,
+        TargetOs::Linux,
+        &PlatformEnvBases::default(),
+        &pkg_id,
+        Some(&sandbox),
+    )
+    .unwrap();
+    assert!(
+        execute_plan(
+            &plan,
+            &staging,
+            &user_roots,
+            &mut store,
+            &InstallOptions {
+                scope: InstallScope::User,
+                target_os: TargetOs::Linux,
+                package_kind: "package".into(),
+                source_label: "test".into(),
+                manifest_sha256: "4".repeat(64),
+                force_overwrite: false,
+                sandboxed: true,
+                demands: demands.clone(),
+            },
+        )
+        .is_err()
+    );
+
+    // Machine (Global) scope succeeds cleanly!
+    let machine_roots = PlatformRoots::resolve(
+        InstallScope::Global,
+        TargetOs::Linux,
+        &PlatformEnvBases::default(),
+        &pkg_id,
+        Some(&sandbox),
+    )
+    .unwrap();
+    execute_plan(
+        &plan,
+        &staging,
+        &machine_roots,
+        &mut store,
+        &InstallOptions {
+            scope: InstallScope::Global,
+            target_os: TargetOs::Linux,
+            package_kind: "package".into(),
+            source_label: "test".into(),
+            manifest_sha256: "4".repeat(64),
+            force_overwrite: false,
+            sandboxed: true,
+            demands: demands.clone(),
+        },
+    )
+    .unwrap();
+
+    assert!(
+        machine_roots
+            .get(SafeRoot::Completions)
+            .join("zsh/_daemon")
+            .is_file()
+    );
+    assert!(
+        machine_roots
+            .get(SafeRoot::Man)
+            .join("man1/daemon.1")
+            .is_file()
+    );
+    let env_text = fs::read_to_string(
+        machine_roots
+            .get(SafeRoot::Env)
+            .join("vaelget-cross-svc.sh"),
+    )
+    .unwrap();
+    assert!(env_text.contains("export CROSS_SVC_MODE='machine'\"'\"'quoted'"));
+    let timer_text = fs::read_to_string(
+        machine_roots
+            .get(SafeRoot::Services)
+            .join("vaelget-cross-svc-weekly-job.timer"),
+    )
+    .unwrap();
+    assert!(timer_text.contains("OnCalendar=Wed *-*-* 04:30:00"));
+    let boot_svc_text = fs::read_to_string(
+        machine_roots
+            .get(SafeRoot::Services)
+            .join("vaelget-cross-svc-boot-job.service"),
+    )
+    .unwrap();
+    assert!(boot_svc_text.contains("WantedBy=multi-user.target"));
+
+    assert!(
+        verify_package(&pkg_id, InstallScope::Global, &store)
+            .unwrap()
+            .is_ok()
+    );
+    uninstall_package(&pkg_id, InstallScope::Global, &mut store).unwrap();
+    assert!(
+        !machine_roots
+            .get(SafeRoot::Env)
+            .join("vaelget-cross-svc.sh")
+            .exists()
+    );
+
+    // Test single-binary direct install + Windows .exe / Task Scheduler UTF-8 Weekly XML.
+    let bare_bin = tmp.path().join("simple");
+    fs::write(&bare_bin, b"#!/bin/sh\necho simple\n").unwrap();
+    let simple_id = PackageId::new("simple").unwrap();
+    let simple_roots = PlatformRoots::resolve(
+        InstallScope::User,
+        TargetOs::Windows,
+        &PlatformEnvBases::default(),
+        &simple_id,
+        Some(&sandbox),
+    )
+    .unwrap();
+    let mut mem = MemoryJournal::new();
+    let win_opts = PrepareOptions {
+        scope: InstallScope::User,
+        target: TargetTriple::new(TargetOs::Windows, TargetArch::X86_64, None).unwrap(),
+        ..Default::default()
+    };
+    install_binary(
+        &BinaryInstall {
+            path: &bare_bin,
+            id: simple_id,
+            version: "0.1.0",
+            bin_name: None,
+        },
+        &simple_roots,
+        &mut mem,
+        &win_opts,
+        false,
+        true,
+    )
+    .unwrap();
+    assert!(simple_roots.get(SafeRoot::Bin).join("simple").is_file());
+    assert!(simple_roots.get(SafeRoot::Bin).join("simple.cmd").is_file());
+
+    // Side-by-side manifest install using MemoryJournal with existing API.
+    let sbs_manifest_dir = tmp.path().join("sbs-manifest");
+    fs::create_dir_all(sbs_manifest_dir.join("files/bin")).unwrap();
+    fs::write(sbs_manifest_dir.join("files/bin/hello"), b"hi").unwrap();
+    fs::write(
+        sbs_manifest_dir.join("vpkg.toml"),
+        "[package]\nid = \"sbs-pkg\"\nversion = \"1.2.3\"\n[install]\nbin = \"bin/hello\"\n",
+    )
+    .unwrap();
+    let sbs_rep = install_side_by_side(
+        PackageSource::ManifestFile(&sbs_manifest_dir.join("vpkg.toml")),
+        &PlatformEnvBases::default(),
+        Some(&sandbox),
+        &mut mem,
+        &PrepareOptions::default(),
+        true,
+        false,
+    )
+    .unwrap();
+    assert_eq!(sbs_rep.version.bins, vec!["hello"]);
 }

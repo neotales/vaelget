@@ -10,6 +10,7 @@ pub mod pipeline;
 pub mod registry;
 pub mod safety;
 pub mod service;
+pub mod side_by_side;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -20,16 +21,21 @@ use tempfile::TempDir;
 use vaelget_config::PlatformRoots;
 use vaelget_core::{
     Checksum, CoreError, InstallScope, Outcome, PackageId, SafeRoot, SourceRef, TargetOs,
-    validate_extension, validate_filename, validate_relative_path,
+    validate_env_key, validate_extension, validate_filename, validate_relative_path,
 };
 pub use vaelget_core::{
-    InstallJournal, InstalledArtifact, InstalledPackage, MemoryJournal, now_epoch_string,
+    InstallJournal, InstalledArtifact, InstalledPackage, InstalledVersion, MemoryJournal,
+    now_epoch_string,
 };
 use vaelget_manifest::{InstallAction, InstallPlan, ManifestDemands, validate_action_with_demands};
 
 pub use crate::pipeline::{
-    CompiledPackage, PackageSource, PrepareOptions, compile_actions, install_package, plan_package,
-    prepare_package,
+    BinaryInstall, CompiledPackage, PackageSource, PrepareOptions, compile_actions, install_binary,
+    install_package, plan_package, prepare_binary, prepare_package,
+};
+pub use crate::side_by_side::{
+    SideBySideInstallReport, activate_version, commit_compiled_side_by_side,
+    install_binary_side_by_side, install_side_by_side, uninstall_version,
 };
 
 use crate::archive::{
@@ -203,6 +209,43 @@ pub fn execute_plan<J: InstallJournal>(
     store: &mut J,
     opts: &InstallOptions,
 ) -> Outcome<InstallReport> {
+    let existing = if opts.force_overwrite {
+        store.get_artifacts(&plan.package_id, opts.scope)?
+    } else {
+        Vec::new()
+    };
+
+    execute_plan_with_commit(plan, staging_dir, roots, opts, &existing, |artifacts| {
+        let pkg_record = InstalledPackage {
+            id: plan.package_id.as_str().to_owned(),
+            scope: opts.scope,
+            version: plan.version.clone(),
+            kind: opts.package_kind.clone(),
+            source: opts.source_label.clone(),
+            manifest_sha256: opts.manifest_sha256.clone(),
+            installed_at: now_epoch_string(),
+        };
+        store.record_install(&pkg_record, artifacts)
+    })
+}
+
+pub(crate) fn execute_plan_with_commit<F>(
+    plan: &InstallPlan,
+    staging_dir: &Path,
+    roots: &PlatformRoots,
+    opts: &InstallOptions,
+    existing_artifacts: &[InstalledArtifact],
+    commit: F,
+) -> Outcome<InstallReport>
+where
+    F: FnOnce(&[InstalledArtifact]) -> Outcome<()>,
+{
+    if opts.demands.machine && opts.scope != InstallScope::Global {
+        return Err(CoreError::Installer(
+            "package demands machine (global) scope; rerun with `--scope machine`".to_owned(),
+        ));
+    }
+
     for action in &plan.actions {
         validate_action_with_demands(action, opts.scope, &opts.demands)?;
     }
@@ -228,12 +271,8 @@ pub fn execute_plan<J: InstallJournal>(
 
     // Seed owned_paths with any pre-existing artifacts of this package if upgrading with --force.
     let mut journal = PendingJournal::new();
-    if opts.force_overwrite
-        && let Ok(existing_arts) = store.get_artifacts(&plan.package_id, opts.scope)
-    {
-        for a in existing_arts {
-            journal.owned_paths.insert(PathBuf::from(a.path));
-        }
+    for a in existing_artifacts {
+        journal.owned_paths.insert(PathBuf::from(&a.path));
     }
 
     let result = apply_actions(
@@ -249,24 +288,14 @@ pub fn execute_plan<J: InstallJournal>(
         return Err(err);
     }
 
-    let pkg_record = InstalledPackage {
-        id: plan.package_id.as_str().to_owned(),
-        scope: opts.scope,
-        version: plan.version.clone(),
-        kind: opts.package_kind.clone(),
-        source: opts.source_label.clone(),
-        manifest_sha256: opts.manifest_sha256.clone(),
-        installed_at: now_epoch_string(),
-    };
-
-    if let Err(err) = store.record_install(&pkg_record, &journal.artifacts) {
+    if let Err(err) = commit(&journal.artifacts) {
         journal.rollback();
         return Err(err);
     }
 
     Ok(InstallReport {
-        package_id: pkg_record.id,
-        version: pkg_record.version,
+        package_id: plan.package_id.as_str().to_owned(),
+        version: plan.version.clone(),
         artifacts: journal.artifacts,
     })
 }
@@ -280,6 +309,7 @@ fn apply_actions(
     journal: &mut PendingJournal,
 ) -> Outcome<()> {
     let mut extract_budget = ExtractionBudget::default();
+    let mut env_lines: Vec<String> = Vec::new();
 
     for action in &plan.actions {
         match action {
@@ -400,12 +430,25 @@ fn apply_actions(
                 }
             }
             InstallAction::InstallBin { src, name } => {
-                let bytes = read_source_file(staging_dir, tmp_dir, src)?;
-                let parsed = SourceRef::parse(src)?;
+                let (effective_src, bytes) = match read_source_file(staging_dir, tmp_dir, src) {
+                    Ok(b) => (src.clone(), b),
+                    Err(err)
+                        if opts.target_os == TargetOs::Windows
+                            && !src.to_ascii_lowercase().ends_with(".exe") =>
+                    {
+                        let exe_src = format!("{src}.exe");
+                        match read_source_file(staging_dir, tmp_dir, &exe_src) {
+                            Ok(b) => (exe_src, b),
+                            Err(_) => return Err(err),
+                        }
+                    }
+                    Err(err) => return Err(err),
+                };
+                let parsed = SourceRef::parse(&effective_src)?;
                 let fallback_src = match parsed {
                     SourceRef::Staging(p) | SourceRef::Tmp(p) => p,
                 };
-                let bin_name = match name {
+                let mut bin_name = match name {
                     Some(n) => validate_filename(n)?,
                     None => {
                         let base = fallback_src
@@ -417,6 +460,12 @@ fn apply_actions(
                         validate_filename(base)?
                     }
                 };
+                if opts.target_os == TargetOs::Windows
+                    && effective_src.to_ascii_lowercase().ends_with(".exe")
+                    && !bin_name.to_ascii_lowercase().ends_with(".exe")
+                {
+                    bin_name = validate_filename(&format!("{bin_name}.exe"))?;
+                }
                 let abs_dest = resolve_contained_file(
                     roots.get(SafeRoot::Bin),
                     Path::new(&bin_name),
@@ -744,9 +793,138 @@ fn apply_actions(
                     v_meta,
                 );
             }
+            InstallAction::InstallCompletion { src, shell, name } => {
+                let bytes = read_source_file(staging_dir, tmp_dir, src)?;
+                let parsed = SourceRef::parse(src)?;
+                let fallback_src = match parsed {
+                    SourceRef::Staging(p) | SourceRef::Tmp(p) => p,
+                };
+                let comp_name = match name {
+                    Some(n) => validate_filename(n)?,
+                    None => {
+                        let base = fallback_src
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .ok_or_else(|| {
+                                CoreError::Installer("invalid completion basename".into())
+                            })?;
+                        validate_filename(base)?
+                    }
+                };
+                let rel = PathBuf::from(shell.as_str()).join(comp_name);
+                let abs_dest = resolve_contained_file(
+                    roots.get(SafeRoot::Completions),
+                    &rel,
+                    &mut journal.created_dirs,
+                )?;
+                let (sha, backup) =
+                    atomic_write_bytes(&abs_dest, &bytes, false, opts.force_overwrite)?;
+                let meta = serde_json::json!({ "shell": shell.as_str() }).to_string();
+                journal.record_file("completion", abs_dest, sha, &meta, backup);
+            }
+            InstallAction::InstallManPage { src, section, name } => {
+                if opts.target_os == TargetOs::Windows {
+                    continue;
+                }
+                let bytes = read_source_file(staging_dir, tmp_dir, src)?;
+                let parsed = SourceRef::parse(src)?;
+                let fallback_src = match parsed {
+                    SourceRef::Staging(p) | SourceRef::Tmp(p) => p,
+                };
+                let man_name = match name {
+                    Some(n) => validate_filename(n)?,
+                    None => {
+                        let base = fallback_src
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .ok_or_else(|| {
+                                CoreError::Installer("invalid man page basename".into())
+                            })?;
+                        validate_filename(base)?
+                    }
+                };
+                let rel = PathBuf::from(format!("man{section}")).join(man_name);
+                let abs_dest = resolve_contained_file(
+                    roots.get(SafeRoot::Man),
+                    &rel,
+                    &mut journal.created_dirs,
+                )?;
+                let (sha, backup) =
+                    atomic_write_bytes(&abs_dest, &bytes, false, opts.force_overwrite)?;
+                let meta = serde_json::json!({ "section": section }).to_string();
+                journal.record_file("man", abs_dest, sha, &meta, backup);
+            }
+            InstallAction::SetEnv { key, value } => {
+                validate_env_key(key)?;
+                if opts.target_os == TargetOs::Windows {
+                    env_lines.push(format!("$env:{key} = '{}'", escape_ps_single(value)));
+                } else {
+                    env_lines.push(format!("export {key}='{}'", escape_posix_single(value)));
+                }
+            }
+            InstallAction::AddToPath { root, rel_path } => {
+                let mut dir = roots.get(*root).to_path_buf();
+                if let Some(rel) = rel_path {
+                    dir = dir.join(validate_relative_path(rel)?);
+                }
+                let raw_dir = dir.to_string_lossy();
+                if raw_dir.chars().any(|c| c == '\0' || c.is_control()) {
+                    return Err(CoreError::Installer(
+                        "PATH entry contains control characters".to_owned(),
+                    ));
+                }
+                if opts.target_os == TargetOs::Windows {
+                    env_lines.push(format!(
+                        "$env:PATH = '{};' + $env:PATH",
+                        escape_ps_single(&raw_dir)
+                    ));
+                } else {
+                    env_lines.push(format!(
+                        "export PATH='{}':\"$PATH\"",
+                        escape_posix_single(&raw_dir)
+                    ));
+                }
+            }
         }
     }
+
+    if !env_lines.is_empty() {
+        let ext = if opts.target_os == TargetOs::Windows {
+            "ps1"
+        } else {
+            "sh"
+        };
+        let header = if opts.target_os == TargetOs::Windows {
+            "# Managed by vaelget; do not edit manually.\r\n"
+        } else {
+            "# Managed by vaelget; do not edit manually.\n"
+        };
+        let sep = if opts.target_os == TargetOs::Windows {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let body = format!("{header}{}{sep}", env_lines.join(sep));
+        let filename = format!("vaelget-{}.{ext}", plan.package_id.as_str());
+        let env_path = resolve_contained_file(
+            roots.get(SafeRoot::Env),
+            Path::new(&filename),
+            &mut journal.created_dirs,
+        )?;
+        let (sha, backup) =
+            atomic_write_bytes(&env_path, body.as_bytes(), false, opts.force_overwrite)?;
+        journal.record_file("env", env_path, sha, "{}", backup);
+    }
+
     Ok(())
+}
+
+fn escape_posix_single(s: &str) -> String {
+    s.replace('\'', "'\"'\"'")
+}
+
+fn escape_ps_single(s: &str) -> String {
+    s.replace('\'', "''")
 }
 
 /// Verifies every file artifact recorded for `(id, scope)` against its stored SHA-256 digest.
@@ -819,7 +997,7 @@ pub fn uninstall_package<J: InstallJournal>(
     Ok(removed)
 }
 
-fn revert_artifact(art: &InstalledArtifact) -> Outcome<bool> {
+pub(crate) fn revert_artifact(art: &InstalledArtifact) -> Outcome<bool> {
     match art.kind.as_str() {
         "service_unit" => {
             let rec: ServiceUnitRecord = serde_json::from_str(&art.metadata_json)

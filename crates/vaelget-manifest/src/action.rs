@@ -6,10 +6,10 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use vaelget_core::checksum::normalize_hex_64;
 use vaelget_core::{
-    CoreError, InstallScope, Outcome, PackageId, SafeRoot, SourceRef, TargetTriple,
-    is_dangerous_file_extension, validate_env_key, validate_exec_ref, validate_extension,
-    validate_filename, validate_mime_type, validate_registry_subkey, validate_relative_path,
-    validate_safe_label, validate_service_name,
+    CoreError, InstallScope, Outcome, PackageId, SafeRoot, SourceRef, TargetArch, TargetOs,
+    TargetTriple, is_dangerous_file_extension, validate_env_key, validate_exec_ref,
+    validate_extension, validate_filename, validate_mime_type, validate_registry_subkey,
+    validate_relative_path, validate_safe_label, validate_service_name,
 };
 
 use crate::schema::{ArchiveFormat, ManifestDemands};
@@ -77,6 +77,35 @@ pub struct WindowsAclSpec {
     pub grants: Vec<WindowsAclGrant>,
 }
 
+/// Target shell for managed completion script installation.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompletionShell {
+    /// GNU Bash completion script.
+    Bash,
+    /// Zsh `_command` completion function.
+    Zsh,
+    /// Fish shell `.fish` completion script.
+    Fish,
+    /// PowerShell `.ps1` argument completer script.
+    Powershell,
+    /// Nushell `.nu` completion script.
+    Nushell,
+}
+
+impl CompletionShell {
+    /// Returns canonical lowercase shell name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bash => "bash",
+            Self::Zsh => "zsh",
+            Self::Fish => "fish",
+            Self::Powershell => "powershell",
+            Self::Nushell => "nushell",
+        }
+    }
+}
+
 /// Service schedule/activation trigger.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -87,6 +116,10 @@ pub enum ServiceTrigger {
         #[serde(default)]
         keep_alive: bool,
     },
+    /// One-shot startup trigger at machine boot (`systemd` `multi-user`, Task Scheduler `<BootTrigger>`).
+    OnBoot,
+    /// One-shot trigger at user interactive logon (`systemd --user`, `launchd` `RunAtLoad`, Task Scheduler `<LogonTrigger>`).
+    OnLogon,
     /// Periodic interval trigger (`systemd` timer / `launchd` `StartInterval` / Task Scheduler).
     Interval {
         /// Interval in seconds (must be >= 10).
@@ -97,6 +130,15 @@ pub enum ServiceTrigger {
         /// Hour of day (0-23).
         hour: u8,
         /// Minute of hour (0-59).
+        minute: u8,
+    },
+    /// Weekly wall-clock schedule (`weekday` 0=Sun..=6=Sat, `hour` 0..=23, `minute` 0..=59).
+    Weekly {
+        /// Day of week (`0` = Sunday .. `6` = Saturday).
+        weekday: u8,
+        /// Hour of day (`0..=23`).
+        hour: u8,
+        /// Minute of hour (`0..=59`).
         minute: u8,
     },
 }
@@ -128,6 +170,12 @@ pub struct ServiceSpec {
     /// Start service immediately during install (live host only).
     #[serde(default)]
     pub start_now: bool,
+    /// Optional target OS filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<Vec<TargetOs>>,
+    /// Optional target architecture filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<Vec<TargetArch>>,
 }
 
 fn default_true() -> bool {
@@ -375,6 +423,41 @@ pub enum InstallAction {
         #[serde(default)]
         overwrite: bool,
     },
+    /// Install a managed shell completion script into `SafeRoot::Completions`.
+    InstallCompletion {
+        /// Safe relative source path (`<rel>` or `tmp:<rel>`).
+        src: String,
+        /// Target shell (`bash`, `zsh`, `fish`, `powershell`, `nushell`).
+        shell: CompletionShell,
+        /// Optional destination filename (defaults to source basename).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// Install a manual page into `SafeRoot::Man/man<section>` on Unix targets.
+    InstallManPage {
+        /// Safe relative source path (`<rel>` or `tmp:<rel>`).
+        src: String,
+        /// Manual section (`1..=8`).
+        section: u8,
+        /// Optional destination filename (defaults to source basename).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// Emit a managed environment variable entry inside `SafeRoot::Env` (`demands.env = true`).
+    SetEnv {
+        /// Validated environment variable name (`validate_env_key`).
+        key: String,
+        /// Safe single-line environment variable value.
+        value: String,
+    },
+    /// Prepend `SafeRoot::Bin`, `SafeRoot::App/<rel>`, or `SafeRoot::Data/<rel>` to PATH via `SafeRoot::Env` (`demands.env = true`).
+    AddToPath {
+        /// Base safe root (`bin`, `app`, or `data`).
+        root: SafeRoot,
+        /// Optional subdirectory relative to `root`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rel_path: Option<String>,
+    },
 }
 
 /// Complete resolved installation plan ready for preview (`--dry-run`) or execution.
@@ -582,6 +665,41 @@ pub fn validate_action(action: &InstallAction) -> Outcome<()> {
             }
             validate_registry_value(value)?;
         }
+        InstallAction::InstallCompletion { src, name, .. } => {
+            SourceRef::parse(src)?;
+            if let Some(name) = name {
+                validate_filename(name)?;
+            }
+        }
+        InstallAction::InstallManPage { src, section, name } => {
+            SourceRef::parse(src)?;
+            if !(1..=8).contains(section) {
+                return Err(CoreError::Manifest(format!(
+                    "man page section {section} must be between 1 and 8"
+                )));
+            }
+            if let Some(name) = name {
+                validate_filename(name)?;
+            }
+        }
+        InstallAction::SetEnv { key, value } => {
+            validate_env_key(key)?;
+            if value.len() > 1024 || value.chars().any(|c| c == '\0' || c.is_control()) {
+                return Err(CoreError::Manifest(format!(
+                    "invalid environment value for {key}"
+                )));
+            }
+        }
+        InstallAction::AddToPath { root, rel_path } => {
+            if !matches!(root, SafeRoot::Bin | SafeRoot::App | SafeRoot::Data) {
+                return Err(CoreError::Manifest(format!(
+                    "add_to_path only supports bin, app, or data roots (not {root})"
+                )));
+            }
+            if let Some(rel) = rel_path {
+                validate_relative_path(rel)?;
+            }
+        }
     }
     Ok(())
 }
@@ -594,6 +712,13 @@ pub fn validate_action_with_demands(
 ) -> Outcome<()> {
     validate_action(action)?;
 
+    if demands.machine && scope != InstallScope::Global {
+        return Err(CoreError::Manifest(
+            "manifest declares `[demands] machine = true`, which requires machine/global install scope"
+                .to_owned(),
+        ));
+    }
+
     // Check `tmp:` source references and `SafeRoot::Tmp` targets.
     let uses_tmp_src = match action {
         InstallAction::CopyFile { src, .. }
@@ -601,6 +726,8 @@ pub fn validate_action_with_demands(
         | InstallAction::InstallBin { src, .. }
         | InstallAction::InstallFont { src, .. }
         | InstallAction::InstallIcon { src, .. }
+        | InstallAction::InstallCompletion { src, .. }
+        | InstallAction::InstallManPage { src, .. }
         | InstallAction::ExtractArchive { src, .. } => SourceRef::parse(src)?.is_tmp(),
         _ => false,
     };
@@ -705,6 +832,11 @@ pub fn validate_action_with_demands(
                 )));
             }
         }
+        InstallAction::SetEnv { .. } | InstallAction::AddToPath { .. } if !demands.env => {
+            return Err(CoreError::Manifest(
+                "set_env / add_to_path requires `[demands] env = true`".to_owned(),
+            ));
+        }
         _ => {}
     }
 
@@ -712,9 +844,12 @@ pub fn validate_action_with_demands(
 }
 
 fn ensure_file_root_writable(root: SafeRoot, op: &str) -> Outcome<()> {
-    if matches!(root, SafeRoot::Services | SafeRoot::Registry) {
+    if matches!(
+        root,
+        SafeRoot::Services | SafeRoot::Registry | SafeRoot::Env
+    ) {
         return Err(CoreError::Manifest(format!(
-            "{op} cannot target {root}; use dedicated install_service or set_registry_value actions"
+            "{op} cannot target {root}; use dedicated install_service, set_registry_value, or env actions"
         )));
     }
     Ok(())
@@ -817,7 +952,7 @@ fn validate_service_spec(spec: &ServiceSpec) -> Outcome<()> {
         }
     }
     match spec.trigger {
-        ServiceTrigger::Always { .. } => {}
+        ServiceTrigger::Always { .. } | ServiceTrigger::OnBoot | ServiceTrigger::OnLogon => {}
         ServiceTrigger::Interval { seconds } => {
             if !(10..=31_536_000).contains(&seconds) {
                 return Err(CoreError::Manifest(
@@ -829,6 +964,18 @@ fn validate_service_spec(spec: &ServiceSpec) -> Outcome<()> {
             if hour > 23 || minute > 59 {
                 return Err(CoreError::Manifest(
                     "service daily trigger requires hour <= 23 and minute <= 59".to_owned(),
+                ));
+            }
+        }
+        ServiceTrigger::Weekly {
+            weekday,
+            hour,
+            minute,
+        } => {
+            if weekday > 6 || hour > 23 || minute > 59 {
+                return Err(CoreError::Manifest(
+                    "service weekly trigger requires weekday <= 6, hour <= 23, minute <= 59"
+                        .to_owned(),
                 ));
             }
         }

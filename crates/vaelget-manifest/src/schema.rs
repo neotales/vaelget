@@ -11,12 +11,16 @@ use vaelget_core::{
 };
 
 use crate::action::{
-    InstallAction, PermissionPreset, RegistryHive, RegistryValueData, ServiceSpec, WindowsAclSpec,
-    validate_action_with_demands,
+    CompletionShell, InstallAction, PermissionPreset, RegistryHive, RegistryValueData, ServiceSpec,
+    WindowsAclSpec, validate_action_with_demands,
 };
 use crate::compiler::compile_declarative_actions;
 
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+
+const fn default_schema_version() -> u32 {
+    1
+}
 
 /// Supported manifest serialization formats.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -77,7 +81,7 @@ impl PackageKind {
 ///
 /// Both declarative `[install]` items and constrained `vaeljs-lite` scripts
 /// are forbidden from using `tmp`, folder permissions/nested extraction, OS
-/// services, or Windows Registry entries unless declared here.
+/// services, environment/PATH changes, or Windows Registry entries unless declared here.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestDemands {
@@ -93,6 +97,18 @@ pub struct ManifestDemands {
     /// Allowlisted Windows Registry subkey prefixes under `Software\<Vendor>`.
     #[serde(default)]
     pub win_registry: Vec<String>,
+    /// Allow managed environment variables (`SetEnv`) and PATH additions (`AddToPath`) in `SafeRoot::Env`.
+    #[serde(default)]
+    pub env: bool,
+    /// Explicit advisory flag indicating the manifest executes a JS/TS install script.
+    #[serde(default)]
+    pub script: bool,
+    /// Explicit advisory flag indicating external HTTPS archive/binary downloads.
+    #[serde(default)]
+    pub network: bool,
+    /// Require machine-wide (`global` / `machine`) install scope; rejected under `user` scope.
+    #[serde(default)]
+    pub machine: bool,
 }
 
 /// One demanded package-private folder and its granted operations.
@@ -118,11 +134,12 @@ pub struct FolderDemand {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VaelManifest {
-    /// Schema version (must equal `1`).
+    /// Schema version (defaults to `1`, must equal `1`).
+    #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     /// Package identity & metadata.
     pub package: PackageMetadata,
-    /// Explicit capability demands (`tmp`, `folders`, `services`, `win_registry`).
+    /// Explicit capability demands (`tmp`, `folders`, `services`, `win_registry`, `env`, `machine`, `script`, `network`).
     #[serde(default)]
     pub demands: ManifestDemands,
     /// Optional dependencies filtered by OS/arch.
@@ -145,7 +162,8 @@ pub struct VaelManifest {
 pub struct PackageMetadata {
     /// Canonical lowercase package identifier.
     pub id: PackageId,
-    /// Human-readable display name.
+    /// Human-readable display name (defaults to `id` when omitted in TOML/YAML/JSON).
+    #[serde(default)]
     pub name: String,
     /// SemVer 2.0 version string.
     pub version: String,
@@ -300,6 +318,31 @@ pub struct GithubReleaseRef {
     pub asset: String,
 }
 
+/// Binary install entry supporting both shorthand path (`"bin/rg"`) and full [`BinSpec`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BinEntry {
+    /// Shorthand path inside staging or `tmp:<rel>` (e.g. `"bin/hello"` or `"rg"`).
+    Path(String),
+    /// Detailed binary specification with optional rename and OS/arch filters.
+    Spec(BinSpec),
+}
+
+impl BinEntry {
+    /// Converts this entry into a canonical [`BinSpec`].
+    pub fn to_spec(&self) -> BinSpec {
+        match self {
+            Self::Path(src) => BinSpec {
+                src: src.clone(),
+                name: None,
+                os: None,
+                arch: None,
+            },
+            Self::Spec(spec) => spec.clone(),
+        }
+    }
+}
+
 /// Declarative installer actions and optional constrained `vaeljs-lite` script.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -310,6 +353,9 @@ pub struct InstallSpec {
     /// Optional relative path to a constrained `vaeljs-lite` JS/TS uninstall hook.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uninstall_script: Option<String>,
+    /// Single-binary shorthand (`install.bin = "hello"` or `{ src = "bin/hello", name = "hi" }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin: Option<BinEntry>,
     /// Directories to create inside safe roots.
     #[serde(default)]
     pub dirs: Vec<DirSpec>,
@@ -319,9 +365,9 @@ pub struct InstallSpec {
     /// Directories to recursively copy into safe roots.
     #[serde(default)]
     pub copy_dirs: Vec<DirCopySpec>,
-    /// Executable binaries to publish into `SafeRoot::Bin`.
+    /// Executable binaries to publish into `SafeRoot::Bin` (`["rg", "fd"]` or `[[install.bins]]`).
     #[serde(default)]
-    pub bins: Vec<BinSpec>,
+    pub bins: Vec<BinEntry>,
     /// Font files to install into `SafeRoot::Fonts`.
     #[serde(default)]
     pub fonts: Vec<FontSpec>,
@@ -337,6 +383,18 @@ pub struct InstallSpec {
     /// File extensions & MIME associations to register in `SafeRoot::Mime`.
     #[serde(default)]
     pub file_extensions: Vec<FileExtensionSpec>,
+    /// Managed shell completion scripts to install into `SafeRoot::Completions`.
+    #[serde(default)]
+    pub completions: Vec<CompletionSpec>,
+    /// Manual pages to install into `SafeRoot::Man` on Unix targets.
+    #[serde(default)]
+    pub man_pages: Vec<ManPageSpec>,
+    /// Managed environment variable entries emitted in `SafeRoot::Env` (`demands.env = true`).
+    #[serde(default)]
+    pub env: Vec<EnvVarSpec>,
+    /// Managed PATH entries emitted in `SafeRoot::Env` (`demands.env = true`).
+    #[serde(default)]
+    pub add_to_path: Vec<PathEntrySpec>,
     /// Generated configuration files (with optional safe `{{key}}` templating).
     #[serde(default)]
     pub configs: Vec<ConfigFileSpec>,
@@ -378,6 +436,12 @@ pub struct ExtractArchiveSpec {
     /// Allow overwriting existing files.
     #[serde(default)]
     pub overwrite: bool,
+    /// Optional OS filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<Vec<TargetOs>>,
+    /// Optional architecture filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<Vec<TargetArch>>,
 }
 
 /// Declarative permission update item.
@@ -400,6 +464,12 @@ pub struct PermissionSpec {
     /// Apply recursively to owned descendants.
     #[serde(default)]
     pub recursive: bool,
+    /// Optional OS filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<Vec<TargetOs>>,
+    /// Optional architecture filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<Vec<TargetArch>>,
 }
 
 /// Declarative Windows Registry value item.
@@ -417,6 +487,12 @@ pub struct WinRegistrySpec {
     /// Allow overwriting existing value (snapshotted for rollback).
     #[serde(default)]
     pub overwrite: bool,
+    /// Optional OS filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<Vec<TargetOs>>,
+    /// Optional architecture filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<Vec<TargetArch>>,
 }
 
 /// Declarative directory creation item.
@@ -427,6 +503,12 @@ pub struct DirSpec {
     pub root: SafeRoot,
     /// Relative directory path.
     pub path: String,
+    /// Optional OS filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<Vec<TargetOs>>,
+    /// Optional architecture filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<Vec<TargetArch>>,
 }
 
 /// Declarative file copy item.
@@ -445,6 +527,12 @@ pub struct FileCopySpec {
     /// Overwrite unmanaged destination if present.
     #[serde(default)]
     pub overwrite: bool,
+    /// Optional OS filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<Vec<TargetOs>>,
+    /// Optional architecture filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<Vec<TargetArch>>,
 }
 
 /// Declarative recursive directory copy item.
@@ -460,6 +548,12 @@ pub struct DirCopySpec {
     /// Overwrite unmanaged files if present.
     #[serde(default)]
     pub overwrite: bool,
+    /// Optional OS filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<Vec<TargetOs>>,
+    /// Optional architecture filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<Vec<TargetArch>>,
 }
 
 /// Declarative binary install item.
@@ -471,6 +565,12 @@ pub struct BinSpec {
     /// Optional target binary filename.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Optional OS filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<Vec<TargetOs>>,
+    /// Optional architecture filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<Vec<TargetArch>>,
 }
 
 /// Declarative font install item.
@@ -482,6 +582,12 @@ pub struct FontSpec {
     /// Optional target font filename.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Optional OS filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<Vec<TargetOs>>,
+    /// Optional architecture filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<Vec<TargetArch>>,
 }
 
 /// Declarative icon install item.
@@ -495,6 +601,12 @@ pub struct IconSpec {
     /// Optional size category (e.g. `"scalable"`, `"64x64"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<String>,
+    /// Optional OS filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<Vec<TargetOs>>,
+    /// Optional architecture filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<Vec<TargetArch>>,
 }
 
 /// Declarative desktop shortcut item.
@@ -517,6 +629,12 @@ pub struct DesktopEntrySpec {
     /// Terminal flag.
     #[serde(default)]
     pub terminal: bool,
+    /// Optional OS filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<Vec<TargetOs>>,
+    /// Optional architecture filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<Vec<TargetArch>>,
 }
 
 /// Declarative OS menu entry item.
@@ -542,6 +660,12 @@ pub struct MenuEntrySpec {
     /// Associated MIME types.
     #[serde(default)]
     pub mime_types: Vec<String>,
+    /// Optional OS filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<Vec<TargetOs>>,
+    /// Optional architecture filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<Vec<TargetArch>>,
 }
 
 /// Declarative file extension registration item.
@@ -562,6 +686,88 @@ pub struct FileExtensionSpec {
     /// Optional description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Optional OS filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<Vec<TargetOs>>,
+    /// Optional architecture filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<Vec<TargetArch>>,
+}
+
+/// Declarative shell completion script item.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompletionSpec {
+    /// Source script path in staging or `tmp:<rel>`.
+    pub src: String,
+    /// Target shell (`bash`, `zsh`, `fish`, `powershell`, `nushell`).
+    pub shell: CompletionShell,
+    /// Optional output filename (defaults to source basename).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional OS filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<Vec<TargetOs>>,
+    /// Optional architecture filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<Vec<TargetArch>>,
+}
+
+/// Declarative manual page install item.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManPageSpec {
+    /// Source man page path in staging or `tmp:<rel>`.
+    pub src: String,
+    /// Manual section (`1..=8`).
+    pub section: u8,
+    /// Optional output filename (defaults to source basename).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional OS filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<Vec<TargetOs>>,
+    /// Optional architecture filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<Vec<TargetArch>>,
+}
+
+/// Declarative managed environment variable item (`demands.env = true`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvVarSpec {
+    /// Validated environment variable name.
+    pub key: String,
+    /// Value (supports safe `{{key}}` template expansion).
+    pub value: String,
+    /// Optional OS filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<Vec<TargetOs>>,
+    /// Optional architecture filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<Vec<TargetArch>>,
+}
+
+/// Declarative managed PATH entry item (`demands.env = true`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathEntrySpec {
+    /// Base safe root (`bin`, `app`, or `data`).
+    #[serde(default = "default_bin_root")]
+    pub root: SafeRoot,
+    /// Optional subdirectory relative to `root`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Optional OS filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<Vec<TargetOs>>,
+    /// Optional architecture filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<Vec<TargetArch>>,
+}
+
+const fn default_bin_root() -> SafeRoot {
+    SafeRoot::Bin
 }
 
 /// Declarative generated config file item.
@@ -578,6 +784,12 @@ pub struct ConfigFileSpec {
     /// Whether overwriting existing config files is allowed.
     #[serde(default)]
     pub overwrite: bool,
+    /// Optional OS filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<Vec<TargetOs>>,
+    /// Optional architecture filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<Vec<TargetArch>>,
 }
 
 impl InstallSpec {
@@ -585,6 +797,7 @@ impl InstallSpec {
     pub fn is_empty(&self) -> bool {
         self.script.is_none()
             && self.uninstall_script.is_none()
+            && self.bin.is_none()
             && self.dirs.is_empty()
             && self.files.is_empty()
             && self.copy_dirs.is_empty()
@@ -594,6 +807,10 @@ impl InstallSpec {
             && self.desktop_icons.is_empty()
             && self.menu_entries.is_empty()
             && self.file_extensions.is_empty()
+            && self.completions.is_empty()
+            && self.man_pages.is_empty()
+            && self.env.is_empty()
+            && self.add_to_path.is_empty()
             && self.configs.is_empty()
             && self.extract_archives.is_empty()
             && self.permissions.is_empty()
@@ -610,7 +827,7 @@ impl VaelManifest {
                 "manifest exceeds 1 MiB size limit".to_owned(),
             ));
         }
-        let manifest: Self = match format {
+        let mut manifest: Self = match format {
             ManifestFormat::Toml => toml::from_str(input)
                 .map_err(|e| CoreError::Manifest(format!("invalid TOML manifest: {e}")))?,
             ManifestFormat::Yaml => serde_yaml_ng::from_str(input)
@@ -618,6 +835,9 @@ impl VaelManifest {
             ManifestFormat::Json => serde_json::from_str(input)
                 .map_err(|e| CoreError::Manifest(format!("invalid JSON manifest: {e}")))?,
         };
+        if manifest.package.name.trim().is_empty() {
+            manifest.package.name = manifest.package.id.as_str().to_owned();
+        }
         manifest.validate()?;
         Ok(manifest)
     }
@@ -727,12 +947,16 @@ impl VaelManifest {
 
         let actions = compile_declarative_actions(&self.install, &Default::default())?;
         for action in &actions {
-            let check_scope = match action {
-                InstallAction::SetRegistryValue {
-                    hive: RegistryHive::Hklm,
-                    ..
-                } => InstallScope::Global,
-                _ => InstallScope::User,
+            let check_scope = if self.demands.machine {
+                InstallScope::Global
+            } else {
+                match action {
+                    InstallAction::SetRegistryValue {
+                        hive: RegistryHive::Hklm,
+                        ..
+                    } => InstallScope::Global,
+                    _ => InstallScope::User,
+                }
             };
             validate_action_with_demands(action, check_scope, &self.demands)?;
         }

@@ -66,7 +66,7 @@ pub fn install_service(
     let roots = req.roots;
     let sandboxed = req.sandboxed;
     let force_overwrite = req.force_overwrite;
-    let exec_abs = resolve_service_exec(roots, &spec.exec)?;
+    let exec_abs = resolve_service_exec(roots, &spec.exec, target_os)?;
     let work_dir = spec.working_dir.map(|r| roots.get(r).to_path_buf());
     let services_dir = roots.get(SafeRoot::Services);
 
@@ -74,7 +74,7 @@ pub fn install_service(
         TargetOs::Linux | TargetOs::Any => {
             let base_name = format!("vaelget-{package_id}-{}", spec.name);
             let service_filename = format!("{base_name}.service");
-            let service_text = render_systemd_service(spec, &exec_abs, work_dir.as_deref());
+            let service_text = render_systemd_service(spec, &exec_abs, work_dir.as_deref(), scope);
             let service_path =
                 resolve_contained_file(services_dir, Path::new(&service_filename), created_dirs)?;
             let (svc_sha, svc_backup) = atomic_write_bytes(
@@ -214,21 +214,45 @@ pub fn deactivate_service(record: &ServiceUnitRecord) -> Outcome<()> {
     Ok(())
 }
 
-fn resolve_service_exec(roots: &PlatformRoots, exec_ref: &str) -> Outcome<PathBuf> {
+fn resolve_service_exec(
+    roots: &PlatformRoots,
+    exec_ref: &str,
+    target_os: TargetOs,
+) -> Outcome<PathBuf> {
     if let Some(app_rel) = exec_ref.strip_prefix("app:") {
         Ok(roots.get(SafeRoot::App).join(app_rel))
     } else {
         let bin_name = exec_ref.strip_prefix("bin:").unwrap_or(exec_ref);
-        Ok(roots.get(SafeRoot::Bin).join(bin_name))
+        let mut p = roots.get(SafeRoot::Bin).join(bin_name);
+        if target_os == TargetOs::Windows && !p.exists() {
+            let lower = bin_name.to_ascii_lowercase();
+            if !(lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat")) {
+                let exe_candidate = roots.get(SafeRoot::Bin).join(format!("{bin_name}.exe"));
+                if exe_candidate.exists() {
+                    p = exe_candidate;
+                }
+            }
+        }
+        Ok(p)
     }
 }
 
-fn render_systemd_service(spec: &ServiceSpec, exec_abs: &Path, work_dir: Option<&Path>) -> String {
+fn render_systemd_service(
+    spec: &ServiceSpec,
+    exec_abs: &Path,
+    work_dir: Option<&Path>,
+    scope: InstallScope,
+) -> String {
     let mut exec_line = quote_systemd_arg(&exec_abs.to_string_lossy());
     for arg in &spec.args {
         exec_line.push(' ');
         exec_line.push_str(&quote_systemd_arg(arg));
     }
+
+    let wanted_by = match scope {
+        InstallScope::Global => "multi-user.target",
+        InstallScope::User => "default.target",
+    };
 
     let mut out = String::new();
     out.push_str("[Unit]\n");
@@ -242,7 +266,12 @@ fn render_systemd_service(spec: &ServiceSpec, exec_abs: &Path, work_dir: Option<
                 if keep_alive { "on-failure" } else { "no" }
             ));
         }
-        ServiceTrigger::Interval { .. } | ServiceTrigger::Daily { .. } => {
+        ServiceTrigger::OnBoot | ServiceTrigger::OnLogon => {
+            out.push_str("Type=oneshot\nRemainAfterExit=yes\n");
+        }
+        ServiceTrigger::Interval { .. }
+        | ServiceTrigger::Daily { .. }
+        | ServiceTrigger::Weekly { .. } => {
             out.push_str("Type=oneshot\n");
         }
     }
@@ -256,26 +285,52 @@ fn render_systemd_service(spec: &ServiceSpec, exec_abs: &Path, work_dir: Option<
             quote_systemd_arg(&format!("{k}={v}"))
         ));
     }
-    if matches!(spec.trigger, ServiceTrigger::Always { .. }) {
-        out.push_str("\n[Install]\nWantedBy=default.target\n");
+    if matches!(
+        spec.trigger,
+        ServiceTrigger::Always { .. } | ServiceTrigger::OnBoot | ServiceTrigger::OnLogon
+    ) {
+        out.push_str(&format!("\n[Install]\nWantedBy={wanted_by}\n"));
     }
     out
 }
 
 fn render_systemd_timer(spec: &ServiceSpec, service_unit: &str) -> Option<String> {
     let schedule = match spec.trigger {
-        ServiceTrigger::Always { .. } => return None,
+        ServiceTrigger::Always { .. } | ServiceTrigger::OnBoot | ServiceTrigger::OnLogon => {
+            return None;
+        }
         ServiceTrigger::Interval { seconds } => {
             format!("OnBootSec={seconds}s\nOnUnitActiveSec={seconds}s\n")
         }
         ServiceTrigger::Daily { hour, minute } => {
             format!("OnCalendar=*-*-* {hour:02}:{minute:02}:00\nPersistent=true\n")
         }
+        ServiceTrigger::Weekly {
+            weekday,
+            hour,
+            minute,
+        } => {
+            let day = systemd_weekday(weekday);
+            format!("OnCalendar={day} *-*-* {hour:02}:{minute:02}:00\nPersistent=true\n")
+        }
     };
     Some(format!(
         "[Unit]\nDescription=Timer for {desc}\n\n[Timer]\n{schedule}Unit={service_unit}\n\n[Install]\nWantedBy=timers.target\n",
         desc = spec.description
     ))
+}
+
+fn systemd_weekday(weekday: u8) -> &'static str {
+    match weekday {
+        0 => "Sun",
+        1 => "Mon",
+        2 => "Tue",
+        3 => "Wed",
+        4 => "Thu",
+        5 => "Fri",
+        6 => "Sat",
+        _ => "Sun",
+    }
 }
 
 fn render_launchd_plist(
@@ -297,11 +352,21 @@ fn render_launchd_plist(
             "  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <{}/>\n",
             if keep_alive { "true" } else { "false" }
         ),
+        ServiceTrigger::OnBoot | ServiceTrigger::OnLogon => {
+            "  <key>RunAtLoad</key>\n  <true/>\n".to_owned()
+        }
         ServiceTrigger::Interval { seconds } => {
             format!("  <key>StartInterval</key>\n  <integer>{seconds}</integer>\n")
         }
         ServiceTrigger::Daily { hour, minute } => format!(
             "  <key>StartCalendarInterval</key>\n  <dict>\n    <key>Hour</key>\n    <integer>{hour}</integer>\n    <key>Minute</key>\n    <integer>{minute}</integer>\n  </dict>\n"
+        ),
+        ServiceTrigger::Weekly {
+            weekday,
+            hour,
+            minute,
+        } => format!(
+            "  <key>StartCalendarInterval</key>\n  <dict>\n    <key>Weekday</key>\n    <integer>{weekday}</integer>\n    <key>Hour</key>\n    <integer>{hour}</integer>\n    <key>Minute</key>\n    <integer>{minute}</integer>\n  </dict>\n"
         ),
     };
     let wd_xml = work_dir
@@ -366,6 +431,12 @@ fn render_windows_task_xml(
                 "    <LogonTrigger><Enabled>true</Enabled></LogonTrigger>\n".to_owned()
             }
         }
+        ServiceTrigger::OnBoot => {
+            "    <BootTrigger><Enabled>true</Enabled></BootTrigger>\n".to_owned()
+        }
+        ServiceTrigger::OnLogon => {
+            "    <LogonTrigger><Enabled>true</Enabled></LogonTrigger>\n".to_owned()
+        }
         ServiceTrigger::Interval { seconds } => {
             let mins = (seconds / 60).max(1);
             format!(
@@ -375,6 +446,25 @@ fn render_windows_task_xml(
         ServiceTrigger::Daily { hour, minute } => format!(
             "    <CalendarTrigger>\n      <StartBoundary>2026-01-01T{hour:02}:{minute:02}:00</StartBoundary>\n      <Enabled>true</Enabled>\n      <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>\n    </CalendarTrigger>\n"
         ),
+        ServiceTrigger::Weekly {
+            weekday,
+            hour,
+            minute,
+        } => {
+            let day_tag = match weekday {
+                0 => "Sunday",
+                1 => "Monday",
+                2 => "Tuesday",
+                3 => "Wednesday",
+                4 => "Thursday",
+                5 => "Friday",
+                6 => "Saturday",
+                _ => "Sunday",
+            };
+            format!(
+                "    <CalendarTrigger>\n      <StartBoundary>2026-01-01T{hour:02}:{minute:02}:00</StartBoundary>\n      <Enabled>true</Enabled>\n      <ScheduleByWeek><WeeksInterval>1</WeeksInterval><DaysOfWeek><{day_tag}/></DaysOfWeek></ScheduleByWeek>\n    </CalendarTrigger>\n"
+            )
+        }
     };
     let principal_xml = match scope {
         InstallScope::User => {
@@ -405,7 +495,7 @@ fn render_windows_task_xml(
         .unwrap_or_default();
 
     format!(
-        r#"<?xml version="1.0" encoding="UTF-16"?>
+        r#"<?xml version="1.0" encoding="UTF-8"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <Description>{desc}</Description>

@@ -10,9 +10,11 @@ use serde::{Deserialize, Serialize};
 use vaelget_core::{
     CoreError, InstallScope, Outcome, PackageId, PackageIdentity, ProviderId, sha256_hex,
 };
-pub use vaelget_core::{InstallJournal, InstalledArtifact, InstalledPackage, now_epoch_string};
+pub use vaelget_core::{
+    InstallJournal, InstalledArtifact, InstalledPackage, InstalledVersion, now_epoch_string,
+};
 
-const STATE_TABLE_DDL: &[(&str, &str)] = &[
+const CORE_TABLE_DDL: &[(&str, &str)] = &[
     (
         "schema_migrations",
         "CREATE TABLE schema_migrations(version INTEGER NOT NULL PRIMARY KEY CHECK(version>=1))",
@@ -39,11 +41,25 @@ const STATE_TABLE_DDL: &[(&str, &str)] = &[
     ),
 ];
 
+const V3_VERSIONED_TABLE_DDL: &[(&str, &str)] = &[
+    (
+        "installed_versions",
+        "CREATE TABLE installed_versions(id TEXT NOT NULL,version TEXT NOT NULL,scope TEXT NOT NULL,kind TEXT NOT NULL,source TEXT NOT NULL,manifest_sha256 TEXT NOT NULL,install_dir TEXT NOT NULL,bins_json TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 0,installed_at TEXT NOT NULL,PRIMARY KEY(id,version,scope))",
+    ),
+    (
+        "versioned_artifacts",
+        "CREATE TABLE versioned_artifacts(id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,package_id TEXT NOT NULL,version TEXT NOT NULL,scope TEXT NOT NULL,seq INTEGER NOT NULL,kind TEXT NOT NULL,path TEXT NOT NULL,sha256 TEXT,metadata_json TEXT NOT NULL)",
+    ),
+];
+
 const V1_SCHEMA_MIGRATIONS_DDL: &str =
     "CREATE TABLE schema_migrations(version INTEGER NOT NULL PRIMARY KEY CHECK(version=1))";
 
 const V2_ARTIFACTS_INDEX_DDL: &str =
     "CREATE INDEX idx_installed_artifacts_pkg ON installed_artifacts(package_id,scope)";
+
+const V3_VERSIONED_ARTIFACTS_INDEX_DDL: &str =
+    "CREATE INDEX idx_versioned_artifacts_pkg ON versioned_artifacts(package_id,version,scope)";
 
 /// SQLite-backed store for sources, exact pins, bundle plans, and installed
 /// package journals.
@@ -543,6 +559,231 @@ impl StateStore {
         tx.commit()
             .map_err(|e| store_error(e, "could not commit remove transaction"))
     }
+
+    /// Atomically records or replaces a side-by-side `(id, version, scope)` installation.
+    pub fn record_version(
+        &mut self,
+        version: &InstalledVersion,
+        artifacts: &[InstalledArtifact],
+    ) -> Outcome<()> {
+        PackageId::new(&version.id)?;
+        let bins_json = serde_json::to_string(&version.bins)
+            .map_err(|e| store_error(e, "could not encode version bins list"))?;
+        let tx = self
+            .connection
+            .transaction()
+            .map_err(|e| store_error(e, "could not begin version record transaction"))?;
+
+        tx.execute(
+            "DELETE FROM versioned_artifacts WHERE package_id=?1 AND version=?2 AND scope=?3",
+            [
+                version.id.as_str(),
+                version.version.as_str(),
+                version.scope.as_str(),
+            ],
+        )
+        .map_err(|e| store_error(e, "could not clear prior version artifact journal"))?;
+
+        tx.execute(
+            "INSERT INTO installed_versions(id,version,scope,kind,source,manifest_sha256,install_dir,bins_json,active,installed_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+             ON CONFLICT(id,version,scope) DO UPDATE SET
+               kind=excluded.kind,
+               source=excluded.source,
+               manifest_sha256=excluded.manifest_sha256,
+               install_dir=excluded.install_dir,
+               bins_json=excluded.bins_json,
+               active=excluded.active,
+               installed_at=excluded.installed_at",
+            rusqlite::params![
+                version.id,
+                version.version,
+                version.scope.as_str(),
+                version.kind,
+                version.source,
+                version.manifest_sha256,
+                version.install_dir,
+                bins_json,
+                i64::from(version.active),
+                version.installed_at
+            ],
+        )
+        .map_err(|e| store_error(e, "could not record installed version"))?;
+
+        for artifact in artifacts {
+            tx.execute(
+                "INSERT INTO versioned_artifacts(package_id,version,scope,seq,kind,path,sha256,metadata_json)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                rusqlite::params![
+                    version.id,
+                    version.version,
+                    version.scope.as_str(),
+                    artifact.seq,
+                    artifact.kind,
+                    artifact.path,
+                    artifact.sha256,
+                    artifact.metadata_json
+                ],
+            )
+            .map_err(|e| store_error(e, "could not record versioned artifact"))?;
+        }
+
+        tx.commit()
+            .map_err(|e| store_error(e, "could not commit version record"))
+    }
+
+    /// Returns a specific side-by-side `(id, version, scope)` record if present.
+    pub fn get_version(
+        &self,
+        id: &PackageId,
+        version: &str,
+        scope: InstallScope,
+    ) -> Outcome<Option<InstalledVersion>> {
+        self.connection
+            .query_row(
+                "SELECT id,version,scope,kind,source,manifest_sha256,install_dir,bins_json,active,installed_at
+                 FROM installed_versions WHERE id=?1 AND version=?2 AND scope=?3",
+                [id.as_str(), version, scope.as_str()],
+                read_installed_version,
+            )
+            .optional()
+            .map_err(|e| store_error(e, "could not query installed version"))
+    }
+
+    /// Lists side-by-side versions filtered optionally by `id` and/or `scope`.
+    pub fn list_versions(
+        &self,
+        id: Option<&PackageId>,
+        scope: Option<InstallScope>,
+    ) -> Outcome<Vec<InstalledVersion>> {
+        let mut sql = String::from(
+            "SELECT id,version,scope,kind,source,manifest_sha256,install_dir,bins_json,active,installed_at
+             FROM installed_versions",
+        );
+        let mut clauses = Vec::new();
+        let mut params: Vec<String> = Vec::new();
+        if let Some(pkg) = id {
+            clauses.push(format!("id=?{}", params.len() + 1));
+            params.push(pkg.as_str().to_owned());
+        }
+        if let Some(sc) = scope {
+            clauses.push(format!("scope=?{}", params.len() + 1));
+            params.push(sc.as_str().to_owned());
+        }
+        if !clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+        }
+        sql.push_str(" ORDER BY id ASC, scope ASC, version ASC");
+
+        let mut stmt = self
+            .connection
+            .prepare(&sql)
+            .map_err(|e| store_error(e, "could not prepare installed versions query"))?;
+        let param_refs: Vec<&dyn rusqlite::ToSql> =
+            params.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
+        let rows = stmt
+            .query_map(param_refs.as_slice(), read_installed_version)
+            .map_err(|e| store_error(e, "could not query installed versions"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| store_error(e, "could not decode version row"))?);
+        }
+        Ok(out)
+    }
+
+    /// Returns recorded artifacts for side-by-side `(id, version, scope)` ordered by `seq ASC`.
+    pub fn get_version_artifacts(
+        &self,
+        id: &PackageId,
+        version: &str,
+        scope: InstallScope,
+    ) -> Outcome<Vec<InstalledArtifact>> {
+        let mut stmt = self
+            .connection
+            .prepare(
+                "SELECT seq,kind,path,sha256,metadata_json
+                 FROM versioned_artifacts
+                 WHERE package_id=?1 AND version=?2 AND scope=?3
+                 ORDER BY seq ASC, id ASC",
+            )
+            .map_err(|e| store_error(e, "could not query versioned artifacts"))?;
+        let rows = stmt
+            .query_map([id.as_str(), version, scope.as_str()], |row| {
+                Ok(InstalledArtifact {
+                    seq: row.get(0)?,
+                    kind: row.get(1)?,
+                    path: row.get(2)?,
+                    sha256: row.get(3)?,
+                    metadata_json: row.get(4)?,
+                })
+            })
+            .map_err(|e| store_error(e, "could not read versioned artifact rows"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| store_error(e, "could not decode versioned artifact row"))?);
+        }
+        Ok(out)
+    }
+
+    /// Marks `(id, version, scope)` active and deactivates sibling versions for `(id, scope)`.
+    pub fn set_active_version(
+        &mut self,
+        id: &PackageId,
+        version: &str,
+        scope: InstallScope,
+    ) -> Outcome<()> {
+        let tx = self
+            .connection
+            .transaction()
+            .map_err(|e| store_error(e, "could not begin active version update"))?;
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM installed_versions WHERE id=?1 AND version=?2 AND scope=?3",
+                [id.as_str(), version, scope.as_str()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| store_error(e, "could not check target version"))?;
+        if exists.is_none() {
+            return Err(CoreError::Installer(format!(
+                "version {} {} ({}) is not installed",
+                id, version, scope
+            )));
+        }
+        tx.execute(
+            "UPDATE installed_versions SET active = CASE WHEN version=?2 THEN 1 ELSE 0 END WHERE id=?1 AND scope=?3",
+            [id.as_str(), version, scope.as_str()],
+        )
+        .map_err(|e| store_error(e, "could not update active version"))?;
+        tx.commit()
+            .map_err(|e| store_error(e, "could not commit active version update"))
+    }
+
+    /// Atomically removes side-by-side records for `(id, version, scope)`.
+    pub fn remove_version(
+        &mut self,
+        id: &PackageId,
+        version: &str,
+        scope: InstallScope,
+    ) -> Outcome<()> {
+        let tx = self
+            .connection
+            .transaction()
+            .map_err(|e| store_error(e, "could not begin remove version transaction"))?;
+        tx.execute(
+            "DELETE FROM versioned_artifacts WHERE package_id=?1 AND version=?2 AND scope=?3",
+            [id.as_str(), version, scope.as_str()],
+        )
+        .map_err(|e| store_error(e, "could not delete versioned artifacts"))?;
+        tx.execute(
+            "DELETE FROM installed_versions WHERE id=?1 AND version=?2 AND scope=?3",
+            [id.as_str(), version, scope.as_str()],
+        )
+        .map_err(|e| store_error(e, "could not delete version record"))?;
+        tx.commit()
+            .map_err(|e| store_error(e, "could not commit remove version transaction"))
+    }
 }
 
 impl InstallJournal for StateStore {
@@ -573,6 +814,93 @@ impl InstallJournal for StateStore {
     fn remove_installed(&mut self, id: &PackageId, scope: InstallScope) -> Outcome<()> {
         StateStore::remove_installed(self, id, scope)
     }
+
+    fn record_version(
+        &mut self,
+        version: &InstalledVersion,
+        artifacts: &[InstalledArtifact],
+    ) -> Outcome<()> {
+        StateStore::record_version(self, version, artifacts)
+    }
+
+    fn get_version(
+        &self,
+        id: &PackageId,
+        version: &str,
+        scope: InstallScope,
+    ) -> Outcome<Option<InstalledVersion>> {
+        StateStore::get_version(self, id, version, scope)
+    }
+
+    fn list_versions(
+        &self,
+        id: Option<&PackageId>,
+        scope: Option<InstallScope>,
+    ) -> Outcome<Vec<InstalledVersion>> {
+        StateStore::list_versions(self, id, scope)
+    }
+
+    fn get_version_artifacts(
+        &self,
+        id: &PackageId,
+        version: &str,
+        scope: InstallScope,
+    ) -> Outcome<Vec<InstalledArtifact>> {
+        StateStore::get_version_artifacts(self, id, version, scope)
+    }
+
+    fn set_active_version(
+        &mut self,
+        id: &PackageId,
+        version: &str,
+        scope: InstallScope,
+    ) -> Outcome<()> {
+        StateStore::set_active_version(self, id, version, scope)
+    }
+
+    fn remove_version(
+        &mut self,
+        id: &PackageId,
+        version: &str,
+        scope: InstallScope,
+    ) -> Outcome<()> {
+        StateStore::remove_version(self, id, version, scope)
+    }
+}
+
+fn read_installed_version(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstalledVersion> {
+    let scope_str: String = row.get(2)?;
+    let scope = match scope_str.as_str() {
+        "user" => InstallScope::User,
+        "global" => InstallScope::Global,
+        other => {
+            return Err(rusqlite::Error::FromSqlConversionFailure(
+                2,
+                rusqlite::types::Type::Text,
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid install scope in database: {other}"),
+                )),
+            ));
+        }
+    };
+    let bins_json: String = row.get(7)?;
+    let bins: Vec<String> = serde_json::from_str(&bins_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let active_int: i64 = row.get(8)?;
+    Ok(InstalledVersion {
+        id: row.get(0)?,
+        version: row.get(1)?,
+        scope,
+        kind: row.get(3)?,
+        source: row.get(4)?,
+        manifest_sha256: row.get(5)?,
+        install_dir: row.get(6)?,
+        bins,
+        active: active_int != 0,
+        installed_at: row.get(9)?,
+    })
 }
 
 fn read_installed_package(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstalledPackage> {
@@ -654,13 +982,15 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
     drop(stmt);
 
     if existing.is_empty() {
-        for (_, ddl) in STATE_TABLE_DDL {
+        for (_, ddl) in CORE_TABLE_DDL.iter().chain(V3_VERSIONED_TABLE_DDL.iter()) {
             tx.execute(ddl, [])
                 .map_err(|e| store_error(e, "could not create state table"))?;
         }
         tx.execute(V2_ARTIFACTS_INDEX_DDL, [])
             .map_err(|e| store_error(e, "could not create state index"))?;
-        tx.execute("INSERT INTO schema_migrations(version) VALUES(2)", [])
+        tx.execute(V3_VERSIONED_ARTIFACTS_INDEX_DDL, [])
+            .map_err(|e| store_error(e, "could not create versioned state index"))?;
+        tx.execute("INSERT INTO schema_migrations(version) VALUES(3)", [])
             .map_err(|e| store_error(e, "could not record schema migration"))?;
         return tx
             .commit()
@@ -698,25 +1028,33 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
         .flatten();
     match version {
         Some(1) => {
-            validate_table_set(&tables, true)?;
+            validate_table_set(&tables, CORE_TABLE_DDL, true)?;
             if !indexes.is_empty() {
                 return Err(schema_invalid("unexpected indexes in v1 state db"));
             }
             // Upgrade schema_migrations table constraint from CHECK(version=1) to CHECK(version>=1)
-            // using the exact canonical DDL string so sqlite_master matches fresh v2 databases.
+            // using the exact canonical DDL string so sqlite_master matches fresh v3 databases.
             tx.execute("DROP TABLE schema_migrations", [])
                 .map_err(|e| store_error(e, "could not drop v1 migration table"))?;
-            tx.execute(STATE_TABLE_DDL[0].1, [])
-                .map_err(|e| store_error(e, "could not recreate v2 migration table"))?;
+            tx.execute(CORE_TABLE_DDL[0].1, [])
+                .map_err(|e| store_error(e, "could not recreate migration table"))?;
             tx.execute(V2_ARTIFACTS_INDEX_DDL, [])
                 .map_err(|e| store_error(e, "could not create v2 artifact index"))?;
+            for (_, ddl) in V3_VERSIONED_TABLE_DDL {
+                tx.execute(ddl, [])
+                    .map_err(|e| store_error(e, "could not create v3 versioned table"))?;
+            }
+            tx.execute(V3_VERSIONED_ARTIFACTS_INDEX_DDL, [])
+                .map_err(|e| store_error(e, "could not create v3 artifact index"))?;
             tx.execute("INSERT INTO schema_migrations(version) VALUES(1)", [])
                 .map_err(|e| store_error(e, "could not preserve v1 migration record"))?;
             tx.execute("INSERT INTO schema_migrations(version) VALUES(2)", [])
                 .map_err(|e| store_error(e, "could not record v2 migration"))?;
+            tx.execute("INSERT INTO schema_migrations(version) VALUES(3)", [])
+                .map_err(|e| store_error(e, "could not record v3 migration"))?;
         }
         Some(2) => {
-            validate_table_set(&tables, false)?;
+            validate_table_set(&tables, CORE_TABLE_DDL, false)?;
             if indexes.len() != 1
                 || indexes
                     .get("idx_installed_artifacts_pkg")
@@ -725,8 +1063,35 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
             {
                 return Err(schema_invalid("index mismatch in v2 state db"));
             }
+            for (_, ddl) in V3_VERSIONED_TABLE_DDL {
+                tx.execute(ddl, [])
+                    .map_err(|e| store_error(e, "could not create v3 versioned table"))?;
+            }
+            tx.execute(V3_VERSIONED_ARTIFACTS_INDEX_DDL, [])
+                .map_err(|e| store_error(e, "could not create v3 artifact index"))?;
+            tx.execute("INSERT INTO schema_migrations(version) VALUES(3)", [])
+                .map_err(|e| store_error(e, "could not record v3 migration"))?;
         }
-        Some(v) if v > 2 => {
+        Some(3) => {
+            let mut all_tables =
+                Vec::with_capacity(CORE_TABLE_DDL.len() + V3_VERSIONED_TABLE_DDL.len());
+            all_tables.extend_from_slice(CORE_TABLE_DDL);
+            all_tables.extend_from_slice(V3_VERSIONED_TABLE_DDL);
+            validate_table_set(&tables, &all_tables, false)?;
+            if indexes.len() != 2
+                || indexes
+                    .get("idx_installed_artifacts_pkg")
+                    .map(String::as_str)
+                    != Some(V2_ARTIFACTS_INDEX_DDL)
+                || indexes
+                    .get("idx_versioned_artifacts_pkg")
+                    .map(String::as_str)
+                    != Some(V3_VERSIONED_ARTIFACTS_INDEX_DDL)
+            {
+                return Err(schema_invalid("index mismatch in v3 state db"));
+            }
+        }
+        Some(v) if v > 3 => {
             return Err(CoreError::StateStore {
                 code: "STATE_SCHEMA_FUTURE",
                 message: "state database uses a newer unsupported schema version",
@@ -740,11 +1105,15 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
         .map_err(|e| store_error(e, "could not commit schema validation"))
 }
 
-fn validate_table_set(tables: &BTreeMap<String, String>, is_v1: bool) -> Outcome<()> {
-    if tables.len() != STATE_TABLE_DDL.len() {
+fn validate_table_set(
+    tables: &BTreeMap<String, String>,
+    expected_ddl: &[(&str, &str)],
+    is_v1: bool,
+) -> Outcome<()> {
+    if tables.len() != expected_ddl.len() {
         return Err(schema_invalid("unexpected table count in state db"));
     }
-    for (name, expected_sql) in STATE_TABLE_DDL {
+    for (name, expected_sql) in expected_ddl {
         let actual = tables.get(*name).map(String::as_str);
         if *name == "schema_migrations" && is_v1 {
             if actual != Some(V1_SCHEMA_MIGRATIONS_DDL) {

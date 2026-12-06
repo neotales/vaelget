@@ -57,6 +57,7 @@ struct Cli {
 #[derive(Clone, Copy, ValueEnum)]
 enum ScopeArg {
     User,
+    #[value(alias = "machine", alias = "system")]
     Global,
 }
 
