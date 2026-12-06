@@ -26,7 +26,7 @@ use vaelget_state::{Source, StateStore};
     about = "Universal OS package manager CLI (rs-ospm + Neoget foundations)"
 )]
 struct Cli {
-    /// Select a provider driver (`apt`, `pacman`, `dnf`, `yum`, `aur`, `flatpak`, `winget`, `chocolatey`, `scoop`, `brew`, `macports`, `ports`, `cargo`, `go`, `dotnet`, `pnpm`), never a directory.
+    /// Select a provider driver (`apt`, `pacman`, `dnf`, `yum`, `aur`, `flatpak`, `winget`, `chocolatey`, `scoop`, `brew`, `macports`, `ports`, `cargo`, `go`, `dotnet`, `pnpm`, `uv`, `gem`, `rv`, `mint`, `composer`, `jbang`, `mix`, `cabal`, `luarocks`), never a directory.
     #[arg(short = 'D', long = "driver", global = true)]
     driver: Option<String>,
 

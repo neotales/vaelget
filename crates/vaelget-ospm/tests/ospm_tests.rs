@@ -8,8 +8,10 @@ use vaelget_ospm::{
     AdapterError, Apt, Aur, AurRpcTransport, Brew, CancellationToken, Cargo, Chocolatey, Dnf,
     DotnetTool, ExecutableProbe, Flatpak, FreeBsdPorts, Go, Invocation, MacPorts, Pacman, Pnpm,
     PortOrigin, ProcessError, ProcessEvent, ProcessRunner, ProviderContext, ProviderOp, Scoop,
-    SystemRunner, Winget, Yum, aur_upstream, chocolatey_cli, dnf_cli, execute_operation,
-    flatpak_cli, list_providers, plan_invocation_with_ctx, scoop_cli, winget_cli, yum_cli,
+    SystemRunner, Winget, Yum, aur_upstream, cabal_cli, chocolatey_cli, composer_cli, dnf_cli,
+    execute_operation, flatpak_cli, flatpak_native, gem_cli, jbang_cli, list_providers,
+    luarocks_cli, mint_cli, mix_escript, plan_invocation_with_ctx, rpm_native, rv_tool, scoop_cli,
+    uv_tool, win_installer, winget_cli, winget_native, yum_cli,
 };
 
 #[derive(Debug)]
@@ -193,10 +195,15 @@ fn system_runner_handles_large_output_without_pipe_deadlock() {
 
 #[test]
 fn lists_providers_with_applicability_and_availability() {
-    let probe = FakeProbe(&["apt-get", "cargo", "flatpak"]);
+    let probe = FakeProbe(&["apt-get", "cargo", "flatpak", "uv"]);
     let providers = list_providers(TargetOs::Linux, &probe);
-    assert_eq!(providers.len(), 16);
+    assert_eq!(providers.len(), 25);
     assert!(providers.iter().all(|p| p.origin == "rs-ospm"));
+    let uv = providers.iter().find(|p| p.id == "uv").unwrap();
+    assert!(uv.applies_to_host);
+    assert!(uv.available);
+    let mint = providers.iter().find(|p| p.id == "mint").unwrap();
+    assert!(mint.applies_to_host);
     let apt = providers.iter().find(|p| p.id == "apt").unwrap();
     assert!(apt.applies_to_host);
     assert!(apt.available);
@@ -305,4 +312,135 @@ fn rs_ospm_submodule_backends_instantiate_and_link() {
     let _ = scoop_cli::Scoop::new();
     let _ = chocolatey_cli::Chocolatey::new();
     let _ = winget_cli::Winget::new();
+    let _ = winget_native::provider_id();
+    let _ = std::any::type_name::<rpm_native::Rpm>();
+    let _ = std::any::type_name::<flatpak_native::Flatpak>();
+    let _ = win_installer::WinInstaller::new().unwrap();
+    let _ = uv_tool::UvTool::new();
+    let _ = gem_cli::Gem::new();
+    let _ = rv_tool::RvTool::new();
+    let _ = mint_cli::Mint::new();
+    let _ = composer_cli::Composer::new();
+    let _ = jbang_cli::Jbang::new();
+    let _ = mix_escript::MixEscript::new();
+    let _ = cabal_cli::Cabal::new();
+    let _ = luarocks_cli::LuaRocks::new();
+}
+
+#[test]
+fn plans_language_tool_providers_and_aliases() {
+    let uv_plan = plan_invocation_with_ctx(
+        "uv-tool",
+        ProviderOp::Install,
+        Some("ruff"),
+        &ProviderContext {
+            scope: None,
+            exact_version: Some("0.8.0".to_owned()),
+        },
+    )
+    .unwrap();
+    assert_eq!(uv_plan.program, "uv");
+    assert_eq!(uv_plan.args, vec!["tool", "install", "ruff==0.8.0"]);
+
+    let gem_plan = plan_invocation_with_ctx(
+        "ruby",
+        ProviderOp::Install,
+        Some("kramdown"),
+        &ProviderContext {
+            scope: Some(InstallScope::User),
+            exact_version: Some("2.6.1".to_owned()),
+        },
+    )
+    .unwrap();
+    assert_eq!(gem_plan.program, "gem");
+    assert_eq!(
+        gem_plan.args,
+        vec![
+            "install",
+            "--user-install",
+            "--no-document",
+            "-v",
+            "2.6.1",
+            "kramdown"
+        ]
+    );
+
+    let rv_plan = plan_invocation_with_ctx(
+        "spinel",
+        ProviderOp::List,
+        None,
+        &ProviderContext::default(),
+    )
+    .unwrap();
+    assert_eq!(rv_plan.program, "rv");
+    assert_eq!(rv_plan.args, vec!["tool", "list", "--format", "json"]);
+
+    let mint_plan = plan_invocation_with_ctx(
+        "swift",
+        ProviderOp::Install,
+        Some("yonaskolb/Mint"),
+        &ProviderContext::default(),
+    )
+    .unwrap();
+    assert_eq!(mint_plan.program, "mint");
+    assert_eq!(mint_plan.args, vec!["install", "yonaskolb/Mint"]);
+
+    let php_plan = plan_invocation_with_ctx(
+        "php",
+        ProviderOp::Install,
+        Some("psy/psysh"),
+        &ProviderContext::default(),
+    )
+    .unwrap();
+    assert_eq!(php_plan.program, "composer");
+    assert_eq!(
+        php_plan.args,
+        vec!["global", "require", "--no-interaction", "psy/psysh"]
+    );
+
+    let jbang_plan = plan_invocation_with_ctx(
+        "jbang",
+        ProviderOp::Install,
+        Some("hello@jbangdev"),
+        &ProviderContext::default(),
+    )
+    .unwrap();
+    assert_eq!(jbang_plan.program, "jbang");
+    assert_eq!(jbang_plan.args, vec!["app", "install", "hello@jbangdev"]);
+
+    let mix_plan = plan_invocation_with_ctx(
+        "elixir",
+        ProviderOp::Install,
+        Some("earmark"),
+        &ProviderContext::default(),
+    )
+    .unwrap();
+    assert_eq!(mix_plan.program, "mix");
+    assert_eq!(
+        mix_plan.args,
+        vec!["escript.install", "hex", "earmark", "--force"]
+    );
+
+    let cabal_plan = plan_invocation_with_ctx(
+        "haskell",
+        ProviderOp::Refresh,
+        None,
+        &ProviderContext::default(),
+    )
+    .unwrap();
+    assert_eq!(cabal_plan.program, "cabal");
+    assert_eq!(cabal_plan.args, vec!["update"]);
+
+    let lua_plan = plan_invocation_with_ctx(
+        "lua",
+        ProviderOp::List,
+        None,
+        &ProviderContext {
+            scope: Some(InstallScope::User),
+            exact_version: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(lua_plan.program, "luarocks");
+    assert_eq!(lua_plan.args, vec!["--local", "list", "--porcelain"]);
 }

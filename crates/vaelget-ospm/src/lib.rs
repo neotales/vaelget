@@ -8,31 +8,30 @@ pub mod process;
 
 use std::sync::Arc;
 
-pub use neotales_ospm_apt_cli::Apt;
-pub use neotales_ospm_aqua as aqua;
-pub use neotales_ospm_archive as archive;
-pub use neotales_ospm_aur as aur_upstream;
+pub use neotales_ospm_archives::{aqua, archive, github, gitlab, release, win_installer};
 pub use neotales_ospm_brew_cli::Brew;
-pub use neotales_ospm_cargo_cli::Cargo;
-pub use neotales_ospm_chocolatey_cli as chocolatey_cli;
 pub use neotales_ospm_core::{
     Install, InstallFile, IsInstalled, List, Package, PackageName, Pin, QueryOptions, Remove,
     Search, Sources, Update, UpdateSources,
 };
-pub use neotales_ospm_dnf_cli as dnf_cli;
-pub use neotales_ospm_dotnet_tool::{DotnetError, DotnetTool, DotnetToolScope};
-pub use neotales_ospm_flatpak_cli as flatpak_cli;
 pub use neotales_ospm_freebsd_ports_cli::{FreeBsdPorts, PortOrigin, PortsError};
-pub use neotales_ospm_github as github;
-pub use neotales_ospm_gitlab as gitlab;
-pub use neotales_ospm_go_cli::Go;
-pub use neotales_ospm_macports_cli::{MacPorts, MacPortsError};
-pub use neotales_ospm_pacman_cli::Pacman;
-pub use neotales_ospm_pnpm_cli::Pnpm;
-pub use neotales_ospm_release as release;
-pub use neotales_ospm_scoop_cli as scoop_cli;
-pub use neotales_ospm_winget_cli as winget_cli;
-pub use neotales_ospm_yum_cli as yum_cli;
+pub use neotales_ospm_lang_tools::cargo::Cargo;
+pub use neotales_ospm_lang_tools::dotnet::{DotnetError, DotnetTool, DotnetToolScope};
+pub use neotales_ospm_lang_tools::go::Go;
+pub use neotales_ospm_lang_tools::pnpm::Pnpm;
+pub use neotales_ospm_lang_tools::{
+    cabal as cabal_cli, cargo as cargo_tool, composer as composer_cli, dotnet as dotnet_tool,
+    gem as gem_cli, go as go_tool, jbang as jbang_cli, luarocks as luarocks_cli, mint as mint_cli,
+    mix as mix_escript, pnpm as pnpm_tool, rv as rv_tool, uv as uv_tool,
+};
+pub use neotales_ospm_linux::apt_cli::Apt;
+pub use neotales_ospm_linux::pacman_cli::Pacman;
+pub use neotales_ospm_linux::{
+    apt as apt_native, aur as aur_upstream, dnf_cli, flatpak as flatpak_native, flatpak_cli,
+    pacman as pacman_native, rpm as rpm_native, yum_cli,
+};
+pub use neotales_ospm_macos::macports_cli::{MacPorts, MacPortsError};
+pub use neotales_ospm_windows::{chocolatey_cli, scoop_cli, winget as winget_native, winget_cli};
 
 pub use adapters::{
     AdapterError, Aur, AurRpcTransport, Chocolatey, Dnf, Flatpak, Scoop, UreqAurTransport, Winget,
@@ -87,7 +86,7 @@ pub struct ProviderInfo {
     pub origin: String,
 }
 
-/// All 16 provider IDs known to `vaelget-ospm` (all backed by upstream `vendor/rs-ospm` crates).
+/// All 25 provider IDs known to `vaelget-ospm` (all backed by upstream `vendor/rs-ospm` crates).
 pub const ALL_PROVIDERS: &[&str] = &[
     "apt",
     "pacman",
@@ -105,14 +104,34 @@ pub const ALL_PROVIDERS: &[&str] = &[
     "go",
     "dotnet",
     "pnpm",
+    "uv",
+    "gem",
+    "rv",
+    "mint",
+    "composer",
+    "jbang",
+    "mix",
+    "cabal",
+    "luarocks",
 ];
 
-/// Normalizes provider aliases (`choco` -> `chocolatey`, `freebsd-ports` -> `ports`, `dotnet-tool` -> `dotnet`).
+/// Normalizes provider aliases (`choco` -> `chocolatey`, `freebsd-ports` -> `ports`,
+/// `dotnet-tool` -> `dotnet`, `uv-tool` -> `uv`, `ruby` -> `gem`, `spinel` -> `rv`,
+/// `swift` -> `mint`, `php` -> `composer`, `elixir`/`mix-escript` -> `mix`,
+/// `haskell` -> `cabal`, `lua` -> `luarocks`).
 pub fn normalize_provider_name(provider: &str) -> &str {
     match provider {
         "choco" => "chocolatey",
         "freebsd-ports" => "ports",
         "dotnet-tool" => "dotnet",
+        "uv-tool" => "uv",
+        "ruby" => "gem",
+        "spinel" => "rv",
+        "swift" => "mint",
+        "php" => "composer",
+        "elixir" | "mix-escript" => "mix",
+        "haskell" => "cabal",
+        "lua" => "luarocks",
         other => other,
     }
 }
@@ -139,6 +158,15 @@ pub fn list_providers(host: TargetOs, probe: &dyn ExecutableProbe) -> Vec<Provid
                 "go" => ("go", "rs-ospm"),
                 "dotnet" => ("dotnet", "rs-ospm"),
                 "pnpm" => ("pnpm", "rs-ospm"),
+                "uv" => ("uv", "rs-ospm"),
+                "gem" => ("gem", "rs-ospm"),
+                "rv" => ("rv", "rs-ospm"),
+                "mint" => ("mint", "rs-ospm"),
+                "composer" => ("composer", "rs-ospm"),
+                "jbang" => ("jbang", "rs-ospm"),
+                "mix" => ("mix", "rs-ospm"),
+                "cabal" => ("cabal", "rs-ospm"),
+                "luarocks" => ("luarocks", "rs-ospm"),
                 _ => (id, "rs-ospm"),
             };
             ProviderInfo {
@@ -165,7 +193,22 @@ pub fn provider_applies(provider: &str, host: TargetOs) -> bool {
             | ("winget" | "chocolatey" | "scoop", TargetOs::Windows)
             | ("brew", TargetOs::Linux | TargetOs::Macos)
             | ("macports", TargetOs::Macos)
-            | ("cargo" | "go" | "dotnet" | "pnpm", _)
+            | ("mint", TargetOs::Macos | TargetOs::Linux)
+            | (
+                "cargo"
+                    | "go"
+                    | "dotnet"
+                    | "pnpm"
+                    | "uv"
+                    | "gem"
+                    | "rv"
+                    | "composer"
+                    | "jbang"
+                    | "mix"
+                    | "cabal"
+                    | "luarocks",
+                _,
+            )
     )
 }
 
@@ -238,12 +281,12 @@ pub fn plan_invocation_with_ctx(
                 Some(v) => format!("{pkg}-{v}"),
                 None => pkg,
             };
-            Ok(inv("dnf", &["install", "-y", "--", &spec]))
+            Ok(inv("dnf", &["install", "-y", &spec]))
         }
-        ("dnf", ProviderOp::Remove) => Ok(inv("dnf", &["remove", "-y", "--", &require_pkg()?])),
-        ("dnf", ProviderOp::Update) => Ok(inv("dnf", &["upgrade", "-y", "--", &require_pkg()?])),
+        ("dnf", ProviderOp::Remove) => Ok(inv("dnf", &["remove", "-y", &require_pkg()?])),
+        ("dnf", ProviderOp::Update) => Ok(inv("dnf", &["upgrade", "-y", &require_pkg()?])),
         ("dnf", ProviderOp::List) => Ok(inv("dnf", &["list", "--installed"])),
-        ("dnf", ProviderOp::Search) => Ok(inv("dnf", &["search", "--", &require_query()?])),
+        ("dnf", ProviderOp::Search) => Ok(inv("dnf", &["search", &require_query()?])),
         ("dnf", ProviderOp::Refresh) => Ok(inv("dnf", &["makecache"])),
 
         ("yum", ProviderOp::Install) => {
@@ -252,12 +295,12 @@ pub fn plan_invocation_with_ctx(
                 Some(v) => format!("{pkg}-{v}"),
                 None => pkg,
             };
-            Ok(inv("yum", &["install", "-y", "--", &spec]))
+            Ok(inv("yum", &["install", "-y", &spec]))
         }
-        ("yum", ProviderOp::Remove) => Ok(inv("yum", &["remove", "-y", "--", &require_pkg()?])),
-        ("yum", ProviderOp::Update) => Ok(inv("yum", &["update", "-y", "--", &require_pkg()?])),
+        ("yum", ProviderOp::Remove) => Ok(inv("yum", &["remove", "-y", &require_pkg()?])),
+        ("yum", ProviderOp::Update) => Ok(inv("yum", &["update", "-y", &require_pkg()?])),
         ("yum", ProviderOp::List) => Ok(inv("yum", &["list", "installed"])),
-        ("yum", ProviderOp::Search) => Ok(inv("yum", &["search", "--", &require_query()?])),
+        ("yum", ProviderOp::Search) => Ok(inv("yum", &["search", &require_query()?])),
         ("yum", ProviderOp::Refresh) => Ok(inv("yum", &["makecache"])),
 
         ("aur", ProviderOp::Install | ProviderOp::Update) => Err(CoreError::Unsupported(
@@ -588,6 +631,238 @@ pub fn plan_invocation_with_ctx(
         ("pnpm", ProviderOp::List) => Ok(inv("pnpm", &["list", "-g", "--json"])),
         ("pnpm", _) => Err(CoreError::Unsupported("pnpm operation unsupported")),
 
+        ("uv", ProviderOp::Install) => {
+            let pkg = require_pkg()?;
+            let spec = match &ctx.exact_version {
+                Some(v) => format!("{pkg}=={v}"),
+                None => pkg,
+            };
+            Ok(inv("uv", &["tool", "install", &spec]))
+        }
+        ("uv", ProviderOp::Remove) => Ok(inv("uv", &["tool", "uninstall", &require_pkg()?])),
+        ("uv", ProviderOp::Update) => Ok(inv("uv", &["tool", "upgrade", &require_pkg()?])),
+        ("uv", ProviderOp::List) => Ok(inv("uv", &["tool", "list"])),
+        ("uv", _) => Err(CoreError::Unsupported(
+            "uv tool does not support search/refresh",
+        )),
+
+        ("gem", ProviderOp::Install) => {
+            let pkg = require_pkg()?;
+            let mut args = vec!["install".to_owned()];
+            if ctx.scope == Some(InstallScope::User) {
+                args.push("--user-install".to_owned());
+            }
+            args.push("--no-document".to_owned());
+            if let Some(ref v) = ctx.exact_version {
+                args.push("-v".to_owned());
+                args.push(v.clone());
+            }
+            args.push(pkg);
+            Ok(Invocation {
+                program: "gem".to_owned(),
+                args,
+            })
+        }
+        ("gem", ProviderOp::Remove) => Ok(inv(
+            "gem",
+            &["uninstall", "--all", "--executables", &require_pkg()?],
+        )),
+        ("gem", ProviderOp::Update) => {
+            let pkg = require_pkg()?;
+            let mut args = vec!["update".to_owned()];
+            if ctx.scope == Some(InstallScope::User) {
+                args.push("--user-install".to_owned());
+            }
+            args.push("--no-document".to_owned());
+            args.push(pkg);
+            Ok(Invocation {
+                program: "gem".to_owned(),
+                args,
+            })
+        }
+        ("gem", ProviderOp::List) => Ok(inv("gem", &["list", "--local"])),
+        ("gem", ProviderOp::Search) => Ok(inv("gem", &["search", "--remote", &require_query()?])),
+        ("gem", ProviderOp::Refresh) => Err(CoreError::Unsupported("gem has no local refresh")),
+
+        ("rv", ProviderOp::Install) => {
+            let pkg = require_pkg()?;
+            let spec = match &ctx.exact_version {
+                Some(v) => format!("{pkg}@{v}"),
+                None => pkg,
+            };
+            Ok(inv("rv", &["tool", "install", &spec]))
+        }
+        ("rv", ProviderOp::Remove) => Ok(inv("rv", &["tool", "uninstall", &require_pkg()?])),
+        ("rv", ProviderOp::List) => Ok(inv("rv", &["tool", "list", "--format", "json"])),
+        ("rv", _) => Err(CoreError::Unsupported(
+            "rv tool supports install, remove, list",
+        )),
+
+        ("mint", ProviderOp::Install) => {
+            let raw = target.ok_or_else(|| {
+                CoreError::provider_failure(
+                    "MISSING_TARGET",
+                    "mint install requires owner/repo[@ver]",
+                )
+            })?;
+            let spec = match &ctx.exact_version {
+                Some(v) if !raw.contains('@') => {
+                    let candidate = format!("{raw}@{v}");
+                    mint_cli::MintPackage::new(&candidate)
+                        .map_err(|_| {
+                            CoreError::InvalidIdentity("invalid Mint package (`owner/repo[@ver]`)")
+                        })?
+                        .as_str()
+                        .to_owned()
+                }
+                _ => mint_cli::MintPackage::new(raw)
+                    .map_err(|_| {
+                        CoreError::InvalidIdentity("invalid Mint package (`owner/repo[@ver]`)")
+                    })?
+                    .as_str()
+                    .to_owned(),
+            };
+            Ok(inv("mint", &["install", &spec]))
+        }
+        ("mint", ProviderOp::Remove) => Ok(inv("mint", &["uninstall", &require_pkg()?])),
+        ("mint", ProviderOp::List) => Ok(inv("mint", &["list"])),
+        ("mint", _) => Err(CoreError::Unsupported(
+            "mint supports install, remove, list",
+        )),
+
+        ("composer", ProviderOp::Install) => {
+            let parsed = require_composer_pkg(target)?;
+            let spec = match &ctx.exact_version {
+                Some(v) => format!("{}:{v}", parsed.name()),
+                None => parsed.spec(),
+            };
+            Ok(inv(
+                "composer",
+                &["global", "require", "--no-interaction", &spec],
+            ))
+        }
+        ("composer", ProviderOp::Remove) => {
+            let parsed = require_composer_pkg(target)?;
+            Ok(inv(
+                "composer",
+                &["global", "remove", "--no-interaction", parsed.name()],
+            ))
+        }
+        ("composer", ProviderOp::Update) => {
+            let parsed = require_composer_pkg(target)?;
+            Ok(inv(
+                "composer",
+                &["global", "update", "--no-interaction", parsed.name()],
+            ))
+        }
+        ("composer", ProviderOp::List) => Ok(inv(
+            "composer",
+            &["global", "show", "--format=json", "--no-interaction"],
+        )),
+        ("composer", ProviderOp::Search) => Ok(inv(
+            "composer",
+            &["search", "--no-interaction", &require_query()?],
+        )),
+        ("composer", ProviderOp::Refresh) => Err(CoreError::Unsupported(
+            "composer global has no separate source refresh",
+        )),
+
+        ("jbang", ProviderOp::Install) => {
+            let raw = target.ok_or_else(|| {
+                CoreError::provider_failure(
+                    "MISSING_TARGET",
+                    "jbang requires an app script/GAV ref",
+                )
+            })?;
+            let parsed = jbang_cli::JbangAppRef::new(raw)
+                .map_err(|_| CoreError::InvalidIdentity("invalid JBang app reference"))?;
+            Ok(inv("jbang", &["app", "install", parsed.as_str()]))
+        }
+        ("jbang", ProviderOp::Remove) => Ok(inv("jbang", &["app", "uninstall", &require_pkg()?])),
+        ("jbang", ProviderOp::List) => Ok(inv("jbang", &["app", "list"])),
+        ("jbang", _) => Err(CoreError::Unsupported(
+            "jbang supports install, remove, list",
+        )),
+
+        ("mix", ProviderOp::Install) => {
+            let pkg = require_pkg()?;
+            let mut args = vec!["escript.install".to_owned(), "hex".to_owned(), pkg];
+            if let Some(ref v) = ctx.exact_version {
+                args.push(v.clone());
+            }
+            args.push("--force".to_owned());
+            Ok(Invocation {
+                program: "mix".to_owned(),
+                args,
+            })
+        }
+        ("mix", ProviderOp::Remove) => Ok(inv("mix", &["escript.uninstall", &require_pkg()?])),
+        ("mix", ProviderOp::List) => Ok(inv("mix", &["escript"])),
+        ("mix", _) => Err(CoreError::Unsupported(
+            "mix escript supports install, remove, list",
+        )),
+
+        ("cabal", ProviderOp::Install) => {
+            let pkg = require_pkg()?;
+            let spec = match &ctx.exact_version {
+                Some(v) => format!("{pkg}-{v}"),
+                None => pkg,
+            };
+            Ok(inv("cabal", &["install", &spec]))
+        }
+        ("cabal", ProviderOp::List) => {
+            Ok(inv("cabal", &["list", "--installed", "--simple-output"]))
+        }
+        ("cabal", ProviderOp::Search) => Ok(inv(
+            "cabal",
+            &["list", "--simple-output", &require_query()?],
+        )),
+        ("cabal", ProviderOp::Refresh) => Ok(inv("cabal", &["update"])),
+        ("cabal", _) => Err(CoreError::Unsupported(
+            "cabal does not manage binary uninstall/update",
+        )),
+
+        ("luarocks", ProviderOp::Install) => {
+            let pkg = require_pkg()?;
+            let mut args = Vec::new();
+            if ctx.scope == Some(InstallScope::User) {
+                args.push("--local".to_owned());
+            }
+            args.push("install".to_owned());
+            args.push(pkg);
+            if let Some(ref v) = ctx.exact_version {
+                args.push(v.clone());
+            }
+            Ok(Invocation {
+                program: "luarocks".to_owned(),
+                args,
+            })
+        }
+        ("luarocks", ProviderOp::Remove) => {
+            let pkg = require_pkg()?;
+            let args = if ctx.scope == Some(InstallScope::User) {
+                vec!["--local", "remove", &pkg]
+            } else {
+                vec!["remove", &pkg]
+            };
+            Ok(inv("luarocks", &args))
+        }
+        ("luarocks", ProviderOp::List) => {
+            let args = if ctx.scope == Some(InstallScope::User) {
+                vec!["--local", "list", "--porcelain"]
+            } else {
+                vec!["list", "--porcelain"]
+            };
+            Ok(inv("luarocks", &args))
+        }
+        ("luarocks", ProviderOp::Search) => Ok(inv(
+            "luarocks",
+            &["search", "--porcelain", &require_query()?],
+        )),
+        ("luarocks", _) => Err(CoreError::Unsupported(
+            "luarocks does not support update/refresh",
+        )),
+
         _ => Err(CoreError::provider_failure(
             "UNKNOWN_PROVIDER",
             format!("unknown provider: {provider}"),
@@ -869,6 +1144,14 @@ fn require_port_origin(target: Option<&str>) -> Outcome<PortOrigin> {
     PortOrigin::new(raw).map_err(|_| {
         CoreError::InvalidIdentity("invalid FreeBSD port origin (expected `<category>/<port>`)")
     })
+}
+
+fn require_composer_pkg(target: Option<&str>) -> Outcome<composer_cli::ComposerPackage> {
+    let raw = target.ok_or_else(|| {
+        CoreError::provider_failure("MISSING_TARGET", "composer requires vendor/package")
+    })?;
+    composer_cli::ComposerPackage::new(raw)
+        .map_err(|_| CoreError::InvalidIdentity("invalid Composer package (`vendor/package`)"))
 }
 
 fn validate_go_module_target(raw: &str) -> Outcome<()> {
