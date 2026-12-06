@@ -6,9 +6,10 @@ use neotales_ospm_core::{Install, List, PackageName, QueryOptions, Search};
 use vaelget_core::{InstallScope, TargetOs};
 use vaelget_ospm::{
     AdapterError, Apt, Aur, AurRpcTransport, Brew, CancellationToken, Cargo, Chocolatey, Dnf,
-    ExecutableProbe, Flatpak, Go, Invocation, Pacman, Pnpm, ProcessError, ProcessEvent,
-    ProcessRunner, ProviderContext, ProviderOp, Scoop, SystemRunner, Winget, Yum,
-    execute_operation, list_providers, plan_invocation_with_ctx,
+    DotnetTool, ExecutableProbe, Flatpak, FreeBsdPorts, Go, Invocation, MacPorts, Pacman, Pnpm,
+    PortOrigin, ProcessError, ProcessEvent, ProcessRunner, ProviderContext, ProviderOp, Scoop,
+    SystemRunner, Winget, Yum, aur_upstream, chocolatey_cli, dnf_cli, execute_operation,
+    flatpak_cli, list_providers, plan_invocation_with_ctx, scoop_cli, winget_cli, yum_cli,
 };
 
 #[derive(Debug)]
@@ -194,10 +195,20 @@ fn system_runner_handles_large_output_without_pipe_deadlock() {
 fn lists_providers_with_applicability_and_availability() {
     let probe = FakeProbe(&["apt-get", "cargo", "flatpak"]);
     let providers = list_providers(TargetOs::Linux, &probe);
+    assert_eq!(providers.len(), 16);
+    assert!(providers.iter().all(|p| p.origin == "rs-ospm"));
     let apt = providers.iter().find(|p| p.id == "apt").unwrap();
     assert!(apt.applies_to_host);
     assert!(apt.available);
     assert_eq!(apt.origin, "rs-ospm");
+
+    let dotnet = providers.iter().find(|p| p.id == "dotnet").unwrap();
+    assert!(dotnet.applies_to_host);
+    assert_eq!(dotnet.executable, "dotnet");
+
+    let ports = providers.iter().find(|p| p.id == "ports").unwrap();
+    assert!(!ports.applies_to_host);
+    assert_eq!(ports.executable, "make");
 
     let flatpak = providers.iter().find(|p| p.id == "flatpak").unwrap();
     assert!(flatpak.applies_to_host);
@@ -212,6 +223,70 @@ fn lists_providers_with_applicability_and_availability() {
 }
 
 #[test]
+fn plans_dotnet_macports_and_freebsd_ports() {
+    let dt_plan = plan_invocation_with_ctx(
+        "dotnet-tool",
+        ProviderOp::Install,
+        Some("dotnetsay"),
+        &ProviderContext {
+            scope: None,
+            exact_version: Some("2.1.7".to_owned()),
+        },
+    )
+    .unwrap();
+    assert_eq!(dt_plan.program, "dotnet");
+    assert_eq!(
+        dt_plan.args,
+        vec![
+            "tool",
+            "install",
+            "--global",
+            "--version",
+            "2.1.7",
+            "dotnetsay"
+        ]
+    );
+
+    let mp_plan = plan_invocation_with_ctx(
+        "macports",
+        ProviderOp::Search,
+        Some("ripgrep"),
+        &ProviderContext::default(),
+    )
+    .unwrap();
+    assert_eq!(mp_plan.program, "port");
+    assert_eq!(mp_plan.args, vec!["search", "--line", "--", "ripgrep"]);
+
+    let ports_plan = plan_invocation_with_ctx(
+        "freebsd-ports",
+        ProviderOp::Install,
+        Some("textproc/ripgrep"),
+        &ProviderContext::default(),
+    )
+    .unwrap();
+    assert_eq!(ports_plan.program, "make");
+    assert_eq!(
+        ports_plan.args,
+        vec![
+            "-C",
+            "/usr/ports/textproc/ripgrep",
+            "BATCH=yes",
+            "install",
+            "clean"
+        ]
+    );
+    assert!(
+        plan_invocation_with_ctx(
+            "ports",
+            ProviderOp::Install,
+            Some("not-an-origin"),
+            &ProviderContext::default()
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn rs_ospm_submodule_backends_instantiate_and_link() {
     let _ = Apt::new();
     let _ = Pacman::new();
@@ -219,4 +294,15 @@ fn rs_ospm_submodule_backends_instantiate_and_link() {
     let _ = Brew::new();
     let _ = Go::new();
     let _ = Pnpm::new();
+    let _ = DotnetTool::new();
+    let _ = FreeBsdPorts::new();
+    let _ = MacPorts::new();
+    let _ = PortOrigin::new("textproc/ripgrep").unwrap();
+    let _ = dnf_cli::Dnf::new();
+    let _ = yum_cli::Yum::new();
+    let _ = aur_upstream::Aur::new();
+    let _ = flatpak_cli::Flatpak::new();
+    let _ = scoop_cli::Scoop::new();
+    let _ = chocolatey_cli::Chocolatey::new();
+    let _ = winget_cli::Winget::new();
 }

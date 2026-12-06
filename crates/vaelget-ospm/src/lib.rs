@@ -11,18 +11,28 @@ use std::sync::Arc;
 pub use neotales_ospm_apt_cli::Apt;
 pub use neotales_ospm_aqua as aqua;
 pub use neotales_ospm_archive as archive;
+pub use neotales_ospm_aur as aur_upstream;
 pub use neotales_ospm_brew_cli::Brew;
 pub use neotales_ospm_cargo_cli::Cargo;
+pub use neotales_ospm_chocolatey_cli as chocolatey_cli;
 pub use neotales_ospm_core::{
     Install, InstallFile, IsInstalled, List, Package, PackageName, Pin, QueryOptions, Remove,
     Search, Sources, Update, UpdateSources,
 };
+pub use neotales_ospm_dnf_cli as dnf_cli;
+pub use neotales_ospm_dotnet_tool::{DotnetError, DotnetTool, DotnetToolScope};
+pub use neotales_ospm_flatpak_cli as flatpak_cli;
+pub use neotales_ospm_freebsd_ports_cli::{FreeBsdPorts, PortOrigin, PortsError};
 pub use neotales_ospm_github as github;
 pub use neotales_ospm_gitlab as gitlab;
 pub use neotales_ospm_go_cli::Go;
+pub use neotales_ospm_macports_cli::{MacPorts, MacPortsError};
 pub use neotales_ospm_pacman_cli::Pacman;
 pub use neotales_ospm_pnpm_cli::Pnpm;
 pub use neotales_ospm_release as release;
+pub use neotales_ospm_scoop_cli as scoop_cli;
+pub use neotales_ospm_winget_cli as winget_cli;
+pub use neotales_ospm_yum_cli as yum_cli;
 
 pub use adapters::{
     AdapterError, Aur, AurRpcTransport, Chocolatey, Dnf, Flatpak, Scoop, UreqAurTransport, Winget,
@@ -77,7 +87,7 @@ pub struct ProviderInfo {
     pub origin: String,
 }
 
-/// All provider IDs known to `vaelget-ospm`.
+/// All 16 provider IDs known to `vaelget-ospm` (all backed by upstream `vendor/rs-ospm` crates).
 pub const ALL_PROVIDERS: &[&str] = &[
     "apt",
     "pacman",
@@ -89,15 +99,20 @@ pub const ALL_PROVIDERS: &[&str] = &[
     "chocolatey",
     "scoop",
     "brew",
+    "macports",
+    "ports",
     "cargo",
     "go",
+    "dotnet",
     "pnpm",
 ];
 
-/// Normalizes provider aliases (`choco` -> `chocolatey`).
+/// Normalizes provider aliases (`choco` -> `chocolatey`, `freebsd-ports` -> `ports`, `dotnet-tool` -> `dotnet`).
 pub fn normalize_provider_name(provider: &str) -> &str {
     match provider {
         "choco" => "chocolatey",
+        "freebsd-ports" => "ports",
+        "dotnet-tool" => "dotnet",
         other => other,
     }
 }
@@ -110,18 +125,21 @@ pub fn list_providers(host: TargetOs, probe: &dyn ExecutableProbe) -> Vec<Provid
             let (exe, origin) = match id {
                 "apt" => ("apt-get", "rs-ospm"),
                 "pacman" => ("pacman", "rs-ospm"),
-                "dnf" => ("dnf", "vaelget-ospm"),
-                "yum" => ("yum", "vaelget-ospm"),
-                "aur" => ("pacman", "vaelget-ospm"),
-                "flatpak" => ("flatpak", "vaelget-ospm"),
-                "winget" => ("winget", "vaelget-ospm"),
-                "chocolatey" => ("choco", "vaelget-ospm"),
-                "scoop" => ("scoop", "vaelget-ospm"),
+                "dnf" => ("dnf", "rs-ospm"),
+                "yum" => ("yum", "rs-ospm"),
+                "aur" => ("pacman", "rs-ospm"),
+                "flatpak" => ("flatpak", "rs-ospm"),
+                "winget" => ("winget", "rs-ospm"),
+                "chocolatey" => ("choco", "rs-ospm"),
+                "scoop" => ("scoop", "rs-ospm"),
                 "brew" => ("brew", "rs-ospm"),
+                "macports" => ("port", "rs-ospm"),
+                "ports" => ("make", "rs-ospm"),
                 "cargo" => ("cargo", "rs-ospm"),
                 "go" => ("go", "rs-ospm"),
+                "dotnet" => ("dotnet", "rs-ospm"),
                 "pnpm" => ("pnpm", "rs-ospm"),
-                _ => (id, "vaelget-ospm"),
+                _ => (id, "rs-ospm"),
             };
             ProviderInfo {
                 id: id.to_owned(),
@@ -146,7 +164,8 @@ pub fn provider_applies(provider: &str, host: TargetOs) -> bool {
             )
             | ("winget" | "chocolatey" | "scoop", TargetOs::Windows)
             | ("brew", TargetOs::Linux | TargetOs::Macos)
-            | ("cargo" | "go" | "pnpm", _)
+            | ("macports", TargetOs::Macos)
+            | ("cargo" | "go" | "dotnet" | "pnpm", _)
     )
 }
 
@@ -452,6 +471,72 @@ pub fn plan_invocation_with_ctx(
         ("brew", ProviderOp::List) => Ok(inv("brew", &["info", "--json=v2", "--installed"])),
         ("brew", ProviderOp::Search) => Ok(inv("brew", &["search", "--", &require_query()?])),
         ("brew", ProviderOp::Refresh) => Ok(inv("brew", &["update"])),
+
+        ("macports", ProviderOp::Install) => Ok(inv("port", &["install", "--", &require_pkg()?])),
+        ("macports", ProviderOp::Remove) => Ok(inv("port", &["uninstall", "--", &require_pkg()?])),
+        ("macports", ProviderOp::Update) => Ok(inv("port", &["upgrade", "--", &require_pkg()?])),
+        ("macports", ProviderOp::List) => Ok(inv("port", &["installed"])),
+        ("macports", ProviderOp::Search) => {
+            Ok(inv("port", &["search", "--line", "--", &require_query()?]))
+        }
+        ("macports", ProviderOp::Refresh) => Ok(inv("port", &["selfupdate"])),
+
+        ("ports", ProviderOp::Install) => {
+            let origin = require_port_origin(target)?;
+            let port_dir = format!("/usr/ports/{origin}");
+            Ok(inv(
+                "make",
+                &["-C", &port_dir, "BATCH=yes", "install", "clean"],
+            ))
+        }
+        ("ports", ProviderOp::Remove) => {
+            let origin = require_port_origin(target)?;
+            let port_dir = format!("/usr/ports/{origin}");
+            Ok(inv("make", &["-C", &port_dir, "deinstall"]))
+        }
+        ("ports", ProviderOp::Update) => Err(CoreError::Unsupported(
+            "freebsd ports upgrades require explicit port rebuild",
+        )),
+        ("ports", ProviderOp::List) => Ok(inv("pkg", &["info", "-ao"])),
+        ("ports", ProviderOp::Search) => {
+            let q = require_query()?;
+            let key_arg = format!("key={q}");
+            Ok(inv("make", &["-C", "/usr/ports", "quicksearch", &key_arg]))
+        }
+        ("ports", ProviderOp::Refresh) => Err(CoreError::Unsupported(
+            "freebsd ports tree sync is managed explicitly (e.g. git pull /usr/ports)",
+        )),
+
+        ("dotnet", ProviderOp::Install) => {
+            let pkg = require_pkg()?;
+            let mut args = vec![
+                "tool".to_owned(),
+                "install".to_owned(),
+                "--global".to_owned(),
+            ];
+            if let Some(ref v) = ctx.exact_version {
+                args.push("--version".to_owned());
+                args.push(v.clone());
+            }
+            args.push(pkg);
+            Ok(Invocation {
+                program: "dotnet".to_owned(),
+                args,
+            })
+        }
+        ("dotnet", ProviderOp::Remove) => Ok(inv(
+            "dotnet",
+            &["tool", "uninstall", "--global", &require_pkg()?],
+        )),
+        ("dotnet", ProviderOp::Update) => Ok(inv(
+            "dotnet",
+            &["tool", "update", "--global", &require_pkg()?],
+        )),
+        ("dotnet", ProviderOp::List) => Ok(inv("dotnet", &["tool", "list", "--global"])),
+        ("dotnet", ProviderOp::Search) => Ok(inv("dotnet", &["tool", "search", &require_query()?])),
+        ("dotnet", ProviderOp::Refresh) => {
+            Err(CoreError::Unsupported("dotnet tool has no local refresh"))
+        }
 
         ("cargo", ProviderOp::Install) => {
             let pkg = require_pkg()?;
@@ -772,6 +857,18 @@ where
             })
         }
     }
+}
+
+fn require_port_origin(target: Option<&str>) -> Outcome<PortOrigin> {
+    let raw = target.ok_or_else(|| {
+        CoreError::provider_failure(
+            "MISSING_TARGET",
+            "ports operation requires `<category>/<port>`",
+        )
+    })?;
+    PortOrigin::new(raw).map_err(|_| {
+        CoreError::InvalidIdentity("invalid FreeBSD port origin (expected `<category>/<port>`)")
+    })
 }
 
 fn validate_go_module_target(raw: &str) -> Outcome<()> {
