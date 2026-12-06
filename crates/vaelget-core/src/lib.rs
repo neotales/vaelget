@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod checksum;
+pub mod journal;
 pub mod path_safety;
 pub mod target;
 
@@ -11,6 +12,9 @@ use std::{error::Error, fmt};
 use serde::{Deserialize, Serialize};
 
 pub use checksum::{Checksum, blake3_hex, sha256_hex};
+pub use journal::{
+    InstallJournal, InstalledArtifact, InstalledPackage, MemoryJournal, now_epoch_string,
+};
 pub use path_safety::{
     is_dangerous_file_extension, validate_env_key, validate_exec_ref, validate_extension,
     validate_filename, validate_mime_type, validate_registry_subkey, validate_relative_path,

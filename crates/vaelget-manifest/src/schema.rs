@@ -629,6 +629,13 @@ impl VaelManifest {
         Self::parse(&content, format)
     }
 
+    /// Validates this manifest and serializes it to canonical TOML text.
+    pub fn to_toml_string(&self) -> Outcome<String> {
+        self.validate()?;
+        toml::to_string_pretty(self)
+            .map_err(|e| CoreError::Manifest(format!("failed to serialize TOML manifest: {e}")))
+    }
+
     /// Validates all fields, SemVer version, `[demands]`, kind invariants, and actions.
     pub fn validate(&self) -> Outcome<()> {
         if self.schema_version != 1 {

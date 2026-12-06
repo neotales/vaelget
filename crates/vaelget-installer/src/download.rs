@@ -1,9 +1,13 @@
 //! Hardened download, mandatory checksum verification, and bounded archive
 //! extraction for `kind = "external"` manifests and remote `.vpkg` artifacts.
 
-use std::fs::{self, File};
+use std::fs;
+#[cfg(feature = "network")]
+use std::fs::File;
+#[cfg(feature = "network")]
 use std::io::{self, Read};
 use std::path::Path;
+#[cfg(feature = "network")]
 use std::time::Duration;
 
 use tempfile::NamedTempFile;
@@ -14,6 +18,7 @@ use crate::archive::{EphemeralDirSink, ExtractionBudget, extract_archive_file};
 
 /// Maximum compressed download size (512 MiB).
 pub const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+#[cfg(feature = "network")]
 const MAX_HTTPS_REDIRECTS: usize = 5;
 
 /// Downloads (HTTPS with zero HTTP-downgrade redirects, or explicit `file://`),
@@ -95,56 +100,67 @@ pub fn download_to_path(url: &str, dest_path: &Path, allow_file_urls: bool) -> O
         return Ok(());
     }
 
-    let mut current = url.to_owned();
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(60))
-        .redirects(0)
-        .build();
-
-    for hop in 0..=MAX_HTTPS_REDIRECTS {
-        if !current.starts_with("https://") {
-            return Err(CoreError::Installer(format!(
-                "refusing non-HTTPS download URL: {current}"
-            )));
-        }
-        let resp = agent.get(&current).call().map_err(|e| {
-            CoreError::Installer(format!("HTTPS download failed for {current}: {e}"))
-        })?;
-
-        let status = resp.status();
-        if (300..400).contains(&status) {
-            if hop == MAX_HTTPS_REDIRECTS {
-                return Err(CoreError::Installer(
-                    "too many HTTPS redirects while downloading artifact".to_owned(),
-                ));
-            }
-            let location = resp.header("Location").ok_or_else(|| {
-                CoreError::Installer("redirect response missing Location header".to_owned())
-            })?;
-            if !location.starts_with("https://") {
-                return Err(CoreError::Installer(format!(
-                    "refusing redirect to non-HTTPS URL: {location}"
-                )));
-            }
-            current = location.to_owned();
-            continue;
-        }
-
-        let mut out_file = File::create(dest_path)?;
-        let mut reader = resp.into_reader().take(MAX_DOWNLOAD_BYTES + 1);
-        let copied = io::copy(&mut reader, &mut out_file)?;
-        if copied > MAX_DOWNLOAD_BYTES {
-            let _ = fs::remove_file(dest_path);
-            return Err(CoreError::Archive(
-                "download exceeds 512 MiB limit".to_owned(),
-            ));
-        }
-        return Ok(());
+    #[cfg(not(feature = "network"))]
+    {
+        let _ = (url, dest_path);
+        Err(CoreError::Unsupported(
+            "HTTPS external downloads require the `network` feature on `vaelget-installer`",
+        ))
     }
 
-    Err(CoreError::Installer(
-        "HTTPS redirect loop exceeded limit".to_owned(),
-    ))
+    #[cfg(feature = "network")]
+    {
+        let mut current = url.to_owned();
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(60))
+            .redirects(0)
+            .build();
+
+        for hop in 0..=MAX_HTTPS_REDIRECTS {
+            if !current.starts_with("https://") {
+                return Err(CoreError::Installer(format!(
+                    "refusing non-HTTPS download URL: {current}"
+                )));
+            }
+            let resp = agent.get(&current).call().map_err(|e| {
+                CoreError::Installer(format!("HTTPS download failed for {current}: {e}"))
+            })?;
+
+            let status = resp.status();
+            if (300..400).contains(&status) {
+                if hop == MAX_HTTPS_REDIRECTS {
+                    return Err(CoreError::Installer(
+                        "too many HTTPS redirects while downloading artifact".to_owned(),
+                    ));
+                }
+                let location = resp.header("Location").ok_or_else(|| {
+                    CoreError::Installer("redirect response missing Location header".to_owned())
+                })?;
+                if !location.starts_with("https://") {
+                    return Err(CoreError::Installer(format!(
+                        "refusing redirect to non-HTTPS URL: {location}"
+                    )));
+                }
+                current = location.to_owned();
+                continue;
+            }
+
+            let mut out_file = File::create(dest_path)?;
+            let mut reader = resp.into_reader().take(MAX_DOWNLOAD_BYTES + 1);
+            let copied = io::copy(&mut reader, &mut out_file)?;
+            if copied > MAX_DOWNLOAD_BYTES {
+                let _ = fs::remove_file(dest_path);
+                return Err(CoreError::Archive(
+                    "download exceeds 512 MiB limit".to_owned(),
+                ));
+            }
+            return Ok(());
+        }
+
+        Err(CoreError::Installer(
+            "HTTPS redirect loop exceeded limit".to_owned(),
+        ))
+    }
 }
 
 fn resolve_source_url(source: &ExternalSource) -> Outcome<String> {

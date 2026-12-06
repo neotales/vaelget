@@ -8,22 +8,31 @@ rust-version.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+default = ["vpkg", "script", "network"]
+vpkg = ["dep:vaelget-vpkg"]
+script = ["dep:vaelget-script"]
+network = ["dep:ureq"]
+
 [dependencies]
-base64 = "0.22"
 flate2 = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 tar = "0.4"
 tempfile = "3"
-ureq = { version = "2.12", default-features = false, features = ["tls"] }
+ureq = { version = "2.12", default-features = false, features = ["tls"], optional = true }
 vaelget-config = { path = "../vaelget-config" }
 vaelget-core = { path = "../vaelget-core" }
 vaelget-manifest = { path = "../vaelget-manifest" }
-vaelget-state = { path = "../vaelget-state" }
+vaelget-script = { path = "../vaelget-script", optional = true }
+vaelget-vpkg = { path = "../vaelget-vpkg", optional = true }
 xz2 = "0.1"
 zip = { version = "9.5", default-features = false, features = ["deflate"] }
 zstd = "0.14"
+
+[dev-dependencies]
+vaelget-state = { path = "../vaelget-state" }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

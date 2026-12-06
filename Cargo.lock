@@ -2908,7 +2908,6 @@ dependencies = [
 name = "vaelget-installer"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
  "flate2",
  "serde",
  "serde_json",
@@ -2919,7 +2918,9 @@ dependencies = [
  "vaelget-config",
  "vaelget-core",
  "vaelget-manifest",
+ "vaelget-script",
  "vaelget-state",
+ "vaelget-vpkg",
  "winreg",
  "xz2",
  "zip",
@@ -3066,13 +3067,11 @@ dependencies = [
  "serde_json",
  "tar",
  "tempfile",
- "toml",
  "vaelget-config",
  "vaelget-core",
  "vaelget-installer",
  "vaelget-manifest",
  "vaelget-registry",
- "vaelget-script",
  "vaelget-state",
  "vaelget-vpkg",
 ]
