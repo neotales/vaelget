@@ -1,0 +1,21 @@
+[package]
+name = "vaelget-config"
+description = "Strict configuration validation, Neoenv tool profile parsing, and cross-platform safe root resolution for Vaelget"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_yaml_ng = "0.10"
+toml = "0.8"
+vaelget-core = { path = "../vaelget-core" }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

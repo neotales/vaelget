@@ -1,0 +1,735 @@
+//! Strict SQLite state store for sources, exact pins, bundle plans, and
+//! installed package artifact journals.
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
+use vaelget_core::{
+    CoreError, InstallScope, Outcome, PackageId, PackageIdentity, ProviderId, sha256_hex,
+};
+
+const STATE_TABLE_DDL: &[(&str, &str)] = &[
+    (
+        "schema_migrations",
+        "CREATE TABLE schema_migrations(version INTEGER NOT NULL PRIMARY KEY CHECK(version=1))",
+    ),
+    (
+        "sources",
+        "CREATE TABLE sources(driver TEXT NOT NULL,scope TEXT NOT NULL,name TEXT NOT NULL,location TEXT NOT NULL,PRIMARY KEY(driver,scope,name))",
+    ),
+    (
+        "pins",
+        "CREATE TABLE pins(driver TEXT NOT NULL,name TEXT NOT NULL,version TEXT NOT NULL,PRIMARY KEY(driver,name))",
+    ),
+    (
+        "bundle_plans",
+        "CREATE TABLE bundle_plans(digest TEXT NOT NULL PRIMARY KEY,intents BLOB NOT NULL)",
+    ),
+    (
+        "installed_packages",
+        "CREATE TABLE installed_packages(id TEXT NOT NULL,scope TEXT NOT NULL,version TEXT NOT NULL,kind TEXT NOT NULL,source TEXT NOT NULL,manifest_sha256 TEXT NOT NULL,installed_at TEXT NOT NULL,PRIMARY KEY(id,scope))",
+    ),
+    (
+        "installed_artifacts",
+        "CREATE TABLE installed_artifacts(id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,package_id TEXT NOT NULL,scope TEXT NOT NULL,seq INTEGER NOT NULL,kind TEXT NOT NULL,path TEXT NOT NULL,sha256 TEXT,metadata_json TEXT NOT NULL)",
+    ),
+];
+
+/// SQLite-backed store for sources, exact pins, bundle plans, and installed
+/// package journals.
+pub struct StateStore {
+    connection: rusqlite::Connection,
+}
+
+/// A normalized source key and its metadata.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Source {
+    /// Driver / provider ID.
+    pub driver: String,
+    /// Scope (e.g. `"user"` or `"global"`).
+    pub scope: String,
+    /// Unique source name.
+    pub name: String,
+    /// Source URL or location.
+    pub location: String,
+}
+
+/// A desired package intent captured in a persisted bundle plan.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BundlePlan {
+    /// SHA-256 hex digest of the canonical encoded plan bytes.
+    pub digest: String,
+    /// Normalized package identities.
+    pub intents: Vec<PackageIdentity>,
+}
+
+/// A stored exact version pin.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Pin {
+    /// Driver / provider ID.
+    pub driver: String,
+    /// Provider-native package name.
+    pub name: String,
+    /// Pinned exact version.
+    pub version: String,
+}
+
+/// An installed Vaelget package record.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InstalledPackage {
+    /// Validated package identifier.
+    pub id: String,
+    /// Install scope (`user` or `global`).
+    pub scope: InstallScope,
+    /// Installed version.
+    pub version: String,
+    /// Package kind (`package`, `meta`, `external`).
+    pub kind: String,
+    /// Origin descriptor (e.g., local `.vpkg`, registry, external URL).
+    pub source: String,
+    /// SHA-256 hex digest of the manifest or archive.
+    pub manifest_sha256: String,
+    /// Unix epoch timestamp string when installed.
+    pub installed_at: String,
+}
+
+/// A single recorded filesystem artifact created during package installation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InstalledArtifact {
+    /// Monotonic per-package sequence order (used for reverse rollback/uninstall).
+    pub seq: i64,
+    /// Artifact kind (`dir`, `file`, `bin`, `font`, `icon`, `desktop`, `menu`, `mime`).
+    pub kind: String,
+    /// Absolute path on the target root where the artifact was written.
+    pub path: String,
+    /// SHA-256 hex digest for regular file artifacts (`None` for directories).
+    pub sha256: Option<String>,
+    /// Optional structured JSON metadata (e.g., MIME/extension info or created-by-us flag).
+    pub metadata_json: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanEncoding {
+    format: u32,
+    intents: Vec<PlanIntent>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanIntent {
+    driver: String,
+    name: String,
+    version: Option<String>,
+}
+
+impl StateStore {
+    /// Opens the database at `path` and atomically applies/validates schema v1.
+    pub fn open(path: impl AsRef<Path>) -> Outcome<Self> {
+        let mut connection = rusqlite::Connection::open(path)
+            .map_err(|error| store_error(error, "could not open state database"))?;
+        connection
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|error| {
+                store_error(error, "could not configure database contention timeout")
+            })?;
+        migrate(&mut connection)?;
+        Ok(Self { connection })
+    }
+
+    /// Adds or updates validated sources inside one transaction.
+    pub fn import_sources(&mut self, sources: &[Source]) -> Outcome<()> {
+        for source in sources {
+            validate_source(source)?;
+        }
+        let transaction = self
+            .connection
+            .transaction()
+            .map_err(|error| store_error(error, "could not begin source import"))?;
+        for source in sources {
+            transaction
+                .execute(
+                    "INSERT INTO sources VALUES(?1,?2,?3,?4) ON CONFLICT(driver,scope,name) DO UPDATE SET location=excluded.location",
+                    [&source.driver, &source.scope, &source.name, &source.location],
+                )
+                .map_err(|error| store_error(error, "could not import sources"))?;
+        }
+        transaction
+            .commit()
+            .map_err(|error| store_error(error, "could not commit source import"))
+    }
+
+    /// Lists all validated sources in stable key order.
+    pub fn sources(&self) -> Outcome<Vec<Source>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT driver,scope,name,location FROM sources ORDER BY driver,scope,name")
+            .map_err(|error| store_error(error, "could not read sources"))?;
+        let rows = statement
+            .query_map([], |row| Ok(read_source(row)))
+            .map_err(|error| store_error(error, "could not read sources"))?;
+        rows.map(|row| {
+            let source = row
+                .map_err(|error| store_error(error, "could not read sources"))?
+                .map_err(record_error)?;
+            validate_source(&source).map_err(record_error)?;
+            Ok(source)
+        })
+        .collect()
+    }
+
+    /// Removes a source by its composite key; repeating removal is safe.
+    pub fn remove_source(&self, driver: &str, scope: &str, name: &str) -> Outcome<()> {
+        self.connection
+            .execute(
+                "DELETE FROM sources WHERE driver=?1 AND scope=?2 AND name=?3",
+                [driver, scope, name],
+            )
+            .map_err(|error| store_error(error, "could not remove source"))?;
+        Ok(())
+    }
+
+    /// Atomically records an exact package version pin; identical repeats are idempotent.
+    pub fn pin(&self, identity: &PackageIdentity, observed_version: &str) -> Outcome<()> {
+        if observed_version.trim().is_empty() {
+            return Err(CoreError::InvalidIdentity("pin version is empty"));
+        }
+        if identity
+            .exact_version()
+            .is_some_and(|v| v != observed_version)
+        {
+            return Err(CoreError::provider_failure(
+                "PIN_CONFLICT",
+                "requested version differs from observed version",
+            ));
+        }
+        let transaction = self
+            .connection
+            .unchecked_transaction()
+            .map_err(|error| store_error(error, "could not begin pin transaction"))?;
+        transaction
+            .execute(
+                "INSERT INTO pins VALUES(?1,?2,?3) ON CONFLICT(driver,name) DO NOTHING",
+                [
+                    identity.provider().as_str(),
+                    identity.name(),
+                    observed_version,
+                ],
+            )
+            .map_err(|error| store_error(error, "could not save pin"))?;
+        let existing = transaction
+            .query_row(
+                "SELECT driver,name,version FROM pins WHERE driver=?1 AND name=?2",
+                [identity.provider().as_str(), identity.name()],
+                |row| Ok(read_pin(row)),
+            )
+            .map_err(|error| store_error(error, "could not read pin"))?
+            .map_err(record_error)?;
+        validate_pin(&existing).map_err(record_error)?;
+        if existing.version != observed_version {
+            return Err(CoreError::provider_failure(
+                "PIN_CONFLICT",
+                "a different version is already pinned",
+            ));
+        }
+        transaction
+            .commit()
+            .map_err(|error| store_error(error, "could not commit pin"))?;
+        Ok(())
+    }
+
+    /// Removes a package pin; repeating removal is safe.
+    pub fn unpin(&self, driver: &str, name: &str) -> Outcome<()> {
+        self.connection
+            .execute(
+                "DELETE FROM pins WHERE driver=?1 AND name=?2",
+                [driver, name],
+            )
+            .map_err(|error| store_error(error, "could not remove pin"))?;
+        Ok(())
+    }
+
+    /// Lists all validated pins in stable driver/name order.
+    pub fn pins(&self) -> Outcome<Vec<Pin>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT driver,name,version FROM pins ORDER BY driver,name")
+            .map_err(|error| store_error(error, "could not read pins"))?;
+        let rows = statement
+            .query_map([], |row| Ok(read_pin(row)))
+            .map_err(|error| store_error(error, "could not read pins"))?;
+        rows.map(|row| {
+            let pin = row
+                .map_err(|error| store_error(error, "could not read pins"))?
+                .map_err(record_error)?;
+            validate_pin(&pin).map_err(record_error)?;
+            Ok(pin)
+        })
+        .collect()
+    }
+
+    /// Looks up one pin by driver and package name.
+    pub fn pin_for(&self, driver: &str, name: &str) -> Outcome<Option<Pin>> {
+        self.connection
+            .query_row(
+                "SELECT driver,name,version FROM pins WHERE driver=?1 AND name=?2",
+                [driver, name],
+                |row| Ok(read_pin(row)),
+            )
+            .optional()
+            .map_err(|error| store_error(error, "could not read pin"))?
+            .map(|row| {
+                let pin = row.map_err(record_error)?;
+                validate_pin(&pin).map_err(record_error)?;
+                Ok(pin)
+            })
+            .transpose()
+    }
+
+    /// Persists a deterministic SHA-256-indexed desired-state bundle plan.
+    pub fn save_bundle_plan(&self, intents: &[PackageIdentity]) -> Outcome<BundlePlan> {
+        let mut normalized = intents.to_vec();
+        normalized.sort_by(|a, b| {
+            (a.provider().as_str(), a.name(), a.exact_version()).cmp(&(
+                b.provider().as_str(),
+                b.name(),
+                b.exact_version(),
+            ))
+        });
+        for pair in normalized.windows(2) {
+            if pair[0].provider() == pair[1].provider()
+                && pair[0].name() == pair[1].name()
+                && pair[0].exact_version() != pair[1].exact_version()
+            {
+                return Err(CoreError::provider_failure(
+                    "PLAN_CONFLICT",
+                    "conflicting versions in bundle plan",
+                ));
+            }
+        }
+        normalized.dedup();
+        let encoded = serde_json::to_vec(&PlanEncoding {
+            format: 1,
+            intents: normalized
+                .iter()
+                .map(|item| PlanIntent {
+                    driver: item.provider().as_str().to_owned(),
+                    name: item.name().to_owned(),
+                    version: item.exact_version().map(str::to_owned),
+                })
+                .collect(),
+        })
+        .map_err(|e| CoreError::provider_failure_with_source("PLAN_ENCODE", "encode plan", e))?;
+
+        let digest = sha256_hex(&encoded);
+        let tx = self
+            .connection
+            .unchecked_transaction()
+            .map_err(|e| store_error(e, "could not begin plan transaction"))?;
+        let existing: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT intents FROM bundle_plans WHERE digest=?1",
+                [&digest],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| store_error(e, "could not query bundle plan"))?;
+        if let Some(prev) = existing {
+            if prev != encoded {
+                return Err(CoreError::provider_failure(
+                    "PLAN_CORRUPT",
+                    "bundle plan digest collision",
+                ));
+            }
+        } else {
+            tx.execute(
+                "INSERT INTO bundle_plans VALUES(?1,?2)",
+                rusqlite::params![digest, encoded],
+            )
+            .map_err(|e| store_error(e, "could not persist bundle plan"))?;
+        }
+        tx.commit()
+            .map_err(|e| store_error(e, "could not commit bundle plan"))?;
+
+        Ok(BundlePlan {
+            digest,
+            intents: normalized,
+        })
+    }
+
+    /// Loads and digest-verifies a stored bundle plan.
+    pub fn load_bundle_plan(&self, digest: &str) -> Outcome<Option<BundlePlan>> {
+        let bytes: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT intents FROM bundle_plans WHERE digest=?1",
+                [digest],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| store_error(e, "could not read bundle plan"))?;
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        if sha256_hex(&bytes) != digest {
+            return Err(CoreError::provider_failure(
+                "PLAN_CORRUPT",
+                "stored bundle plan digest mismatch",
+            ));
+        }
+        let decoded: PlanEncoding = serde_json::from_slice(&bytes).map_err(|e| {
+            CoreError::provider_failure_with_source("PLAN_CORRUPT", "decode plan", e)
+        })?;
+        if decoded.format != 1 {
+            return Err(CoreError::provider_failure(
+                "PLAN_CORRUPT",
+                "unsupported bundle plan encoding format",
+            ));
+        }
+        let mut intents = Vec::with_capacity(decoded.intents.len());
+        for intent in decoded.intents {
+            intents.push(PackageIdentity::new(
+                ProviderId::new(intent.driver)?,
+                intent.name,
+                intent.version,
+            )?);
+        }
+        Ok(Some(BundlePlan {
+            digest: digest.to_owned(),
+            intents,
+        }))
+    }
+
+    /// Atomically records an installed Vaelget package and its ordered artifact journal.
+    pub fn record_install(
+        &mut self,
+        package: &InstalledPackage,
+        artifacts: &[InstalledArtifact],
+    ) -> Outcome<()> {
+        PackageId::new(&package.id)?;
+        let tx = self
+            .connection
+            .transaction()
+            .map_err(|e| store_error(e, "could not start install record transaction"))?;
+
+        tx.execute(
+            "DELETE FROM installed_artifacts WHERE package_id=?1 AND scope=?2",
+            [package.id.as_str(), package.scope.as_str()],
+        )
+        .map_err(|e| store_error(e, "could not clear prior artifact journal"))?;
+
+        tx.execute(
+            "INSERT INTO installed_packages(id,scope,version,kind,source,manifest_sha256,installed_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(id,scope) DO UPDATE SET
+               version=excluded.version,
+               kind=excluded.kind,
+               source=excluded.source,
+               manifest_sha256=excluded.manifest_sha256,
+               installed_at=excluded.installed_at",
+            rusqlite::params![
+                package.id,
+                package.scope.as_str(),
+                package.version,
+                package.kind,
+                package.source,
+                package.manifest_sha256,
+                package.installed_at
+            ],
+        )
+        .map_err(|e| store_error(e, "could not record installed package"))?;
+
+        for artifact in artifacts {
+            tx.execute(
+                "INSERT INTO installed_artifacts(package_id,scope,seq,kind,path,sha256,metadata_json)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                rusqlite::params![
+                    package.id,
+                    package.scope.as_str(),
+                    artifact.seq,
+                    artifact.kind,
+                    artifact.path,
+                    artifact.sha256,
+                    artifact.metadata_json
+                ],
+            )
+            .map_err(|e| store_error(e, "could not record installed artifact"))?;
+        }
+
+        tx.commit()
+            .map_err(|e| store_error(e, "could not commit install record"))
+    }
+
+    /// Returns an installed package record by `(id, scope)` if present.
+    pub fn get_installed(
+        &self,
+        id: &PackageId,
+        scope: InstallScope,
+    ) -> Outcome<Option<InstalledPackage>> {
+        self.connection
+            .query_row(
+                "SELECT id,scope,version,kind,source,manifest_sha256,installed_at
+                 FROM installed_packages WHERE id=?1 AND scope=?2",
+                [id.as_str(), scope.as_str()],
+                read_installed_package,
+            )
+            .optional()
+            .map_err(|e| store_error(e, "could not query installed package"))
+    }
+
+    /// Lists all installed Vaelget packages ordered by `(id, scope)`.
+    pub fn list_installed(&self, scope: Option<InstallScope>) -> Outcome<Vec<InstalledPackage>> {
+        let mut out = Vec::new();
+        match scope {
+            Some(sc) => {
+                let mut stmt = self
+                    .connection
+                    .prepare(
+                        "SELECT id,scope,version,kind,source,manifest_sha256,installed_at
+                         FROM installed_packages WHERE scope=?1 ORDER BY id,scope",
+                    )
+                    .map_err(|e| store_error(e, "could not list installed packages"))?;
+                let rows = stmt
+                    .query_map([sc.as_str()], read_installed_package)
+                    .map_err(|e| store_error(e, "could not query installed packages"))?;
+                for row in rows {
+                    out.push(row.map_err(|e| store_error(e, "could not decode installed row"))?);
+                }
+            }
+            None => {
+                let mut stmt = self
+                    .connection
+                    .prepare(
+                        "SELECT id,scope,version,kind,source,manifest_sha256,installed_at
+                         FROM installed_packages ORDER BY id,scope",
+                    )
+                    .map_err(|e| store_error(e, "could not list installed packages"))?;
+                let rows = stmt
+                    .query_map([], read_installed_package)
+                    .map_err(|e| store_error(e, "could not query installed packages"))?;
+                for row in rows {
+                    out.push(row.map_err(|e| store_error(e, "could not decode installed row"))?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns recorded artifacts for `(id, scope)` ordered by `seq ASC`.
+    pub fn get_artifacts(
+        &self,
+        id: &PackageId,
+        scope: InstallScope,
+    ) -> Outcome<Vec<InstalledArtifact>> {
+        let mut stmt = self
+            .connection
+            .prepare(
+                "SELECT seq,kind,path,sha256,metadata_json
+                 FROM installed_artifacts
+                 WHERE package_id=?1 AND scope=?2
+                 ORDER BY seq ASC, id ASC",
+            )
+            .map_err(|e| store_error(e, "could not query artifacts"))?;
+        let rows = stmt
+            .query_map([id.as_str(), scope.as_str()], |row| {
+                Ok(InstalledArtifact {
+                    seq: row.get(0)?,
+                    kind: row.get(1)?,
+                    path: row.get(2)?,
+                    sha256: row.get(3)?,
+                    metadata_json: row.get(4)?,
+                })
+            })
+            .map_err(|e| store_error(e, "could not read artifact rows"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| store_error(e, "could not decode artifact row"))?);
+        }
+        Ok(out)
+    }
+
+    /// Atomically deletes the package and artifact records for `(id, scope)`.
+    pub fn remove_installed(&mut self, id: &PackageId, scope: InstallScope) -> Outcome<()> {
+        let tx = self
+            .connection
+            .transaction()
+            .map_err(|e| store_error(e, "could not begin remove transaction"))?;
+        tx.execute(
+            "DELETE FROM installed_artifacts WHERE package_id=?1 AND scope=?2",
+            [id.as_str(), scope.as_str()],
+        )
+        .map_err(|e| store_error(e, "could not delete artifact records"))?;
+        tx.execute(
+            "DELETE FROM installed_packages WHERE id=?1 AND scope=?2",
+            [id.as_str(), scope.as_str()],
+        )
+        .map_err(|e| store_error(e, "could not delete package record"))?;
+        tx.commit()
+            .map_err(|e| store_error(e, "could not commit remove transaction"))
+    }
+}
+
+/// Returns current UNIX epoch seconds as a decimal string.
+pub fn now_epoch_string() -> String {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .to_string()
+}
+
+fn read_installed_package(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstalledPackage> {
+    let scope_str: String = row.get(1)?;
+    let scope = match scope_str.as_str() {
+        "global" => InstallScope::Global,
+        _ => InstallScope::User,
+    };
+    Ok(InstalledPackage {
+        id: row.get(0)?,
+        scope,
+        version: row.get(2)?,
+        kind: row.get(3)?,
+        source: row.get(4)?,
+        manifest_sha256: row.get(5)?,
+        installed_at: row.get(6)?,
+    })
+}
+
+fn read_source(row: &rusqlite::Row<'_>) -> rusqlite::Result<Source> {
+    Ok(Source {
+        driver: row.get(0)?,
+        scope: row.get(1)?,
+        name: row.get(2)?,
+        location: row.get(3)?,
+    })
+}
+
+fn read_pin(row: &rusqlite::Row<'_>) -> rusqlite::Result<Pin> {
+    Ok(Pin {
+        driver: row.get(0)?,
+        name: row.get(1)?,
+        version: row.get(2)?,
+    })
+}
+
+fn validate_source(source: &Source) -> Outcome<()> {
+    ProviderId::new(&source.driver)?;
+    if source.scope.trim().is_empty()
+        || source.name.trim().is_empty()
+        || source.location.trim().is_empty()
+        || source.location.chars().any(char::is_control)
+    {
+        return Err(CoreError::InvalidIdentity("invalid source entry"));
+    }
+    Ok(())
+}
+
+fn validate_pin(pin: &Pin) -> Outcome<()> {
+    ProviderId::new(&pin.driver)?;
+    if pin.name.trim().is_empty() || pin.version.trim().is_empty() {
+        return Err(CoreError::InvalidIdentity("invalid pin entry"));
+    }
+    Ok(())
+}
+
+fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
+    let tx = connection
+        .transaction()
+        .map_err(|e| store_error(e, "could not begin state migration"))?;
+    let mut stmt = tx
+        .prepare("SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")
+        .map_err(|e| store_error(e, "could not inspect database schema"))?;
+    let existing: Vec<(String, String, Option<String>)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .map_err(|e| store_error(e, "could not read database schema"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| store_error(e, "could not decode database schema"))?;
+    drop(stmt);
+
+    if existing.is_empty() {
+        for (_, ddl) in STATE_TABLE_DDL {
+            tx.execute(ddl, [])
+                .map_err(|e| store_error(e, "could not create state table"))?;
+        }
+        tx.execute("INSERT INTO schema_migrations(version) VALUES(1)", [])
+            .map_err(|e| store_error(e, "could not record schema migration"))?;
+        return tx
+            .commit()
+            .map_err(|e| store_error(e, "could not commit state migration"));
+    }
+
+    let mut tables = BTreeMap::new();
+    for (kind, name, sql) in existing {
+        if kind != "table" {
+            return Err(schema_invalid("unexpected non-table object in state db"));
+        }
+        let Some(sql) = sql else {
+            return Err(schema_invalid("missing SQL definition for table"));
+        };
+        tables.insert(name, sql);
+    }
+
+    if !tables.contains_key("schema_migrations") {
+        return Err(schema_invalid("preexisting unversioned database"));
+    }
+    let version: Option<i64> = tx
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(|e| store_error(e, "could not query schema_migrations"))?
+        .flatten();
+    match version {
+        Some(1) => {}
+        Some(v) if v > 1 => {
+            return Err(CoreError::StateStore {
+                code: "STATE_SCHEMA_FUTURE",
+                message: "state database uses a newer unsupported schema version",
+                source: Box::new(std::io::Error::other("future schema version")),
+            });
+        }
+        _ => return Err(schema_invalid("invalid schema_migrations version")),
+    }
+
+    if tables.len() != STATE_TABLE_DDL.len() {
+        return Err(schema_invalid("unexpected table count in state db"));
+    }
+    for (name, expected_sql) in STATE_TABLE_DDL {
+        if tables.get(*name).map(String::as_str) != Some(*expected_sql) {
+            return Err(schema_invalid("table DDL mismatch in state db"));
+        }
+    }
+    tx.commit()
+        .map_err(|e| store_error(e, "could not commit schema validation"))
+}
+
+fn store_error(
+    error: impl std::error::Error + Send + Sync + 'static,
+    msg: &'static str,
+) -> CoreError {
+    CoreError::StateStore {
+        code: "STATE_STORE_ERROR",
+        message: msg,
+        source: Box::new(error),
+    }
+}
+
+fn record_error(error: impl std::error::Error + Send + Sync + 'static) -> CoreError {
+    CoreError::StateStore {
+        code: "STATE_RECORD_CORRUPT",
+        message: "corrupt record in state database",
+        source: Box::new(error),
+    }
+}
+
+fn schema_invalid(msg: &'static str) -> CoreError {
+    CoreError::StateStore {
+        code: "STATE_SCHEMA_INVALID",
+        message: msg,
+        source: Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, msg)),
+    }
+}

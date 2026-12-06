@@ -1,0 +1,20 @@
+[package]
+name = "vaelget-core"
+description = "Shared cross-platform contracts, identities, target triples, checksums, and path safety for Vaelget"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+blake3 = "1.8"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

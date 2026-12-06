@@ -1,0 +1,22 @@
+[package]
+name = "vaelget-vpkg"
+description = "Deterministic .vpkg package format builder, inspector, and checksum-verified extractor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+tar = "0.4"
+vaelget-core = { path = "../vaelget-core" }
+vaelget-manifest = { path = "../vaelget-manifest" }
+zstd = "0.14"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

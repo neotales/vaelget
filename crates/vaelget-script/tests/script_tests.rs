@@ -1,0 +1,159 @@
+//! Integration tests for `vaelget-script` QuickJS sandbox and action emission.
+
+use std::collections::BTreeMap;
+
+use vaelget_core::SafeRoot;
+use vaelget_manifest::InstallAction;
+use vaelget_script::{ScriptContext, ScriptOptions, run_install_script};
+
+fn sample_ctx(os: &str) -> ScriptContext {
+    let mut vars = BTreeMap::new();
+    vars.insert("greeting".into(), "Hello from Vaelget".into());
+    ScriptContext {
+        package_id: "hello-vpkg".into(),
+        version: "0.1.0".into(),
+        name: "Hello Vpkg".into(),
+        os: os.into(),
+        arch: "x86_64".into(),
+        scope: "user".into(),
+        staging_files: vec!["bin/hello".into(), "fonts/Inter.ttf".into()],
+        vars,
+    }
+}
+
+#[test]
+fn js_and_ts_scripts_emit_validated_actions_using_safe_vael_modules() {
+    let js_script = br#"
+import { render } from "vael:template";
+import { trim, equalFold } from "vael:strings";
+import { join } from "vael:path";
+
+export function install(vg) {
+  console.log("installing", vg.context.packageId, vg.context.os);
+  vg.mkdir("data", join("presets", vg.context.os));
+  vg.installBin("bin/hello", "hello");
+  vg.installFont("fonts/Inter.ttf");
+  const cleanGreeting = trim(vg.context.vars.greeting);
+  const rendered = render("msg={{ .greeting }} os={{ .os }} eq={{ .eq }}", {
+    greeting: cleanGreeting.toUpperCase(),
+    os: vg.context.os,
+    eq: equalFold(vg.context.os, "LINUX"),
+  });
+  vg.writeConfig("hello.conf", rendered, { overwrite: true });
+  vg.installDesktopIcon({
+    name: "Hello Vpkg",
+    exec: "hello",
+    comment: "Sample Vaelget App",
+    categories: ["Utility"],
+  });
+  vg.registerFileExtension({
+    extension: ".vhello",
+    mimeType: "application/x-vaelget-hello",
+    appName: "Hello Vpkg",
+    exec: "hello",
+  });
+}
+"#;
+
+    let out = run_install_script(
+        "scripts/install.js",
+        js_script,
+        &BTreeMap::new(),
+        &sample_ctx("linux"),
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+
+    assert!(out.stdout.contains("hello-vpkg linux"));
+    assert_eq!(out.actions.len(), 6);
+    assert_eq!(
+        out.actions[0],
+        InstallAction::CreateDir {
+            root: SafeRoot::Data,
+            path: "presets/linux".into(),
+        }
+    );
+    assert_eq!(
+        out.actions[3],
+        InstallAction::WriteFile {
+            root: SafeRoot::Config,
+            dest: "hello.conf".into(),
+            content: "msg=HELLO FROM VAELGET os=linux eq=true".into(),
+            executable: false,
+            overwrite: true,
+        }
+    );
+
+    // Also verify TypeScript (.ts) erasable type stripping works.
+    let ts_script = br#"
+interface Sdk {
+  installBin(src: string, name?: string): void;
+}
+export function install(vg: Sdk): void {
+  vg.installBin("bin/hello", "hello-ts");
+}
+"#;
+    let ts_out = run_install_script(
+        "scripts/install.ts",
+        ts_script,
+        &BTreeMap::new(),
+        &sample_ctx("windows"),
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        ts_out.actions,
+        vec![InstallAction::InstallBin {
+            src: "bin/hello".into(),
+            name: Some("hello-ts".into()),
+        }]
+    );
+}
+
+#[test]
+fn forbidden_modules_infinite_loops_and_traversal_fail_closed() {
+    for forbidden in ["vael:exec", "vael:fetch", "vael:ssh", "vael:os", "node:fs"] {
+        let src = format!(
+            "import * as bad from \"{forbidden}\"; export function install(vg) {{ console.log(bad); }}"
+        );
+        let res = run_install_script(
+            "scripts/install.js",
+            src.as_bytes(),
+            &BTreeMap::new(),
+            &sample_ctx("linux"),
+            &ScriptOptions::default(),
+        );
+        assert!(res.is_err(), "{forbidden} should be rejected");
+    }
+
+    let loop_src = b"export function install() { while (true) {} }";
+    let loop_opts = ScriptOptions {
+        interrupt_budget: 25_000,
+        ..Default::default()
+    };
+    let loop_res = run_install_script(
+        "scripts/install.js",
+        loop_src,
+        &BTreeMap::new(),
+        &sample_ctx("linux"),
+        &loop_opts,
+    );
+    assert!(loop_res.is_err(), "infinite loop must abort via budget");
+
+    let traversal_src = br#"
+export function install(vg) {
+  vg.writeConfig("../../etc/passwd", "pwned");
+}
+"#;
+    let traversal_res = run_install_script(
+        "scripts/install.js",
+        traversal_src,
+        &BTreeMap::new(),
+        &sample_ctx("linux"),
+        &ScriptOptions::default(),
+    );
+    assert!(
+        traversal_res.is_err(),
+        "path traversal must fail validation"
+    );
+}

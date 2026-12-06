@@ -1,0 +1,80 @@
+//! Integration tests for `vaelget-core` contracts.
+
+use std::io::Write;
+use tempfile::NamedTempFile;
+use vaelget_core::{
+    Checksum, PackageId, PackageTarget, ProviderId, TargetArch, TargetOs, TargetTriple, sha256_hex,
+    validate_extension, validate_filename, validate_mime_type, validate_relative_path,
+    validate_safe_label,
+};
+
+#[test]
+fn target_parsing_preserves_scoped_and_exact_versions() {
+    let parsed = PackageTarget::parse("npm:@scope/pkg@1.2.3").unwrap();
+    assert_eq!(parsed.provider.unwrap().as_str(), "npm");
+    assert_eq!(parsed.name, "@scope/pkg");
+    assert_eq!(parsed.exact_version.as_deref(), Some("1.2.3"));
+
+    assert!(PackageTarget::parse("-flag").is_err());
+    assert!(PackageTarget::parse("apt:curl ").is_err());
+    assert!(PackageTarget::parse("apt:foo@").is_err());
+    assert!(ProviderId::new("UPPER").is_err());
+}
+
+#[test]
+fn package_id_validation() {
+    assert!(PackageId::new("hello-world_1.0").is_ok());
+    assert!(PackageId::new(".hidden").is_err());
+    assert!(PackageId::new("-dash").is_err());
+    assert!(PackageId::new("a..b").is_err());
+    assert!(PackageId::new("BadCase").is_err());
+}
+
+#[test]
+fn target_triple_specificity_ranking() {
+    let host = TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, Some("gnu".into())).unwrap();
+
+    let exact_abi =
+        TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, Some("gnu".into())).unwrap();
+    let exact_os_arch = TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap();
+    let os_only = TargetTriple::new(TargetOs::Linux, TargetArch::Any, None).unwrap();
+    let any = TargetTriple::new(TargetOs::Any, TargetArch::Any, None).unwrap();
+    let wrong_os = TargetTriple::new(TargetOs::Windows, TargetArch::X86_64, None).unwrap();
+
+    assert!(exact_abi.specificity(&host) > exact_os_arch.specificity(&host));
+    assert!(exact_os_arch.specificity(&host) > os_only.specificity(&host));
+    assert!(os_only.specificity(&host) > any.specificity(&host));
+    assert_eq!(wrong_os.specificity(&host), None);
+}
+
+#[test]
+fn checksum_verifies_bytes_and_files() {
+    let payload = b"vaelget deterministic test payload";
+    let hex = sha256_hex(payload);
+    let csum = Checksum::sha256(hex.to_uppercase()).unwrap();
+    csum.verify_bytes(payload).unwrap();
+    assert!(csum.verify_bytes(b"tampered").is_err());
+
+    let mut tmp = NamedTempFile::new().unwrap();
+    tmp.write_all(payload).unwrap();
+    csum.verify_file(tmp.path()).unwrap();
+}
+
+#[test]
+fn path_safety_rejects_traversal_and_reserved_names() {
+    assert!(validate_relative_path("bin/app").is_ok());
+    assert!(validate_relative_path("../etc/passwd").is_err());
+    assert!(validate_relative_path("/abs/path").is_err());
+    assert!(validate_relative_path("a\\b").is_err());
+    assert!(validate_relative_path("C:foo").is_err());
+    assert!(validate_relative_path("dir/CON.txt").is_err());
+    assert!(validate_filename("foo/bar").is_err());
+    assert!(validate_filename("-bad").is_err());
+    assert_eq!(validate_extension("vhello").unwrap(), ".vhello");
+    assert!(validate_extension("../bad").is_err());
+    assert_eq!(
+        validate_mime_type("application/x-vaelget").unwrap(),
+        "application/x-vaelget"
+    );
+    assert!(validate_safe_label("ok\nbad", "name", 64).is_err());
+}

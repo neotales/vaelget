@@ -1,0 +1,645 @@
+//! `vpm` — Universal OS package manager CLI powered by `vendor/rs-ospm`,
+//! extended adapters (`winget`, `chocolatey`, `dnf`, `yum`, `scoop`), and
+//! ported Neoget configuration validation + SQLite state persistence.
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use vaelget_config::{Format, parse_bundle, parse_neoenv_tools};
+use vaelget_core::{CoreError, Outcome, PackageIdentity, PackageTarget, ProviderId, TargetOs};
+use vaelget_ospm::{
+    PathExecutableProbe, ProviderOp, SystemRunner, execute_operation, list_providers,
+    plan_invocation,
+};
+use vaelget_state::{Source, StateStore};
+
+#[derive(Parser)]
+#[command(
+    name = "vpm",
+    version,
+    about = "Universal OS package manager CLI (rs-ospm + Neoget foundations)"
+)]
+struct Cli {
+    /// Select a provider driver (`apt`, `pacman`, `dnf`, `yum`, `winget`, `chocolatey`, `scoop`, `brew`, `cargo`, `go`, `pnpm`), never a directory.
+    #[arg(short = 'D', long = "driver", global = true)]
+    driver: Option<String>,
+
+    /// Select the VPM configuration/state root directory.
+    #[arg(long, global = true)]
+    root: Option<PathBuf>,
+
+    /// Select an explicit bundle configuration file.
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    /// Preview the exact command invocation without executing it.
+    #[arg(long, global = true)]
+    dry_run: bool,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ShellArg {
+    Bash,
+    Zsh,
+    Fish,
+    Powershell,
+    Nushell,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum PlanActionArg {
+    Search,
+    Show,
+    Install,
+    List,
+    Outdated,
+    Upgrade,
+    Uninstall,
+    Refresh,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// List configured OS & language-tool providers and their host availability.
+    Providers,
+    /// Search package catalogs via a provider driver.
+    #[command(visible_alias = "find")]
+    Search {
+        /// `[provider:]query`
+        query: String,
+    },
+    /// Show package target details.
+    #[command(visible_alias = "info")]
+    Show {
+        /// `[provider:]package[@exact-version]`
+        target: String,
+    },
+    /// Install a package via the selected provider driver.
+    #[command(visible_aliases = ["i", "add"])]
+    Install {
+        /// `[provider:]package[@exact-version]`
+        target: String,
+    },
+    /// Uninstall a package via the selected provider driver.
+    #[command(visible_aliases = ["rm", "remove"])]
+    Uninstall {
+        /// `[provider:]package`
+        target: String,
+    },
+    /// Upgrade a package explicitly via the selected provider driver.
+    #[command(visible_alias = "up")]
+    Upgrade {
+        /// `[provider:]package`
+        target: String,
+    },
+    /// List installed packages reported by a provider driver.
+    #[command(visible_alias = "ls")]
+    List {
+        /// Optional filter query.
+        query: Option<String>,
+    },
+    /// Refresh provider metadata only.
+    Refresh,
+    /// Create a non-executing provider plan (and persist bundle intents when applicable).
+    Plan {
+        /// Planned operation.
+        action: PlanActionArg,
+        /// Optional `[provider:]package[@exact-version]`.
+        target: Option<String>,
+    },
+    /// Apply a previously persisted bundle plan digest.
+    Apply {
+        /// SHA-256 plan digest.
+        digest: String,
+    },
+    /// Manage persisted package sources in the SQLite state store.
+    Sources {
+        #[command(subcommand)]
+        action: SourcesCmd,
+    },
+    /// Manage exact observed-version pins in the SQLite state store.
+    Pins {
+        #[command(subcommand)]
+        action: PinsCmd,
+    },
+    /// Strict configuration validation (ported from Neoget).
+    Config {
+        #[command(subcommand)]
+        action: ConfigCmd,
+    },
+    /// Print shell completion script.
+    Completion {
+        /// Target shell.
+        shell: ShellArg,
+    },
+}
+
+#[derive(Subcommand)]
+enum SourcesCmd {
+    /// List persisted sources.
+    List,
+    /// Add or update a source entry.
+    Add {
+        /// Provider driver ID.
+        driver: String,
+        /// Source name.
+        name: String,
+        /// Source URL/location.
+        url: String,
+        /// Source scope (`user` or `global`).
+        #[arg(long, default_value = "user")]
+        scope: String,
+    },
+    /// Remove a persisted source entry.
+    Remove {
+        /// Provider driver ID.
+        driver: String,
+        /// Source name.
+        name: String,
+        /// Source scope.
+        #[arg(long, default_value = "user")]
+        scope: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum PinsCmd {
+    /// List persisted exact version pins.
+    List,
+    /// Pin a package to an exact observed version.
+    Add {
+        /// `[provider:]package`
+        target: String,
+        /// Exact observed version.
+        version: String,
+    },
+    /// Remove a package pin.
+    Remove {
+        /// `[provider:]package`
+        target: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigCmd {
+    /// Validate a Bundle v1 TOML/YAML file without side effects.
+    Check {
+        /// Path to bundle file.
+        file: PathBuf,
+    },
+    /// Validate a native tool-only Neoenv TOML/YAML file without side effects.
+    CheckNeoenv {
+        /// Path to Neoenv file.
+        file: PathBuf,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Outcome<()> {
+    if let Some(ref drv) = cli.driver {
+        // `-D` selects a provider ID and never a filesystem path.
+        if drv.contains('/') || drv.contains('\\') {
+            return Err(CoreError::InvalidIdentity(
+                "-D/--driver selects a provider ID, never a directory",
+            ));
+        }
+        ProviderId::new(drv)?;
+    }
+
+    if let Some(ref cfg) = cli.config {
+        let fmt = format_from_path(cfg)?;
+        let raw = fs::read_to_string(cfg)?;
+        parse_bundle(&raw, fmt)?;
+    }
+
+    let runner = Arc::new(SystemRunner::default());
+
+    match &cli.command {
+        Commands::Providers => {
+            let probe = PathExecutableProbe;
+            let list = list_providers(TargetOs::current(), &probe);
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&list)
+                        .map_err(|e| CoreError::provider_failure("JSON", e.to_string()))?
+                );
+            } else {
+                for p in list {
+                    println!(
+                        "{:<12} exe={:<10} host={:<5} available={:<5} ({})",
+                        p.id, p.executable, p.applies_to_host, p.available, p.origin
+                    );
+                }
+            }
+            Ok(())
+        }
+        Commands::Config { action } => match action {
+            ConfigCmd::Check { file } => {
+                let fmt = format_from_path(file)?;
+                let raw = fs::read_to_string(file)?;
+                let bundle = parse_bundle(&raw, fmt)?;
+                println!(
+                    "valid bundle v{}: {} tools, {} aliases, {} sources, {} pins",
+                    bundle.version,
+                    bundle.tools.len(),
+                    bundle.aliases.len(),
+                    bundle.sources.len(),
+                    bundle.pins.len()
+                );
+                Ok(())
+            }
+            ConfigCmd::CheckNeoenv { file } => {
+                let fmt = format_from_path(file)?;
+                let raw = fs::read_to_string(file)?;
+                let tools = parse_neoenv_tools(&raw, fmt)?;
+                println!("valid Neoenv tool profile: {} tools", tools.len());
+                Ok(())
+            }
+        },
+        Commands::Sources { action } => {
+            let db_path = resolve_db_path(cli.root.as_deref())?;
+            if let Some(parent) = db_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut store = StateStore::open(&db_path)?;
+            match action {
+                SourcesCmd::List => {
+                    let sources = store.sources()?;
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&sources)
+                                .map_err(|e| CoreError::provider_failure("JSON", e.to_string()))?
+                        );
+                    } else {
+                        for s in sources {
+                            println!("{}:{} [{}] -> {}", s.driver, s.name, s.scope, s.location);
+                        }
+                    }
+                    Ok(())
+                }
+                SourcesCmd::Add {
+                    driver,
+                    name,
+                    url,
+                    scope,
+                } => {
+                    store.import_sources(&[Source {
+                        driver: driver.clone(),
+                        scope: scope.clone(),
+                        name: name.clone(),
+                        location: url.clone(),
+                    }])?;
+                    println!("saved source {driver}:{name}");
+                    Ok(())
+                }
+                SourcesCmd::Remove {
+                    driver,
+                    name,
+                    scope,
+                } => {
+                    store.remove_source(driver, scope, name)?;
+                    println!("removed source {driver}:{name}");
+                    Ok(())
+                }
+            }
+        }
+        Commands::Pins { action } => {
+            let db_path = resolve_db_path(cli.root.as_deref())?;
+            if let Some(parent) = db_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let store = StateStore::open(&db_path)?;
+            match action {
+                PinsCmd::List => {
+                    let pins = store.pins()?;
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&pins)
+                                .map_err(|e| CoreError::provider_failure("JSON", e.to_string()))?
+                        );
+                    } else {
+                        for p in pins {
+                            println!("{}:{} = {}", p.driver, p.name, p.version);
+                        }
+                    }
+                    Ok(())
+                }
+                PinsCmd::Add { target, version } => {
+                    let parsed = PackageTarget::parse(target)?;
+                    let driver = choose_driver(cli.driver.as_deref(), parsed.provider.as_ref())?;
+                    let identity = PackageIdentity::new(
+                        ProviderId::new(driver)?,
+                        parsed.name,
+                        parsed.exact_version,
+                    )?;
+                    store.pin(&identity, version)?;
+                    println!(
+                        "pinned {}:{} = {version}",
+                        identity.provider(),
+                        identity.name()
+                    );
+                    Ok(())
+                }
+                PinsCmd::Remove { target } => {
+                    let parsed = PackageTarget::parse(target)?;
+                    let driver = choose_driver(cli.driver.as_deref(), parsed.provider.as_ref())?;
+                    store.unpin(&driver, &parsed.name)?;
+                    println!("unpinned {driver}:{}", parsed.name);
+                    Ok(())
+                }
+            }
+        }
+        Commands::Plan { action, target } => {
+            let op = match action {
+                PlanActionArg::Search => ProviderOp::Search,
+                PlanActionArg::Install => ProviderOp::Install,
+                PlanActionArg::List => ProviderOp::List,
+                PlanActionArg::Upgrade => ProviderOp::Update,
+                PlanActionArg::Uninstall => ProviderOp::Remove,
+                PlanActionArg::Refresh => ProviderOp::Refresh,
+                PlanActionArg::Show | PlanActionArg::Outdated => {
+                    return Err(CoreError::Unsupported("plan for show/outdated"));
+                }
+            };
+            let (driver, pkg_name, exact_ver) = match target {
+                Some(raw) => {
+                    let parsed = PackageTarget::parse(raw)?;
+                    let drv = choose_driver(cli.driver.as_deref(), parsed.provider.as_ref())?;
+                    (drv, Some(parsed.name), parsed.exact_version)
+                }
+                None => {
+                    let drv = choose_driver(cli.driver.as_deref(), None)?;
+                    (drv, None, None)
+                }
+            };
+            let inv = plan_invocation(&driver, op, pkg_name.as_deref())?;
+            if let Some(ref name) = pkg_name
+                && matches!(op, ProviderOp::Install | ProviderOp::Update)
+            {
+                let db_path = resolve_db_path(cli.root.as_deref())?;
+                if let Some(parent) = db_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let store = StateStore::open(&db_path)?;
+                let id = PackageIdentity::new(ProviderId::new(&driver)?, name, exact_ver)?;
+                let saved = store.save_bundle_plan(&[id])?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "digest": saved.digest, "invocation": inv })
+                    );
+                } else {
+                    println!("plan digest: {}", saved.digest);
+                    println!("invocation: {} {}", inv.program, inv.args.join(" "));
+                }
+                return Ok(());
+            }
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&inv)
+                        .map_err(|e| CoreError::provider_failure("JSON", e.to_string()))?
+                );
+            } else {
+                println!("invocation: {} {}", inv.program, inv.args.join(" "));
+            }
+            Ok(())
+        }
+        Commands::Apply { digest } => {
+            let db_path = resolve_db_path(cli.root.as_deref())?;
+            let store = StateStore::open(&db_path)?;
+            let plan = store.load_bundle_plan(digest)?.ok_or_else(|| {
+                CoreError::provider_failure("PLAN_NOT_FOUND", "no plan with that digest")
+            })?;
+            for intent in &plan.intents {
+                let inv = plan_invocation(
+                    intent.provider().as_str(),
+                    ProviderOp::Install,
+                    Some(intent.name()),
+                )?;
+                if cli.dry_run {
+                    println!("[dry-run] {} {}", inv.program, inv.args.join(" "));
+                } else {
+                    let out = execute_operation(
+                        intent.provider().as_str(),
+                        ProviderOp::Install,
+                        Some(intent.name()),
+                        runner.clone(),
+                    )?;
+                    print!("{}", out.stdout);
+                }
+            }
+            Ok(())
+        }
+        Commands::Show { target } => {
+            let parsed = PackageTarget::parse(target)?;
+            let driver = choose_driver(cli.driver.as_deref(), parsed.provider.as_ref())?;
+            println!(
+                "provider: {driver}\npackage: {}\nexact_version: {}",
+                parsed.name,
+                parsed.exact_version.as_deref().unwrap_or("<latest>")
+            );
+            Ok(())
+        }
+        Commands::Search { query } => run_provider_target(
+            cli.driver.as_deref(),
+            Some(query),
+            ProviderOp::Search,
+            cli.dry_run,
+            cli.json,
+            runner,
+        ),
+        Commands::Install { target } => run_provider_target(
+            cli.driver.as_deref(),
+            Some(target),
+            ProviderOp::Install,
+            cli.dry_run,
+            cli.json,
+            runner,
+        ),
+        Commands::Uninstall { target } => run_provider_target(
+            cli.driver.as_deref(),
+            Some(target),
+            ProviderOp::Remove,
+            cli.dry_run,
+            cli.json,
+            runner,
+        ),
+        Commands::Upgrade { target } => run_provider_target(
+            cli.driver.as_deref(),
+            Some(target),
+            ProviderOp::Update,
+            cli.dry_run,
+            cli.json,
+            runner,
+        ),
+        Commands::List { query } => run_provider_target(
+            cli.driver.as_deref(),
+            query.as_deref(),
+            ProviderOp::List,
+            cli.dry_run,
+            cli.json,
+            runner,
+        ),
+        Commands::Refresh => run_provider_target(
+            cli.driver.as_deref(),
+            None,
+            ProviderOp::Refresh,
+            cli.dry_run,
+            cli.json,
+            runner,
+        ),
+        Commands::Completion { shell } => {
+            println!("{}", completion_text(*shell));
+            Ok(())
+        }
+    }
+}
+
+fn run_provider_target(
+    cli_driver: Option<&str>,
+    raw_target: Option<&str>,
+    op: ProviderOp,
+    dry_run: bool,
+    json: bool,
+    runner: Arc<SystemRunner>,
+) -> Outcome<()> {
+    let (driver, pkg_name) = match raw_target {
+        Some(raw) => {
+            let parsed = PackageTarget::parse(raw)?;
+            let drv = choose_driver(cli_driver, parsed.provider.as_ref())?;
+            (drv, Some(parsed.name))
+        }
+        None => (choose_driver(cli_driver, None)?, None),
+    };
+
+    let inv = plan_invocation(&driver, op, pkg_name.as_deref())?;
+    if dry_run {
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&inv)
+                    .map_err(|e| CoreError::provider_failure("JSON", e.to_string()))?
+            );
+        } else {
+            println!("[dry-run] {} {}", inv.program, inv.args.join(" "));
+        }
+        return Ok(());
+    }
+
+    let out = execute_operation(&driver, op, pkg_name.as_deref(), runner)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "provider": driver,
+                "code": out.code,
+                "stdout": out.stdout,
+                "stderr": out.stderr,
+            })
+        );
+    } else if !out.stdout.is_empty() {
+        print!("{}", out.stdout);
+        if !out.stdout.ends_with('\n') {
+            println!();
+        }
+    }
+    Ok(())
+}
+
+fn choose_driver(
+    cli_driver: Option<&str>,
+    target_provider: Option<&ProviderId>,
+) -> Outcome<String> {
+    match (cli_driver, target_provider) {
+        (Some(d), Some(p)) if d != p.as_str() => Err(CoreError::InvalidIdentity(
+            "conflicting -D/--driver and target provider prefix",
+        )),
+        (Some(d), _) => Ok(d.to_owned()),
+        (None, Some(p)) => Ok(p.as_str().to_owned()),
+        (None, None) => Err(CoreError::provider_failure(
+            "MISSING_DRIVER",
+            "explicit driver required: pass -D <driver> or use <driver>:<package>",
+        )),
+    }
+}
+
+fn format_from_path(path: &Path) -> Outcome<Format> {
+    match path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("toml") => Ok(Format::Toml),
+        Some("yaml" | "yml") => Ok(Format::Yaml),
+        _ => Err(CoreError::Config {
+            code: "CONFIG_FORMAT",
+            message: "expected .toml, .yaml, or .yml configuration file".to_owned(),
+        }),
+    }
+}
+
+fn resolve_db_path(explicit_root: Option<&Path>) -> Outcome<PathBuf> {
+    if let Some(root) = explicit_root {
+        return Ok(root.join("vpm-state.sqlite"));
+    }
+    if let Some(env_root) =
+        std::env::var_os("VAELGET_ROOT").or_else(|| std::env::var_os("NEOGET_ROOT"))
+    {
+        return Ok(PathBuf::from(env_root).join("vpm-state.sqlite"));
+    }
+    let data_dir = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("XDG_DATA_HOME").map(PathBuf::from))
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .ok_or_else(|| {
+            CoreError::provider_failure(
+                "ROOT_UNAVAILABLE",
+                "cannot resolve default root; pass --root",
+            )
+        })?;
+    Ok(data_dir.join("vaelget").join("vpm-state.sqlite"))
+}
+
+fn completion_text(shell: ShellArg) -> &'static str {
+    match shell {
+        ShellArg::Bash => {
+            "complete -W \"providers search show install uninstall upgrade list refresh plan apply sources pins config completion\" vpm"
+        }
+        ShellArg::Zsh => {
+            "#compdef vpm\n_arguments '1:command:(providers search show install uninstall upgrade list refresh plan apply sources pins config completion)'"
+        }
+        ShellArg::Fish => {
+            "complete -c vpm -f -a 'providers search show install uninstall upgrade list refresh plan apply sources pins config completion'"
+        }
+        ShellArg::Powershell => {
+            "Register-ArgumentCompleter -Native -CommandName vpm -ScriptBlock { param($w) 'providers','search','show','install','uninstall','upgrade','list','refresh','plan','apply','sources','pins','config','completion' }"
+        }
+        ShellArg::Nushell => "export extern \"vpm\" [ command: string ]",
+    }
+}

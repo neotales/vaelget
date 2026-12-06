@@ -1,0 +1,28 @@
+[package]
+name = "vaelget-ospm"
+description = "Universal OS package manager integration powered by rs-ospm and extended cross-platform adapters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+neotales-ospm-apt-cli = { path = "../../vendor/rs-ospm/apt-cli", features = ["cli"] }
+neotales-ospm-aqua = { path = "../../vendor/rs-ospm/aqua" }
+neotales-ospm-archive = { path = "../../vendor/rs-ospm/archive" }
+neotales-ospm-brew-cli = { path = "../../vendor/rs-ospm/brew" }
+neotales-ospm-cargo-cli = { path = "../../vendor/rs-ospm/cargo-tool" }
+neotales-ospm-core = { path = "../../vendor/rs-ospm/core" }
+neotales-ospm-github = { path = "../../vendor/rs-ospm/github" }
+neotales-ospm-gitlab = { path = "../../vendor/rs-ospm/gitlab" }
+neotales-ospm-go-cli = { path = "../../vendor/rs-ospm/go-tool" }
+neotales-ospm-pacman-cli = { path = "../../vendor/rs-ospm/pacman-cli" }
+neotales-ospm-pnpm-cli = { path = "../../vendor/rs-ospm/pnpm" }
+neotales-ospm-release = { path = "../../vendor/rs-ospm/release" }
+serde = { version = "1", features = ["derive"] }
+vaelget-core = { path = "../vaelget-core" }
+
+[lints]
+workspace = true

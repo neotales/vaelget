@@ -1,0 +1,28 @@
+[package]
+name = "vpm"
+description = "Universal OS package manager CLI powered by rs-ospm and Neoget config/state foundations"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "vpm"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+vaelget-config = { path = "../vaelget-config" }
+vaelget-core = { path = "../vaelget-core" }
+vaelget-ospm = { path = "../vaelget-ospm" }
+vaelget-state = { path = "../vaelget-state" }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
