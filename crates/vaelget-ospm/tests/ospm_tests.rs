@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use neotales_ospm_core::{Install, List, PackageName, QueryOptions, Search};
+use neotales_ospm_core::{ActionOptions, Install, List, PackageName, QueryOptions, Search};
 use vaelget_core::{InstallScope, TargetOs};
 use vaelget_ospm::{
     AdapterError, Apt, Aur, AurRpcTransport, Brew, CancellationToken, Cargo, Chocolatey, Dnf,
@@ -443,4 +443,28 @@ fn plans_language_tool_providers_and_aliases() {
     .unwrap();
     assert_eq!(lua_plan.program, "luarocks");
     assert_eq!(lua_plan.args, vec!["--local", "list", "--porcelain"]);
+}
+
+#[test]
+fn adapters_forward_action_and_query_flags() {
+    let runner = Arc::new(MockRunner::new("ripgrep.x86_64 14.1.0 @updates\n"));
+    let dnf = Dnf::with_runner("dnf", runner.clone());
+    let pkg = PackageName::new("ripgrep").unwrap();
+    let opts = ActionOptions::new().with_flag("--enablerepo=crb");
+    dnf.install_with_options(&pkg, &opts).unwrap();
+
+    let query_opts = QueryOptions::new().with_flag("--showduplicates");
+    let listed = dnf.list("ripgrep", &query_opts).unwrap();
+    assert_eq!(listed.len(), 1);
+
+    let calls = runner.take_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[0].args,
+        vec!["install", "-y", "--enablerepo=crb", "--", "ripgrep"]
+    );
+    assert_eq!(
+        calls[1].args,
+        vec!["list", "--installed", "--showduplicates", "--", "ripgrep"]
+    );
 }

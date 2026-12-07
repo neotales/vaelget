@@ -15,9 +15,9 @@ pub use neotales_ospm::lang_tools::go::Go;
 pub use neotales_ospm::lang_tools::pnpm::Pnpm;
 pub use neotales_ospm::lang_tools::{
     bun as bun_tool, cabal as cabal_cli, cargo as cargo_tool, composer as composer_cli,
-    dotnet as dotnet_tool, gem as gem_cli, go as go_tool, jbang as jbang_cli,
-    luarocks as luarocks_cli, mint as mint_cli, mix as mix_escript, pnpm as pnpm_tool,
-    rv as rv_tool, uv as uv_tool,
+    deno as deno_tool, dotnet as dotnet_tool, gem as gem_cli, go as go_tool, jbang as jbang_cli,
+    luarocks as luarocks_cli, mint as mint_cli, mix as mix_escript, npm as npm_tool,
+    pnpm as pnpm_tool, rv as rv_tool, uv as uv_tool,
 };
 pub use neotales_ospm::linux::apt_cli::Apt;
 pub use neotales_ospm::linux::pacman_cli::Pacman;
@@ -32,8 +32,8 @@ pub use neotales_ospm::windows::{
     chocolatey_cli, scoop_cli, win_installer, winget as winget_native, winget_cli,
 };
 pub use neotales_ospm_core::{
-    Install, InstallFile, IsInstalled, List, Package, PackageName, Pin, QueryOptions, Remove,
-    Search, Sources, Update, UpdateSources,
+    ActionOptions, Install, InstallFile, IsInstalled, List, Package, PackageName, Pin,
+    QueryOptions, Remove, Search, Sources, Update, UpdateSources,
 };
 
 pub use adapters::{

@@ -2,7 +2,8 @@
 //! and clean reversal on rollback/uninstall (systemd, launchd, Windows Task Scheduler).
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+
+use neotales_exec::Command;
 
 use serde::{Deserialize, Serialize};
 use vaelget_config::PlatformRoots;
@@ -202,7 +203,13 @@ pub fn deactivate_service(record: &ServiceUnitRecord) -> Outcome<()> {
                 .status();
             let status = Command::new("schtasks")
                 .args(["/Delete", "/TN", &record.unit_id, "/F"])
-                .status()?;
+                .status()
+                .map_err(|e| {
+                    CoreError::Installer(format!(
+                        "schtasks /Delete failed for {}: {e}",
+                        record.unit_id
+                    ))
+                })?;
             if !status.success() {
                 return Err(CoreError::Installer(format!(
                     "schtasks /Delete failed for {}",
@@ -582,7 +589,10 @@ fn activate_windows_task(
 }
 
 fn run_cmd(program: &str, args: &[&str]) -> Outcome<()> {
-    let out = Command::new(program).args(args).output()?;
+    let out = Command::new(program)
+        .args(args)
+        .output()
+        .map_err(|e| CoreError::Installer(format!("{program} {} failed: {e}", args.join(" "))))?;
     if !out.status.success() {
         return Err(CoreError::Installer(format!(
             "{program} {} failed: {}",

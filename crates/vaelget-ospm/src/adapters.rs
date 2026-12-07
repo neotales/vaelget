@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use neotales_ospm_core::{
-    Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search, Update,
-    UpdateSources,
+    ActionOptions, Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search,
+    Update, UpdateSources,
 };
 use serde::Deserialize;
 use vaelget_core::InstallScope;
@@ -107,6 +107,13 @@ pub fn validate_flatpak_app_id(id: &str) -> Result<(), AdapterError> {
 }
 
 fn reject_unknown_options(options: &QueryOptions) -> Result<(), AdapterError> {
+    if let Some(first) = options.extra.keys().next() {
+        return Err(AdapterError::UnsupportedOption(first.clone()));
+    }
+    Ok(())
+}
+
+fn reject_action_options(options: &ActionOptions) -> Result<(), AdapterError> {
     if let Some(first) = options.extra.keys().next() {
         return Err(AdapterError::UnsupportedOption(first.clone()));
     }
@@ -313,27 +320,37 @@ impl Winget {
 
 impl Install for Winget {
     type Error = AdapterError;
-    fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
-        run_checked(
-            self.runner.as_ref(),
-            &self.install_invocation(package, None),
-        )
-        .map(|_| ())
+    fn install_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        reject_action_options(options)?;
+        let mut inv = self.install_invocation(package, None);
+        inv.args.extend(options.flags.iter().cloned());
+        run_checked(self.runner.as_ref(), &inv).map(|_| ())
     }
 }
 
 impl Remove for Winget {
     type Error = AdapterError;
-    fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
+    fn remove_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        reject_action_options(options)?;
+        let mut args = vec![
+            "uninstall".into(),
+            "--exact".into(),
+            "--id".into(),
+            package.as_str().into(),
+            "--disable-interactivity".into(),
+        ];
+        args.extend(options.flags.iter().cloned());
         let inv = Invocation {
             program: self.executable.clone(),
-            args: vec![
-                "uninstall".into(),
-                "--exact".into(),
-                "--id".into(),
-                package.as_str().into(),
-                "--disable-interactivity".into(),
-            ],
+            args,
         };
         run_checked(self.runner.as_ref(), &inv).map(|_| ())
     }
@@ -341,18 +358,25 @@ impl Remove for Winget {
 
 impl Update for Winget {
     type Error = AdapterError;
-    fn update(&self, package: &PackageName) -> Result<(), Self::Error> {
+    fn update_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        reject_action_options(options)?;
+        let mut args = vec![
+            "upgrade".into(),
+            "--exact".into(),
+            "--id".into(),
+            package.as_str().into(),
+            "--accept-package-agreements".into(),
+            "--accept-source-agreements".into(),
+            "--disable-interactivity".into(),
+        ];
+        args.extend(options.flags.iter().cloned());
         let inv = Invocation {
             program: self.executable.clone(),
-            args: vec![
-                "upgrade".into(),
-                "--exact".into(),
-                "--id".into(),
-                package.as_str().into(),
-                "--accept-package-agreements".into(),
-                "--accept-source-agreements".into(),
-                "--disable-interactivity".into(),
-            ],
+            args,
         };
         run_checked(self.runner.as_ref(), &inv).map(|_| ())
     }
@@ -364,6 +388,7 @@ impl List for Winget {
         validate_safe_query(query, true)?;
         reject_unknown_options(options)?;
         let mut args = vec!["list".into(), "--accept-source-agreements".into()];
+        args.extend(options.flags.iter().cloned());
         if !query.is_empty() {
             args.push("--query".into());
             args.push(query.into());
@@ -384,15 +409,15 @@ impl Search for Winget {
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         validate_safe_query(query, false)?;
         reject_unknown_options(options)?;
+        let mut args = vec!["search".into()];
+        args.extend(options.flags.iter().cloned());
+        args.push(query.into());
+        args.push("--accept-source-agreements".into());
         let stdout = run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec![
-                    "search".into(),
-                    query.into(),
-                    "--accept-source-agreements".into(),
-                ],
+                args,
             },
         )?;
         Ok(parse_whitespace_table(&stdout, query, &["Name "]))
@@ -421,12 +446,15 @@ impl IsInstalled for Winget {
 
 impl UpdateSources for Winget {
     type Error = AdapterError;
-    fn update_sources(&self) -> Result<(), Self::Error> {
+    fn update_sources_with_options(&self, options: &ActionOptions) -> Result<(), Self::Error> {
+        reject_action_options(options)?;
+        let mut args = vec!["source".into(), "update".into()];
+        args.extend(options.flags.iter().cloned());
         run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec!["source".into(), "update".into()],
+                args,
             },
         )
         .map(|_| ())
@@ -437,12 +465,21 @@ impl UpdateSources for Winget {
 
 impl Install for Chocolatey {
     type Error = AdapterError;
-    fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
+    fn install_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        reject_action_options(options)?;
+        let mut args = vec!["install".into()];
+        args.extend(options.flags.iter().cloned());
+        args.push(package.as_str().into());
+        args.push("-y".into());
         run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec!["install".into(), package.as_str().into(), "-y".into()],
+                args,
             },
         )
         .map(|_| ())
@@ -451,12 +488,21 @@ impl Install for Chocolatey {
 
 impl Remove for Chocolatey {
     type Error = AdapterError;
-    fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
+    fn remove_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        reject_action_options(options)?;
+        let mut args = vec!["uninstall".into()];
+        args.extend(options.flags.iter().cloned());
+        args.push(package.as_str().into());
+        args.push("-y".into());
         run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec!["uninstall".into(), package.as_str().into(), "-y".into()],
+                args,
             },
         )
         .map(|_| ())
@@ -465,12 +511,21 @@ impl Remove for Chocolatey {
 
 impl Update for Chocolatey {
     type Error = AdapterError;
-    fn update(&self, package: &PackageName) -> Result<(), Self::Error> {
+    fn update_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        reject_action_options(options)?;
+        let mut args = vec!["upgrade".into()];
+        args.extend(options.flags.iter().cloned());
+        args.push(package.as_str().into());
+        args.push("-y".into());
         run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec!["upgrade".into(), package.as_str().into(), "-y".into()],
+                args,
             },
         )
         .map(|_| ())
@@ -484,6 +539,7 @@ impl List for Chocolatey {
         reject_unknown_options(options)?;
         // Chocolatey v2+ removed `--local-only`; `-r` emits machine-readable `name|version`.
         let mut args = vec!["list".into(), "-r".into()];
+        args.extend(options.flags.iter().cloned());
         if !query.is_empty() {
             args.push(query.into());
         }
@@ -503,11 +559,14 @@ impl Search for Chocolatey {
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         validate_safe_query(query, false)?;
         reject_unknown_options(options)?;
+        let mut args = vec!["search".into(), "-r".into()];
+        args.extend(options.flags.iter().cloned());
+        args.push(query.into());
         let stdout = run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec!["search".into(), "-r".into(), query.into()],
+                args,
             },
         )?;
         Ok(parse_pipe_delimited(&stdout, query))
@@ -528,17 +587,21 @@ impl IsInstalled for Chocolatey {
 
 impl Install for Dnf {
     type Error = AdapterError;
-    fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
+    fn install_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        reject_action_options(options)?;
+        let mut args = vec!["install".into(), "-y".into()];
+        args.extend(options.flags.iter().cloned());
+        args.push("--".into());
+        args.push(package.as_str().into());
         run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec![
-                    "install".into(),
-                    "-y".into(),
-                    "--".into(),
-                    package.as_str().into(),
-                ],
+                args,
             },
         )
         .map(|_| ())
@@ -547,17 +610,21 @@ impl Install for Dnf {
 
 impl Remove for Dnf {
     type Error = AdapterError;
-    fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
+    fn remove_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        reject_action_options(options)?;
+        let mut args = vec!["remove".into(), "-y".into()];
+        args.extend(options.flags.iter().cloned());
+        args.push("--".into());
+        args.push(package.as_str().into());
         run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec![
-                    "remove".into(),
-                    "-y".into(),
-                    "--".into(),
-                    package.as_str().into(),
-                ],
+                args,
             },
         )
         .map(|_| ())
@@ -566,17 +633,21 @@ impl Remove for Dnf {
 
 impl Update for Dnf {
     type Error = AdapterError;
-    fn update(&self, package: &PackageName) -> Result<(), Self::Error> {
+    fn update_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        reject_action_options(options)?;
+        let mut args = vec!["upgrade".into(), "-y".into()];
+        args.extend(options.flags.iter().cloned());
+        args.push("--".into());
+        args.push(package.as_str().into());
         run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec![
-                    "upgrade".into(),
-                    "-y".into(),
-                    "--".into(),
-                    package.as_str().into(),
-                ],
+                args,
             },
         )
         .map(|_| ())
@@ -589,6 +660,7 @@ impl List for Dnf {
         validate_safe_query(query, true)?;
         reject_unknown_options(options)?;
         let mut args = vec!["list".into(), "--installed".into()];
+        args.extend(options.flags.iter().cloned());
         if !query.is_empty() {
             args.push("--".into());
             args.push(query.into());
@@ -613,11 +685,15 @@ impl Search for Dnf {
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         validate_safe_query(query, false)?;
         reject_unknown_options(options)?;
+        let mut args = vec!["search".into()];
+        args.extend(options.flags.iter().cloned());
+        args.push("--".into());
+        args.push(query.into());
         let stdout = run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec!["search".into(), "--".into(), query.into()],
+                args,
             },
         )?;
         Ok(parse_whitespace_table(
@@ -640,12 +716,15 @@ impl IsInstalled for Dnf {
 
 impl UpdateSources for Dnf {
     type Error = AdapterError;
-    fn update_sources(&self) -> Result<(), Self::Error> {
+    fn update_sources_with_options(&self, options: &ActionOptions) -> Result<(), Self::Error> {
+        reject_action_options(options)?;
+        let mut args = vec!["makecache".into()];
+        args.extend(options.flags.iter().cloned());
         run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec!["makecache".into()],
+                args,
             },
         )
         .map(|_| ())
@@ -656,17 +735,21 @@ impl UpdateSources for Dnf {
 
 impl Install for Yum {
     type Error = AdapterError;
-    fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
+    fn install_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        reject_action_options(options)?;
+        let mut args = vec!["install".into(), "-y".into()];
+        args.extend(options.flags.iter().cloned());
+        args.push("--".into());
+        args.push(package.as_str().into());
         run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec![
-                    "install".into(),
-                    "-y".into(),
-                    "--".into(),
-                    package.as_str().into(),
-                ],
+                args,
             },
         )
         .map(|_| ())
@@ -675,17 +758,21 @@ impl Install for Yum {
 
 impl Remove for Yum {
     type Error = AdapterError;
-    fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
+    fn remove_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        reject_action_options(options)?;
+        let mut args = vec!["remove".into(), "-y".into()];
+        args.extend(options.flags.iter().cloned());
+        args.push("--".into());
+        args.push(package.as_str().into());
         run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec![
-                    "remove".into(),
-                    "-y".into(),
-                    "--".into(),
-                    package.as_str().into(),
-                ],
+                args,
             },
         )
         .map(|_| ())
@@ -694,17 +781,21 @@ impl Remove for Yum {
 
 impl Update for Yum {
     type Error = AdapterError;
-    fn update(&self, package: &PackageName) -> Result<(), Self::Error> {
+    fn update_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        reject_action_options(options)?;
+        let mut args = vec!["update".into(), "-y".into()];
+        args.extend(options.flags.iter().cloned());
+        args.push("--".into());
+        args.push(package.as_str().into());
         run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec![
-                    "update".into(),
-                    "-y".into(),
-                    "--".into(),
-                    package.as_str().into(),
-                ],
+                args,
             },
         )
         .map(|_| ())
@@ -717,6 +808,7 @@ impl List for Yum {
         validate_safe_query(query, true)?;
         reject_unknown_options(options)?;
         let mut args = vec!["list".into(), "installed".into()];
+        args.extend(options.flags.iter().cloned());
         if !query.is_empty() {
             args.push("--".into());
             args.push(query.into());
@@ -741,11 +833,15 @@ impl Search for Yum {
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         validate_safe_query(query, false)?;
         reject_unknown_options(options)?;
+        let mut args = vec!["search".into()];
+        args.extend(options.flags.iter().cloned());
+        args.push("--".into());
+        args.push(query.into());
         let stdout = run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec!["search".into(), "--".into(), query.into()],
+                args,
             },
         )?;
         Ok(parse_whitespace_table(
@@ -768,12 +864,15 @@ impl IsInstalled for Yum {
 
 impl UpdateSources for Yum {
     type Error = AdapterError;
-    fn update_sources(&self) -> Result<(), Self::Error> {
+    fn update_sources_with_options(&self, options: &ActionOptions) -> Result<(), Self::Error> {
+        reject_action_options(options)?;
+        let mut args = vec!["makecache".into()];
+        args.extend(options.flags.iter().cloned());
         run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec!["makecache".into()],
+                args,
             },
         )
         .map(|_| ())
@@ -784,11 +883,17 @@ impl UpdateSources for Yum {
 
 impl Install for Scoop {
     type Error = AdapterError;
-    fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
+    fn install_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        reject_action_options(options)?;
         let mut args = vec!["install".into()];
         if self.scope == Some(InstallScope::Global) {
             args.push("--global".into());
         }
+        args.extend(options.flags.iter().cloned());
         args.push(package.as_str().into());
         run_checked(
             self.runner.as_ref(),
@@ -803,11 +908,17 @@ impl Install for Scoop {
 
 impl Remove for Scoop {
     type Error = AdapterError;
-    fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
+    fn remove_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        reject_action_options(options)?;
         let mut args = vec!["uninstall".into()];
         if self.scope == Some(InstallScope::Global) {
             args.push("--global".into());
         }
+        args.extend(options.flags.iter().cloned());
         args.push(package.as_str().into());
         run_checked(
             self.runner.as_ref(),
@@ -822,11 +933,17 @@ impl Remove for Scoop {
 
 impl Update for Scoop {
     type Error = AdapterError;
-    fn update(&self, package: &PackageName) -> Result<(), Self::Error> {
+    fn update_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        reject_action_options(options)?;
         let mut args = vec!["update".into()];
         if self.scope == Some(InstallScope::Global) {
             args.push("--global".into());
         }
+        args.extend(options.flags.iter().cloned());
         args.push(package.as_str().into());
         run_checked(
             self.runner.as_ref(),
@@ -845,6 +962,7 @@ impl List for Scoop {
         validate_safe_query(query, true)?;
         reject_unknown_options(options)?;
         let mut args = vec!["list".into()];
+        args.extend(options.flags.iter().cloned());
         if !query.is_empty() {
             args.push(query.into());
         }
@@ -868,11 +986,14 @@ impl Search for Scoop {
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         validate_safe_query(query, false)?;
         reject_unknown_options(options)?;
+        let mut args = vec!["search".into()];
+        args.extend(options.flags.iter().cloned());
+        args.push(query.into());
         let stdout = run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec!["search".into(), query.into()],
+                args,
             },
         )?;
         Ok(parse_whitespace_table(
@@ -895,12 +1016,15 @@ impl IsInstalled for Scoop {
 
 impl UpdateSources for Scoop {
     type Error = AdapterError;
-    fn update_sources(&self) -> Result<(), Self::Error> {
+    fn update_sources_with_options(&self, options: &ActionOptions) -> Result<(), Self::Error> {
+        reject_action_options(options)?;
+        let mut args = vec!["update".into()];
+        args.extend(options.flags.iter().cloned());
         run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec!["update".into()],
+                args,
             },
         )
         .map(|_| ())
@@ -920,19 +1044,26 @@ impl Flatpak {
 
 impl Install for Flatpak {
     type Error = AdapterError;
-    fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
+    fn install_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        reject_action_options(options)?;
         validate_flatpak_app_id(package.as_str())?;
+        let mut args = vec![
+            "install".into(),
+            self.scope_flag().into(),
+            "--noninteractive".into(),
+        ];
+        args.extend(options.flags.iter().cloned());
+        args.push("--".into());
+        args.push(package.as_str().into());
         run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec![
-                    "install".into(),
-                    self.scope_flag().into(),
-                    "--noninteractive".into(),
-                    "--".into(),
-                    package.as_str().into(),
-                ],
+                args,
             },
         )
         .map(|_| ())
@@ -941,19 +1072,26 @@ impl Install for Flatpak {
 
 impl Remove for Flatpak {
     type Error = AdapterError;
-    fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
+    fn remove_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        reject_action_options(options)?;
         validate_flatpak_app_id(package.as_str())?;
+        let mut args = vec![
+            "uninstall".into(),
+            self.scope_flag().into(),
+            "--noninteractive".into(),
+        ];
+        args.extend(options.flags.iter().cloned());
+        args.push("--".into());
+        args.push(package.as_str().into());
         run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec![
-                    "uninstall".into(),
-                    self.scope_flag().into(),
-                    "--noninteractive".into(),
-                    "--".into(),
-                    package.as_str().into(),
-                ],
+                args,
             },
         )
         .map(|_| ())
@@ -962,19 +1100,26 @@ impl Remove for Flatpak {
 
 impl Update for Flatpak {
     type Error = AdapterError;
-    fn update(&self, package: &PackageName) -> Result<(), Self::Error> {
+    fn update_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        reject_action_options(options)?;
         validate_flatpak_app_id(package.as_str())?;
+        let mut args = vec![
+            "update".into(),
+            self.scope_flag().into(),
+            "--noninteractive".into(),
+        ];
+        args.extend(options.flags.iter().cloned());
+        args.push("--".into());
+        args.push(package.as_str().into());
         run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec![
-                    "update".into(),
-                    self.scope_flag().into(),
-                    "--noninteractive".into(),
-                    "--".into(),
-                    package.as_str().into(),
-                ],
+                args,
             },
         )
         .map(|_| ())
@@ -986,16 +1131,18 @@ impl List for Flatpak {
     fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         validate_safe_query(query, true)?;
         reject_unknown_options(options)?;
+        let mut args = vec![
+            "list".into(),
+            self.scope_flag().into(),
+            "--app".into(),
+            "--columns=application,version".into(),
+        ];
+        args.extend(options.flags.iter().cloned());
         let stdout = run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec![
-                    "list".into(),
-                    self.scope_flag().into(),
-                    "--app".into(),
-                    "--columns=application,version".into(),
-                ],
+                args,
             },
         )?;
         Ok(parse_tab_delimited(&stdout, query))
@@ -1007,16 +1154,15 @@ impl Search for Flatpak {
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         validate_safe_query(query, false)?;
         reject_unknown_options(options)?;
+        let mut args = vec!["search".into(), "--columns=application,version".into()];
+        args.extend(options.flags.iter().cloned());
+        args.push("--".into());
+        args.push(query.into());
         let stdout = run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec![
-                    "search".into(),
-                    "--columns=application,version".into(),
-                    "--".into(),
-                    query.into(),
-                ],
+                args,
             },
         )?;
         Ok(parse_tab_delimited(&stdout, query))
@@ -1034,17 +1180,20 @@ impl IsInstalled for Flatpak {
 
 impl UpdateSources for Flatpak {
     type Error = AdapterError;
-    fn update_sources(&self) -> Result<(), Self::Error> {
+    fn update_sources_with_options(&self, options: &ActionOptions) -> Result<(), Self::Error> {
+        reject_action_options(options)?;
+        let mut args = vec![
+            "update".into(),
+            self.scope_flag().into(),
+            "--appstream".into(),
+            "--noninteractive".into(),
+        ];
+        args.extend(options.flags.iter().cloned());
         run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.executable.clone(),
-                args: vec![
-                    "update".into(),
-                    self.scope_flag().into(),
-                    "--appstream".into(),
-                    "--noninteractive".into(),
-                ],
+                args,
             },
         )
         .map(|_| ())
@@ -1149,7 +1298,11 @@ struct AurRpcPackage {
 
 impl Install for Aur {
     type Error = AdapterError;
-    fn install(&self, _package: &PackageName) -> Result<(), Self::Error> {
+    fn install_with_options(
+        &self,
+        _package: &PackageName,
+        _options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
         Err(AdapterError::Unsupported(
             "AUR automated install is disabled: PKGBUILDs are unreviewed scripts; inspect and build manually",
         ))
@@ -1158,7 +1311,11 @@ impl Install for Aur {
 
 impl Update for Aur {
     type Error = AdapterError;
-    fn update(&self, _package: &PackageName) -> Result<(), Self::Error> {
+    fn update_with_options(
+        &self,
+        _package: &PackageName,
+        _options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
         Err(AdapterError::Unsupported(
             "AUR automated upgrade is disabled: PKGBUILDs are unreviewed scripts; inspect and build manually",
         ))
@@ -1167,17 +1324,21 @@ impl Update for Aur {
 
 impl Remove for Aur {
     type Error = AdapterError;
-    fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
+    fn remove_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        reject_action_options(options)?;
+        let mut args = vec!["-R".into(), "--noconfirm".into()];
+        args.extend(options.flags.iter().cloned());
+        args.push("--".into());
+        args.push(package.as_str().into());
         run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.pacman_executable.clone(),
-                args: vec![
-                    "-R".into(),
-                    "--noconfirm".into(),
-                    "--".into(),
-                    package.as_str().into(),
-                ],
+                args,
             },
         )
         .map(|_| ())
@@ -1189,11 +1350,13 @@ impl List for Aur {
     fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         validate_safe_query(query, true)?;
         reject_unknown_options(options)?;
+        let mut args = vec!["-Qm".into()];
+        args.extend(options.flags.iter().cloned());
         let stdout = run_checked(
             self.runner.as_ref(),
             &Invocation {
                 program: self.pacman_executable.clone(),
-                args: vec!["-Qm".into()],
+                args,
             },
         )?;
         Ok(parse_whitespace_table(&stdout, query, &[]))
@@ -1205,6 +1368,9 @@ impl Search for Aur {
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         validate_safe_query(query, false)?;
         reject_unknown_options(options)?;
+        if let Some(flag) = options.flags.first() {
+            return Err(AdapterError::UnsupportedOption(flag.clone()));
+        }
         let encoded: String = query
             .bytes()
             .map(|b| {
