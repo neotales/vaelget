@@ -2,9 +2,9 @@
 //! and checksum-verified extractor.
 //!
 //! Supports both full embedded `.vpkg` archives (`kind = "package"`, carrying
-//! `files/` and optional `scripts/`) and manifest-only `.vpkg` containers
-//! (`kind = "external"` or `kind = "meta"` without payload files) for use by
-//! `vaelpack` and `vaelhearth`.
+//! dedicated top-level `bin/`, optional `files/`, and optional `scripts/`) and
+//! manifest-only `.vpkg` containers (`kind = "external"` or `kind = "meta"`
+//! without `bin/` or `files/` payloads) for use by `vaelpack` and `vaelhearth`.
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -56,9 +56,12 @@ pub struct VpkgInspection {
 }
 
 impl VpkgInspection {
-    /// Returns `true` if the `.vpkg` contains no embedded `files/` payload entries.
+    /// Returns `true` if the `.vpkg` contains no embedded `bin/` or `files/` payload entries.
     pub fn is_manifest_only(&self) -> bool {
-        !self.entries.iter().any(|entry| entry.starts_with("files/"))
+        !self
+            .entries
+            .iter()
+            .any(|entry| entry.starts_with("bin/") || entry.starts_with("files/"))
     }
 }
 
@@ -71,7 +74,9 @@ pub struct UnpackedVpkg {
     pub archive_sha256: String,
     /// Raw manifest TOML text (`vpkg.toml`).
     pub manifest_toml: String,
-    /// Verified payload files (`files/...` stripped of `files/` prefix).
+    /// Verified executable binary paths relative to `bin/` (extracted to `<staging>/bin/...`).
+    pub bin_files: Vec<String>,
+    /// Verified staging relative paths (`bin/<rel>` and `files/...` stripped of `files/`).
     pub staging_files: Vec<String>,
     /// Optional install script relative path and bytes.
     pub install_script: Option<(String, Vec<u8>)>,
@@ -80,9 +85,9 @@ pub struct UnpackedVpkg {
 }
 
 impl UnpackedVpkg {
-    /// Returns `true` if no embedded `files/` payload entries were unpacked.
+    /// Returns `true` if no embedded `bin/` or `files/` payload entries were unpacked.
     pub fn is_manifest_only(&self) -> bool {
-        self.staging_files.is_empty()
+        self.bin_files.is_empty() && self.staging_files.is_empty()
     }
 }
 
@@ -167,7 +172,7 @@ impl VpkgBuilder {
             },
         };
         let mut builder = Self::new(manifest)?;
-        builder.add_file(&bin_rel, bytes, true)?;
+        builder.add_bin(&safe_bin, bytes)?;
         Ok(builder)
     }
 
@@ -187,9 +192,41 @@ impl VpkgBuilder {
         self
     }
 
-    /// Adds an embedded payload file under `files/`.
+    /// Adds an executable binary under top-level `bin/` (mode `0o755`).
     ///
     /// Rejects non-`package` manifests (`external` and `meta` are manifest-only).
+    /// Accepts `rel_path` with or without a leading `bin/` prefix.
+    pub fn add_bin(&mut self, rel_path: &str, bytes: impl Into<Vec<u8>>) -> Outcome<&mut Self> {
+        if self.manifest.package.kind != PackageKind::Package {
+            return Err(CoreError::Archive(
+                "only kind = \"package\" manifests can embed bin/ payloads".to_owned(),
+            ));
+        }
+        let key = normalize_builder_key(rel_path, "bin")?;
+        let data = bytes.into();
+        ensure_file_size_within_limit(&key, data.len())?;
+        self.entries.insert(key, (data, true));
+        Ok(self)
+    }
+
+    /// Recursively collects executable binaries from `src_dir` into top-level `bin/`.
+    ///
+    /// Rejects symlinks and non-`package` manifests.
+    pub fn add_bins_dir(&mut self, src_dir: &Path) -> Outcome<&mut Self> {
+        if self.manifest.package.kind != PackageKind::Package {
+            return Err(CoreError::Archive(
+                "only kind = \"package\" manifests can embed bin/ directories".to_owned(),
+            ));
+        }
+        ensure_real_directory(src_dir)?;
+        collect_source_files(src_dir, "bin", true, &mut self.entries)?;
+        Ok(self)
+    }
+
+    /// Adds an embedded non-binary payload file under `files/`.
+    ///
+    /// Rejects non-`package` manifests (`external` and `meta` are manifest-only) and
+    /// refuses `files/bin/...` paths (use [`Self::add_bin`] instead).
     /// Accepts `rel_path` with or without a leading `files/` prefix.
     pub fn add_file(
         &mut self,
@@ -203,6 +240,7 @@ impl VpkgBuilder {
             ));
         }
         let key = normalize_builder_key(rel_path, "files")?;
+        reject_files_bin_entry(&key)?;
         let data = bytes.into();
         ensure_file_size_within_limit(&key, data.len())?;
         self.entries.insert(key, (data, executable));
@@ -211,7 +249,7 @@ impl VpkgBuilder {
 
     /// Recursively collects payload files from `src_dir` into `files/`.
     ///
-    /// Rejects symlinks and non-`package` manifests.
+    /// Rejects symlinks, `files/bin/...` subdirectories, and non-`package` manifests.
     pub fn add_dir(&mut self, src_dir: &Path) -> Outcome<&mut Self> {
         if self.manifest.package.kind != PackageKind::Package {
             return Err(CoreError::Archive(
@@ -219,7 +257,7 @@ impl VpkgBuilder {
             ));
         }
         ensure_real_directory(src_dir)?;
-        collect_source_files(src_dir, "files", &mut self.entries)?;
+        collect_source_files(src_dir, "files", false, &mut self.entries)?;
         Ok(self)
     }
 
@@ -250,7 +288,7 @@ impl VpkgBuilder {
             ));
         }
         ensure_real_directory(src_dir)?;
-        collect_source_files(src_dir, "scripts", &mut self.entries)?;
+        collect_source_files(src_dir, "scripts", false, &mut self.entries)?;
         Ok(self)
     }
 
@@ -373,7 +411,8 @@ impl VpkgBuilder {
 ///
 /// Expected layout inside `source_dir`:
 /// - `vpkg.toml` (mandatory [`VaelManifest`])
-/// - `files/...` (optional payload files; only valid for `kind = "package"`)
+/// - `bin/...` (optional executable binaries; only valid for `kind = "package"`)
+/// - `files/...` (optional non-binary payload files; only valid for `kind = "package"`)
 /// - `scripts/...` (optional `vaeljs-lite` scripts; valid for `kind = "package"` and `kind = "external"`)
 pub fn pack(source_dir: &Path, output_vpkg: &Path) -> Outcome<VpkgMetadata> {
     let manifest_path = source_dir.join("vpkg.toml");
@@ -385,6 +424,11 @@ pub fn pack(source_dir: &Path, output_vpkg: &Path) -> Outcome<VpkgMetadata> {
     }
     let manifest_raw = fs::read_to_string(&manifest_path)?;
     let mut builder = VpkgBuilder::from_toml(manifest_raw)?;
+
+    let bin_dir = source_dir.join("bin");
+    if bin_dir.exists() {
+        builder.add_bins_dir(&bin_dir)?;
+    }
 
     let files_dir = source_dir.join("files");
     if files_dir.exists() {
@@ -492,6 +536,7 @@ pub fn verify_and_extract_bytes(
     let _checksums = parse_and_verify_checksums(&entries)?;
 
     fs::create_dir_all(staging_dir)?;
+    let mut bin_files = Vec::new();
     let mut staging_files = Vec::new();
     let mut script_modules = BTreeMap::new();
 
@@ -505,7 +550,32 @@ pub fn verify_and_extract_bytes(
         if rel == "vpkg.toml" || rel == "CHECKSUMS.sha256" {
             continue;
         }
-        if let Some(stripped) = rel.strip_prefix("files/") {
+        if let Some(stripped) = rel.strip_prefix("bin/") {
+            if manifest.package.kind != PackageKind::Package {
+                return Err(CoreError::Archive(
+                    "only kind = \"package\" .vpkg archives may contain bin/ entries".to_owned(),
+                ));
+            }
+            let rel_path = validate_relative_path(stripped)?;
+            let dest = staging_dir.join("bin").join(&rel_path);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&dest, bytes)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))?;
+            }
+            bin_files.push(stripped.to_owned());
+            staging_files.push(rel.clone());
+        } else if let Some(stripped) = rel.strip_prefix("files/") {
+            if manifest.package.kind != PackageKind::Package {
+                return Err(CoreError::Archive(
+                    "only kind = \"package\" .vpkg archives may contain files/ entries".to_owned(),
+                ));
+            }
+            reject_files_bin_entry(rel)?;
             let rel_path = validate_relative_path(stripped)?;
             let dest = staging_dir.join(&rel_path);
             if let Some(parent) = dest.parent() {
@@ -544,6 +614,7 @@ pub fn verify_and_extract_bytes(
         manifest,
         archive_sha256,
         manifest_toml,
+        bin_files,
         staging_files,
         install_script,
         script_modules,
@@ -647,13 +718,15 @@ fn decode_vpkg_entries(raw_archive: &[u8]) -> Outcome<BTreeMap<String, Vec<u8>>>
         let norm = normalize_tar_rel_path(&raw_path)?;
         if norm != "vpkg.toml"
             && norm != "CHECKSUMS.sha256"
+            && !norm.starts_with("bin/")
             && !norm.starts_with("files/")
             && !norm.starts_with("scripts/")
         {
             return Err(CoreError::Archive(format!(
-                "unexpected entry outside vpkg.toml/files/scripts in .vpkg: {norm}"
+                "unexpected entry outside vpkg.toml/bin/files/scripts in .vpkg: {norm}"
             )));
         }
+        reject_files_bin_entry(&norm)?;
 
         let size = entry.header().size().unwrap_or(0);
         if size > MAX_VPKG_FILE_BYTES {
@@ -738,9 +811,22 @@ fn parse_and_verify_checksums(
     Ok(expected)
 }
 
+fn reject_files_bin_entry(norm: &str) -> Outcome<()> {
+    if let Some(after_files) = norm.strip_prefix("files/") {
+        let first_seg = after_files.split('/').next().unwrap_or("");
+        if first_seg.eq_ignore_ascii_case("bin") {
+            return Err(CoreError::Archive(format!(
+                "binaries must be placed in top-level bin/ rather than {norm}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn collect_source_files(
     dir: &Path,
     prefix: &str,
+    force_executable: bool,
     out: &mut BTreeMap<String, (Vec<u8>, bool)>,
 ) -> Outcome<()> {
     let mut children = Vec::new();
@@ -763,12 +849,13 @@ fn collect_source_files(
             .ok_or_else(|| CoreError::Archive("non-UTF8 filename in source dir".to_owned()))?;
         let rel = format!("{prefix}/{name_str}");
         validate_relative_path(&rel)?;
+        reject_files_bin_entry(&rel)?;
         if meta.is_dir() {
-            collect_source_files(&path, &rel, out)?;
+            collect_source_files(&path, &rel, force_executable, out)?;
         } else if meta.is_file() {
             let bytes = fs::read(&path)?;
             ensure_file_size_within_limit(&rel, bytes.len())?;
-            let executable = is_executable(&meta);
+            let executable = force_executable || is_executable(&meta);
             out.insert(rel, (bytes, executable));
         }
     }

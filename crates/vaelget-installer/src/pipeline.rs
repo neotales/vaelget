@@ -46,12 +46,14 @@ pub enum PackageSource<'a> {
         label: &'a str,
     },
     /// Standalone manifest file (`.toml`, `.yaml`, `.yml`, or `.json`) with optional
-    /// sibling `files/` and `scripts/` directories.
+    /// sibling `bin/`, `files/`, and `scripts/` directories.
     ManifestFile(&'a Path),
-    /// In-memory [`VaelManifest`] with optional local payload/script directories.
+    /// In-memory [`VaelManifest`] with optional local binary/payload/script directories.
     Manifest {
         /// Parsed or programmatically constructed manifest.
         manifest: Box<VaelManifest>,
+        /// Optional local executable binaries directory (for `kind = "package"`).
+        bin_dir: Option<&'a Path>,
         /// Optional local payload files directory (for `kind = "package"`).
         files_dir: Option<&'a Path>,
         /// Optional scripts directory containing `install.script` and helper modules.
@@ -59,6 +61,13 @@ pub enum PackageSource<'a> {
         /// Human-readable origin label recorded in the [`InstallJournal`].
         source_label: String,
     },
+}
+
+struct ManifestDirs<'a> {
+    bin_dir: Option<&'a Path>,
+    files_dir: Option<&'a Path>,
+    scripts_dir: Option<&'a Path>,
+    manifest_base_dir: Option<&'a Path>,
 }
 
 /// Standalone executable specification for [`prepare_binary`], [`install_binary`],
@@ -186,22 +195,30 @@ pub fn prepare_package(
             let format = ManifestFormat::from_path(path)?;
             let manifest = VaelManifest::parse(raw_str, format)?;
             let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+            let bin_dir = base_dir.join("bin");
             let files_dir = base_dir.join("files");
             let scripts_dir = base_dir.join("scripts");
             compile_from_manifest(
                 manifest,
                 manifest_sha256,
-                if files_dir.is_dir() {
-                    Some(files_dir.as_path())
-                } else {
-                    None
+                ManifestDirs {
+                    bin_dir: if bin_dir.is_dir() {
+                        Some(bin_dir.as_path())
+                    } else {
+                        None
+                    },
+                    files_dir: if files_dir.is_dir() {
+                        Some(files_dir.as_path())
+                    } else {
+                        None
+                    },
+                    scripts_dir: if scripts_dir.is_dir() {
+                        Some(scripts_dir.as_path())
+                    } else {
+                        Some(base_dir)
+                    },
+                    manifest_base_dir: Some(base_dir),
                 },
-                if scripts_dir.is_dir() {
-                    Some(scripts_dir.as_path())
-                } else {
-                    Some(base_dir)
-                },
-                Some(base_dir),
                 format!("file:{}", path.display()),
                 staging_dir,
                 options,
@@ -209,6 +226,7 @@ pub fn prepare_package(
         }
         PackageSource::Manifest {
             manifest,
+            bin_dir,
             files_dir,
             scripts_dir,
             source_label,
@@ -222,9 +240,12 @@ pub fn prepare_package(
             compile_from_manifest(
                 *manifest,
                 manifest_sha256,
-                files_dir,
-                scripts_dir,
-                None,
+                ManifestDirs {
+                    bin_dir,
+                    files_dir,
+                    scripts_dir,
+                    manifest_base_dir: None,
+                },
                 source_label,
                 staging_dir,
                 options,
@@ -432,13 +453,10 @@ fn compile_unpacked_vpkg(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compile_from_manifest(
     manifest: VaelManifest,
     mut manifest_sha256: String,
-    files_dir: Option<&Path>,
-    scripts_dir: Option<&Path>,
-    manifest_base_dir: Option<&Path>,
+    dirs: ManifestDirs<'_>,
     source_label: String,
     staging_dir: &Path,
     options: &PrepareOptions,
@@ -457,7 +475,23 @@ fn compile_from_manifest(
                 fetch_and_extract_external(ext, staging_dir, options.allow_file_urls)?;
         }
         PackageKind::Package => {
-            if let Some(dir) = files_dir {
+            if let Some(bdir) = dirs.bin_dir {
+                let meta = fs::symlink_metadata(bdir)?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(CoreError::Archive(format!(
+                        "{} must be a real directory",
+                        bdir.display()
+                    )));
+                }
+                let bin_dst = staging_dir.join("bin");
+                fs::create_dir_all(&bin_dst)?;
+                let mut rel_bins = Vec::new();
+                copy_dir_into_staging(bdir, &bin_dst, Path::new(""), &mut rel_bins)?;
+                for rel in rel_bins {
+                    staging_files.push(format!("bin/{rel}"));
+                }
+            }
+            if let Some(dir) = dirs.files_dir {
                 let meta = fs::symlink_metadata(dir)?;
                 if meta.file_type().is_symlink() || !meta.is_dir() {
                     return Err(CoreError::Archive(format!(
@@ -471,9 +505,9 @@ fn compile_from_manifest(
     }
 
     let mut script_modules = BTreeMap::new();
-    if let Some(sdir) = scripts_dir
+    if let Some(sdir) = dirs.scripts_dir
         && sdir.is_dir()
-        && manifest_base_dir != Some(sdir)
+        && dirs.manifest_base_dir != Some(sdir)
     {
         collect_script_modules(sdir, sdir, &mut script_modules)?;
     }
@@ -481,8 +515,8 @@ fn compile_from_manifest(
     let script_pair = match &manifest.install.script {
         Some(rel) => Some(load_manifest_script(
             rel,
-            scripts_dir,
-            manifest_base_dir,
+            dirs.scripts_dir,
+            dirs.manifest_base_dir,
             &mut script_modules,
         )?),
         None => None,

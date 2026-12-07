@@ -16,7 +16,8 @@ use vaelget_vpkg::{
 fn packs_inspects_and_verifies_vpkg_deterministically() {
     let tmp = tempdir().unwrap();
     let src = tmp.path().join("src");
-    fs::create_dir_all(src.join("files/bin")).unwrap();
+    fs::create_dir_all(src.join("bin")).unwrap();
+    fs::create_dir_all(src.join("files/assets")).unwrap();
     fs::create_dir_all(src.join("scripts")).unwrap();
 
     fs::write(
@@ -35,7 +36,8 @@ script = "scripts/install.js"
 "#,
     )
     .unwrap();
-    fs::write(src.join("files/bin/hello"), b"#!/bin/sh\necho hello\n").unwrap();
+    fs::write(src.join("bin/hello"), b"#!/bin/sh\necho hello\n").unwrap();
+    fs::write(src.join("files/assets/note.txt"), b"note\n").unwrap();
     fs::write(
         src.join("scripts/install.js"),
         b"export function install(vg) { vg.installBin('bin/hello'); }\n",
@@ -50,23 +52,26 @@ script = "scripts/install.js"
 
     let info = inspect(&vpkg_a).unwrap();
     assert_eq!(info.manifest.package.id.as_str(), "hello-vpkg");
-    assert!(info.checksums.contains_key("files/bin/hello"));
+    assert!(info.checksums.contains_key("bin/hello"));
+    assert!(info.checksums.contains_key("files/assets/note.txt"));
 
     // Wrong archive hash fails closed.
     let staging = tmp.path().join("staging");
     assert!(verify_and_extract(&vpkg_a, Some(&"f".repeat(64)), &staging).is_err());
 
     let unpacked = verify_and_extract(&vpkg_a, Some(&meta_a.sha256), &staging).unwrap();
-    assert_eq!(unpacked.staging_files, vec!["bin/hello"]);
+    assert_eq!(unpacked.bin_files, vec!["hello"]);
+    assert_eq!(unpacked.staging_files, vec!["bin/hello", "assets/note.txt"]);
     assert!(unpacked.install_script.is_some());
     assert!(staging.join("bin/hello").is_file());
+    assert!(staging.join("assets/note.txt").is_file());
 }
 
 #[test]
 fn rejects_case_insensitive_path_collisions_in_vpkg() {
     let tmp = tempdir().unwrap();
     let src = tmp.path().join("collide");
-    fs::create_dir_all(src.join("files/bin")).unwrap();
+    fs::create_dir_all(src.join("bin")).unwrap();
     fs::write(
         src.join("vpkg.toml"),
         r#"
@@ -79,8 +84,8 @@ kind = "package"
 "#,
     )
     .unwrap();
-    fs::write(src.join("files/bin/Tool"), b"A").unwrap();
-    fs::write(src.join("files/bin/tool"), b"B").unwrap();
+    fs::write(src.join("bin/Tool"), b"A").unwrap();
+    fs::write(src.join("bin/tool"), b"B").unwrap();
 
     let vpkg = tmp.path().join("collide.vpkg");
     pack(&src, &vpkg).unwrap();
@@ -92,7 +97,7 @@ kind = "package"
 fn builder_matches_pack_and_supports_streaming_bytes_and_reader() {
     let tmp = tempdir().unwrap();
     let src = tmp.path().join("src");
-    fs::create_dir_all(src.join("files/bin")).unwrap();
+    fs::create_dir_all(src.join("bin")).unwrap();
     fs::create_dir_all(src.join("scripts")).unwrap();
 
     let toml_raw = r#"
@@ -111,7 +116,7 @@ script = "scripts/install.js"
     let script = b"export function install(vg) { vg.installBin('bin/built'); }\n";
 
     fs::write(src.join("vpkg.toml"), toml_raw).unwrap();
-    fs::write(src.join("files/bin/built"), payload).unwrap();
+    fs::write(src.join("bin/built"), payload).unwrap();
     fs::write(src.join("scripts/install.js"), script).unwrap();
 
     let packed_path = tmp.path().join("packed.vpkg");
@@ -119,7 +124,7 @@ script = "scripts/install.js"
 
     let mut builder = VpkgBuilder::from_toml(toml_raw).unwrap();
     builder
-        .add_file("bin/built", payload.to_vec(), false)
+        .add_bin("built", payload.to_vec())
         .unwrap()
         .add_script("install.js", script.to_vec())
         .unwrap();
@@ -132,6 +137,7 @@ script = "scripts/install.js"
     let info_bytes = inspect_bytes(&bytes).unwrap();
     assert!(!info_bytes.is_manifest_only());
     assert_eq!(info_bytes.manifest.package.id.as_str(), "builder-app");
+    assert!(info_bytes.checksums.contains_key("bin/built"));
 
     let info_reader = inspect_reader(Cursor::new(&bytes)).unwrap();
     assert_eq!(info_reader, info_bytes);
@@ -140,6 +146,7 @@ script = "scripts/install.js"
     let unpacked_a =
         verify_and_extract_bytes(&bytes, Some(&built_meta.sha256), &staging_a).unwrap();
     assert!(!unpacked_a.is_manifest_only());
+    assert_eq!(unpacked_a.bin_files, vec!["built"]);
     assert_eq!(unpacked_a.staging_files, vec!["bin/built"]);
     assert!(staging_a.join("bin/built").is_file());
 
@@ -154,7 +161,7 @@ script = "scripts/install.js"
     let parsed = VaelManifest::parse(toml_raw, ManifestFormat::Toml).unwrap();
     let mut mem_builder = VpkgBuilder::new(parsed).unwrap();
     mem_builder
-        .add_file("files/bin/built", payload.to_vec(), true)
+        .add_bin("bin/built", payload.to_vec())
         .unwrap()
         .add_script("scripts/install.js", script.to_vec())
         .unwrap();
@@ -162,6 +169,22 @@ script = "scripts/install.js"
     let mem_info = inspect_bytes(&mem_bytes).unwrap();
     assert_eq!(mem_info.archive_sha256, mem_meta.sha256);
     assert_eq!(mem_info.manifest.package.id.as_str(), "builder-app");
+
+    // files/bin/... is rejected in both VpkgBuilder and directory pack().
+    assert!(
+        mem_builder
+            .add_file("bin/wrong", b"x".to_vec(), true)
+            .is_err(),
+        "add_file must reject files/bin/*"
+    );
+    let bad_src = tmp.path().join("bad-src");
+    fs::create_dir_all(bad_src.join("files/bin")).unwrap();
+    fs::write(bad_src.join("vpkg.toml"), toml_raw).unwrap();
+    fs::write(bad_src.join("files/bin/wrong"), b"x").unwrap();
+    assert!(
+        pack(&bad_src, &tmp.path().join("bad.vpkg")).is_err(),
+        "pack() must reject files/bin/*"
+    );
 }
 
 #[test]
@@ -267,4 +290,5 @@ fn packs_single_binary_without_manifest_file() {
     assert_eq!(info.manifest.package.id.as_str(), "mycli");
     assert_eq!(info.manifest.package.version, "0.3.0");
     assert!(info.manifest.install.bin.is_some());
+    assert!(info.checksums.contains_key("bin/mycli"));
 }

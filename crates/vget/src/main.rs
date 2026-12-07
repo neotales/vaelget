@@ -101,7 +101,7 @@ enum ShellArg {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Pack a source directory (`vpkg.toml`, `files/`, `scripts/`) into a deterministic `.vpkg` archive.
+    /// Pack a source directory (`vpkg.toml`, `bin/`, `files/`, `scripts/`) into a deterministic `.vpkg` archive.
     Pack {
         /// Source package directory.
         source: PathBuf,

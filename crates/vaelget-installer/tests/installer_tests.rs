@@ -543,8 +543,8 @@ fn memory_journal_installs_verifies_and_uninstalls_manifest_file() {
     let tmp = tempdir().unwrap();
     let pkg_dir = tmp.path().join("standalone-pkg");
     let sandbox = tmp.path().join("sandbox");
-    fs::create_dir_all(pkg_dir.join("files/bin")).unwrap();
-    fs::write(pkg_dir.join("files/bin/hi"), b"#!/bin/sh\necho hi\n").unwrap();
+    fs::create_dir_all(pkg_dir.join("bin")).unwrap();
+    fs::write(pkg_dir.join("bin/hi"), b"#!/bin/sh\necho hi\n").unwrap();
     let manifest_path = pkg_dir.join("vpkg.toml");
     fs::write(
         &manifest_path,
@@ -635,11 +635,7 @@ src = "bin/hearth-tool"
 "#;
     let mut emb_builder = VpkgBuilder::from_toml(embedded_toml).unwrap();
     emb_builder
-        .add_file(
-            "bin/hearth-tool",
-            b"#!/bin/sh\necho embedded\n".to_vec(),
-            true,
-        )
+        .add_bin("hearth-tool", b"#!/bin/sh\necho embedded\n".to_vec())
         .unwrap();
     let (emb_bytes, emb_meta) = emb_builder.build_bytes().unwrap();
 
@@ -1126,8 +1122,8 @@ fn installs_completions_man_env_extended_schedulers_and_machine_scope() {
 
     // Side-by-side manifest install using MemoryJournal with existing API.
     let sbs_manifest_dir = tmp.path().join("sbs-manifest");
-    fs::create_dir_all(sbs_manifest_dir.join("files/bin")).unwrap();
-    fs::write(sbs_manifest_dir.join("files/bin/hello"), b"hi").unwrap();
+    fs::create_dir_all(sbs_manifest_dir.join("bin")).unwrap();
+    fs::write(sbs_manifest_dir.join("bin/hello"), b"hi").unwrap();
     fs::write(
         sbs_manifest_dir.join("vpkg.toml"),
         "[package]\nid = \"sbs-pkg\"\nversion = \"1.2.3\"\n[install]\nbin = \"bin/hello\"\n",
