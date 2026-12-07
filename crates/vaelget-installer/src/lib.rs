@@ -430,20 +430,8 @@ fn apply_actions(
                 }
             }
             InstallAction::InstallBin { src, name } => {
-                let (effective_src, bytes) = match read_source_file(staging_dir, tmp_dir, src) {
-                    Ok(b) => (src.clone(), b),
-                    Err(err)
-                        if opts.target_os == TargetOs::Windows
-                            && !src.to_ascii_lowercase().ends_with(".exe") =>
-                    {
-                        let exe_src = format!("{src}.exe");
-                        match read_source_file(staging_dir, tmp_dir, &exe_src) {
-                            Ok(b) => (exe_src, b),
-                            Err(_) => return Err(err),
-                        }
-                    }
-                    Err(err) => return Err(err),
-                };
+                let (effective_src, bytes) =
+                    resolve_bin_source(staging_dir, tmp_dir, src, opts.target_os)?;
                 let parsed = SourceRef::parse(&effective_src)?;
                 let fallback_src = match parsed {
                     SourceRef::Staging(p) | SourceRef::Tmp(p) => p,
@@ -925,6 +913,38 @@ fn escape_posix_single(s: &str) -> String {
 
 fn escape_ps_single(s: &str) -> String {
     s.replace('\'', "''")
+}
+
+fn resolve_bin_source(
+    staging_dir: &Path,
+    tmp_dir: Option<&Path>,
+    src: &str,
+    target_os: TargetOs,
+) -> Outcome<(String, Vec<u8>)> {
+    let mut candidates = vec![src.to_owned()];
+    if !src.starts_with("tmp:") && !src.starts_with("bin/") {
+        candidates.push(format!("bin/{src}"));
+    }
+    if target_os == TargetOs::Windows && !src.to_ascii_lowercase().ends_with(".exe") {
+        candidates.push(format!("{src}.exe"));
+        if !src.starts_with("tmp:") && !src.starts_with("bin/") {
+            candidates.push(format!("bin/{src}.exe"));
+        }
+    }
+
+    let mut last_err = None;
+    for cand in candidates {
+        match read_source_file(staging_dir, tmp_dir, &cand) {
+            Ok(bytes) => return Ok((cand, bytes)),
+            Err(err) => {
+                if last_err.is_none() {
+                    last_err = Some(err);
+                }
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| CoreError::Installer(format!("missing binary source {src:?}"))))
 }
 
 /// Verifies every file artifact recorded for `(id, scope)` against its stored SHA-256 digest.

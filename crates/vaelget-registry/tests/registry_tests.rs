@@ -17,7 +17,7 @@ fn publishes_vpkg_and_resolves_metapackage_by_target() {
 
     // Create a Linux x86_64 concrete package and pack it.
     let pkg_src = tmp.path().join("hello-linux");
-    fs::create_dir_all(pkg_src.join("files/bin")).unwrap();
+    fs::create_dir_all(pkg_src.join("bin")).unwrap();
     fs::write(
         pkg_src.join("vpkg.toml"),
         r#"
@@ -33,7 +33,7 @@ src = "bin/hello"
 "#,
     )
     .unwrap();
-    fs::write(pkg_src.join("files/bin/hello"), b"#!/bin/sh\necho hi\n").unwrap();
+    fs::write(pkg_src.join("bin/hello"), b"#!/bin/sh\necho hi\n").unwrap();
 
     let vpkg_file = tmp.path().join("hello-linux-x86_64-0.1.0.vpkg");
     let packed = pack(&pkg_src, &vpkg_file).unwrap();
