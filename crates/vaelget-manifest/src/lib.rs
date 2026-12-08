@@ -7,6 +7,7 @@ pub mod compiler;
 pub mod demands;
 pub mod resolve;
 pub mod schema;
+pub mod script_modules;
 
 pub use action::{
     CompletionShell, InstallAction, InstallPlan, PermissionPreset, RegistryHive, RegistryValueData,
@@ -22,7 +23,11 @@ pub use schema::{
     ArchiveFormat, BinEntry, BinSpec, CompletionSpec, ConfigFileSpec, DependencySpec,
     DesktopEntrySpec, DirCopySpec, DirSpec, EnvVarSpec, ExternalSource, ExtractArchiveSpec,
     FileCopySpec, FileExtensionSpec, FolderDemand, FontSpec, GithubReleaseRef, IconSpec,
-    InstallSpec, ManPageSpec, ManifestDemands, ManifestFormat, MenuEntrySpec, MetaTarget,
-    OspmTarget, PackageKind, PackageMetadata, PathEntrySpec, PermissionSpec, VaelManifest,
-    WinRegistrySpec,
+    InstallSpec, KillProcessSpec, ManPageSpec, ManifestDemands, ManifestFormat, MenuEntrySpec,
+    MetaTarget, OspmTarget, PackageKind, PackageMetadata, PathEntrySpec, PermissionSpec,
+    VaelManifest, WinRegistrySpec,
+};
+pub use script_modules::{
+    PRIVILEGED_VAEL_MODULES, PURE_VAEL_MODULES, is_privileged_script_module,
+    privileged_script_modules, validate_script_module,
 };

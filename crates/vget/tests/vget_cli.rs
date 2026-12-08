@@ -1,8 +1,9 @@
 //! End-to-end CLI tests for `vget`.
 
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -560,4 +561,512 @@ fn cli_demands_pack_bin_side_by_side_use_versions_and_machine_scope() {
             .success()
     );
     assert!(install_root.join("global/bin/sys-tiny").is_file());
+}
+
+#[test]
+fn gated_script_modules_scheduled_tasks_and_config_auto_accept_work_end_to_end() {
+    let tmp = tempdir().unwrap();
+    let pkg_dir = tmp.path().join("fs-script-pkg");
+    let host_probe = tmp.path().join("host-output.txt");
+    let escaped_probe = host_probe.to_string_lossy().replace('\\', "/");
+    fs::create_dir_all(pkg_dir.join("bin")).unwrap();
+    fs::create_dir_all(pkg_dir.join("scripts")).unwrap();
+    fs::write(pkg_dir.join("bin/fstool"), b"#!/bin/sh\necho fstool\n").unwrap();
+    fs::write(
+        pkg_dir.join("scripts/install.ts"),
+        format!(
+            r#"
+import {{ writeTextFile }} from "vael:fs";
+export function install(vg) {{
+  writeTextFile("{escaped_probe}", "accepted-ok");
+  vg.installBin("bin/fstool", "fstool");
+  vg.installDesktopIcon({{ name: "FS Tool", exec: "bin:fstool" }});
+  vg.installMenuEntry({{ name: "FS Tool", exec: "bin:fstool" }});
+  vg.registerFileExtension({{
+    extension: ".vfs",
+    mimeType: "application/x-vfs",
+    appName: "FS Tool",
+    exec: "bin:fstool",
+  }});
+  vg.installScheduledTask({{
+    name: "sync",
+    description: "Sync Task",
+    exec: "bin:fstool",
+    trigger: {{ kind: "daily", hour: 4, minute: 0 }},
+  }});
+}}
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        pkg_dir.join("vpkg.toml"),
+        r#"
+schema_version = 1
+[package]
+id = "fs-script-pkg"
+version = "0.1.0"
+
+[demands]
+script = true
+script_modules = ["vael:fs"]
+scheduled_tasks = true
+file_extensions = true
+desktop_shortcuts = true
+menu_entries = true
+
+[install]
+script = "scripts/install.ts"
+"#,
+    )
+    .unwrap();
+
+    // 1. Default install MUST fail before running the script when `vael:fs` is not accepted.
+    let root_denied = tmp.path().join("root-denied");
+    let denied = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root_denied)
+        .args(["--os", "linux", "--arch", "x86_64", "install"])
+        .arg(pkg_dir.join("vpkg.toml"))
+        .output()
+        .unwrap();
+    assert!(!denied.status.success());
+    assert!(!host_probe.exists());
+
+    // 2. Interactive confirmation rejecting (`n\n`) aborts without running the script.
+    let mut child_no = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root_denied)
+        .args([
+            "--os",
+            "linux",
+            "--arch",
+            "x86_64",
+            "install",
+            "--interactive",
+        ])
+        .arg(pkg_dir.join("vpkg.toml"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child_no.stdin.take().unwrap().write_all(b"n\n").unwrap();
+    let out_no = child_no.wait_with_output().unwrap();
+    assert!(!out_no.status.success());
+    assert!(!host_probe.exists());
+
+    // 3. Explicit `--accept-script-module vael:fs` runs and installs everything cleanly.
+    let root_flag = tmp.path().join("root-flag");
+    let ok_flag = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root_flag)
+        .args([
+            "--os",
+            "linux",
+            "--arch",
+            "x86_64",
+            "install",
+            "--accept-script-module",
+            "vael:fs",
+        ])
+        .arg(pkg_dir.join("vpkg.toml"))
+        .output()
+        .unwrap();
+    assert!(
+        ok_flag.status.success(),
+        "accept-script-module failed: {}",
+        String::from_utf8_lossy(&ok_flag.stderr)
+    );
+    assert_eq!(fs::read_to_string(&host_probe).unwrap(), "accepted-ok");
+    assert!(root_flag.join("user/bin/fstool").is_file());
+    assert!(
+        root_flag
+            .join("user/services/vaelget-fs-script-pkg-sync.timer")
+            .is_file()
+    );
+    assert!(
+        root_flag
+            .join("user/desktop/fs-script-pkg-fs-tool.desktop")
+            .is_file()
+    );
+    assert!(
+        root_flag
+            .join("user/menu/fs-script-pkg-mime-vfs.desktop")
+            .is_file()
+    );
+
+    // 4. `vget config init` + configured `auto_accept_script_modules = ["vael:fs"]` works without prompts!
+    let _ = fs::remove_file(&host_probe);
+    let root_cfg = tmp.path().join("root-cfg");
+    assert!(
+        Command::new(vget_bin())
+            .arg("--root")
+            .arg(&root_cfg)
+            .args(["config", "init"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let cfg_path = root_cfg.join("user/config.toml");
+    assert!(cfg_path.is_file());
+    fs::write(
+        &cfg_path,
+        "version = 1\n[demands]\nauto_accept_script_modules = [\"vael:fs\"]\n",
+    )
+    .unwrap();
+    let ok_cfg = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root_cfg)
+        .args(["--os", "linux", "--arch", "x86_64", "install"])
+        .arg(pkg_dir.join("vpkg.toml"))
+        .output()
+        .unwrap();
+    assert!(
+        ok_cfg.status.success(),
+        "config auto_accept failed: {}",
+        String::from_utf8_lossy(&ok_cfg.stderr)
+    );
+    assert_eq!(fs::read_to_string(&host_probe).unwrap(), "accepted-ok");
+
+    // 5. Interactive confirmation accepting (`y\n`) also succeeds.
+    let _ = fs::remove_file(&host_probe);
+    let root_prompt = tmp.path().join("root-prompt");
+    let mut child_yes = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root_prompt)
+        .args([
+            "--os",
+            "linux",
+            "--arch",
+            "x86_64",
+            "install",
+            "--interactive",
+        ])
+        .arg(pkg_dir.join("vpkg.toml"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child_yes.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    let out_yes = child_yes.wait_with_output().unwrap();
+    assert!(
+        out_yes.status.success(),
+        "interactive accept failed: {}",
+        String::from_utf8_lossy(&out_yes.stderr)
+    );
+    assert_eq!(fs::read_to_string(&host_probe).unwrap(), "accepted-ok");
+}
+
+#[test]
+fn init_render_types_pack_install_and_publish_with_vpkg_ts_and_vts() {
+    let tmp = tempdir().unwrap();
+
+    // 1. `vget init --format vts --kind external` writes `vpkg.vts` and `vaelget.d.ts`.
+    let scaffold = tmp.path().join("scaffold-app");
+    let init_out = Command::new(vget_bin())
+        .arg("init")
+        .arg(&scaffold)
+        .args([
+            "--format",
+            "vts",
+            "--kind",
+            "external",
+            "--version",
+            "1.2.0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "vget init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    assert!(scaffold.join("vpkg.vts").is_file());
+    assert!(scaffold.join("vaelget.d.ts").is_file());
+
+    // 2. `vget types` prints ambient TypeScript declarations.
+    let types_out = Command::new(vget_bin()).arg("types").output().unwrap();
+    assert!(types_out.status.success());
+    let dts = String::from_utf8_lossy(&types_out.stdout);
+    assert!(dts.contains("declare module \"vaelget:config\""));
+
+    // 3. `vget render --write`, `--check`, and `--format yaml` transform `vpkg.vts`.
+    assert!(
+        Command::new(vget_bin())
+            .args(["render", "--write"])
+            .arg(&scaffold)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let rendered_toml = scaffold.join("vpkg.toml");
+    assert!(rendered_toml.is_file());
+    assert!(
+        Command::new(vget_bin())
+            .args(["render", "--check"])
+            .arg(&scaffold)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Editing rendered vpkg.toml causes `--check` to detect drift.
+    fs::write(
+        &rendered_toml,
+        format!("{}\n# drift\n", fs::read_to_string(&rendered_toml).unwrap()),
+    )
+    .unwrap();
+    assert!(
+        !Command::new(vget_bin())
+            .args(["render", "--check"])
+            .arg(&scaffold)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let yaml_out = tmp.path().join("rendered.yaml");
+    assert!(
+        Command::new(vget_bin())
+            .arg("gen")
+            .arg(&scaffold)
+            .arg("-o")
+            .arg(&yaml_out)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let yaml_text = fs::read_to_string(&yaml_out).unwrap();
+    assert!(yaml_text.contains("id: scaffold-app"));
+
+    // 4. Package dir with `vpkg.vts` + factory `--var`, `pack`, `validate`, `demands`, `plan`, `install`.
+    let pkg_dir = tmp.path().join("ts-pkg");
+    fs::create_dir_all(pkg_dir.join("bin")).unwrap();
+    fs::write(pkg_dir.join("bin/greet"), b"#!/bin/sh\necho hi\n").unwrap();
+    fs::write(
+        pkg_dir.join("vpkg.vts"),
+        r#"
+export default defineConfig((ctx) => ({
+  package: {
+    id: "ts-hello",
+    version: ctx.vars.version ?? "0.9.0",
+    tags: ["ts", "demo"],
+  },
+  install: {
+    bins: ["bin/greet"],
+  },
+}));
+"#,
+    )
+    .unwrap();
+
+    // Test `--var` override on render.
+    let var_json = Command::new(vget_bin())
+        .args(["render", "--format", "json", "--var", "version=2.5.0"])
+        .arg(&pkg_dir)
+        .output()
+        .unwrap();
+    assert!(var_json.status.success());
+    let var_text = String::from_utf8_lossy(&var_json.stdout);
+    assert!(var_text.contains("\"version\": \"2.5.0\""));
+
+    // Validate, demands, plan, and install directly from `vpkg.vts`.
+    for sub in ["validate", "demands", "plan"] {
+        assert!(
+            Command::new(vget_bin())
+                .arg(sub)
+                .arg(pkg_dir.join("vpkg.vts"))
+                .status()
+                .unwrap()
+                .success(),
+            "vget {sub} on vpkg.vts failed"
+        );
+    }
+
+    let out_vpkg = tmp.path().join("ts-hello-0.9.0.vpkg");
+    let pack_out = Command::new(vget_bin())
+        .arg("pack")
+        .arg(&pkg_dir)
+        .arg("-o")
+        .arg(&out_vpkg)
+        .output()
+        .unwrap();
+    assert!(
+        pack_out.status.success(),
+        "vget pack on vpkg.vts dir failed: {}",
+        String::from_utf8_lossy(&pack_out.stderr)
+    );
+    assert!(out_vpkg.is_file());
+
+    let install_root = tmp.path().join("install-root");
+    let install_out = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&install_root)
+        .args(["install", "--yes"])
+        .arg(&out_vpkg)
+        .output()
+        .unwrap();
+    assert!(
+        install_out.status.success(),
+        "vget install packed .vpkg failed: {}",
+        String::from_utf8_lossy(&install_out.stderr)
+    );
+    assert!(install_root.join("user/bin/greet").is_file());
+
+    // 5. Publish `examples/matrix-meta/vpkg.ts` + a child binary `.vpkg` and resolve via matrix.
+    let reg_dir = tmp.path().join("registry");
+    assert!(
+        Command::new(vget_bin())
+            .args(["registry", "init"])
+            .arg(&reg_dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let child_bin = tmp.path().join("acme-cli");
+    fs::write(&child_bin, b"#!/bin/sh\necho acme\n").unwrap();
+    let child_vpkg = tmp.path().join("acme-cli-linux-aarch64-1.0.0.vpkg");
+    assert!(
+        Command::new(vget_bin())
+            .arg("pack-bin")
+            .arg(&child_bin)
+            .args(["--id", "acme-cli-linux-aarch64", "--version", "1.0.0", "-o"])
+            .arg(&child_vpkg)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(vget_bin())
+            .args(["registry", "publish"])
+            .arg(&reg_dir)
+            .arg(&child_vpkg)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let matrix_ts = repo_root.join("examples/matrix-meta/vpkg.ts");
+    let pub_out = Command::new(vget_bin())
+        .args(["registry", "publish"])
+        .arg(&reg_dir)
+        .arg(&matrix_ts)
+        .output()
+        .unwrap();
+    assert!(
+        pub_out.status.success(),
+        "publish vpkg.ts failed: {}",
+        String::from_utf8_lossy(&pub_out.stderr)
+    );
+
+    let show_out = Command::new(vget_bin())
+        .arg("--registry")
+        .arg(&reg_dir)
+        .args(["registry", "show", "acme-matrix-meta"])
+        .output()
+        .unwrap();
+    assert!(show_out.status.success());
+
+    let resolve_out = Command::new(vget_bin())
+        .arg("--registry")
+        .arg(&reg_dir)
+        .args([
+            "--os",
+            "linux",
+            "--arch",
+            "aarch64",
+            "registry",
+            "resolve",
+            "acme-matrix-meta",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        resolve_out.status.success(),
+        "resolve matrix-meta failed: {}",
+        String::from_utf8_lossy(&resolve_out.stderr)
+    );
+    let resolved_text = String::from_utf8_lossy(&resolve_out.stdout);
+    assert!(resolved_text.contains("acme-cli-linux-aarch64"));
+
+    // 6. `vget demands` on a published external package inspects metadata offline without downloading.
+    let ext_manifest = tmp.path().join("offline-ext.toml");
+    fs::write(
+        &ext_manifest,
+        format!(
+            r#"
+schema_version = 1
+[package]
+id = "offline-ext"
+version = "1.0.0"
+kind = "external"
+[demands]
+network = true
+[[sources]]
+os = "any"
+arch = "any"
+url = "https://nonexistent.invalid/offline-ext.tar.gz"
+sha256 = "{sha}"
+format = "tar.gz"
+[install]
+bin = "offline-ext"
+"#,
+            sha = "e".repeat(64)
+        ),
+    )
+    .unwrap();
+    assert!(
+        Command::new(vget_bin())
+            .args(["registry", "publish"])
+            .arg(&reg_dir)
+            .arg(&ext_manifest)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let demands_out = Command::new(vget_bin())
+        .arg("--registry")
+        .arg(&reg_dir)
+        .args(["demands", "offline-ext"])
+        .output()
+        .unwrap();
+    assert!(
+        demands_out.status.success(),
+        "vget demands should inspect index metadata offline: {}",
+        String::from_utf8_lossy(&demands_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&demands_out.stdout).contains("network"));
+
+    // 7. `config.toml` [network] allowed_external_hosts blocks disallowed external hosts.
+    let net_root = tmp.path().join("net-policy-root");
+    assert!(
+        Command::new(vget_bin())
+            .arg("--root")
+            .arg(&net_root)
+            .args(["config", "init"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(
+        net_root.join("user/config.toml"),
+        "version = 1\n[demands]\nauto_accept_all = true\n[network]\nallowed_external_hosts = [\"github.com\"]\n",
+    )
+    .unwrap();
+    let blocked_install = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&net_root)
+        .arg("--registry")
+        .arg(&reg_dir)
+        .args(["install", "offline-ext"])
+        .output()
+        .unwrap();
+    assert!(!blocked_install.status.success());
+    assert!(String::from_utf8_lossy(&blocked_install.stderr).contains("allowed_external_hosts"));
 }

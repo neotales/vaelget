@@ -1,11 +1,13 @@
 //! Integration tests for `vaelget-script` QuickJS sandbox and action emission.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use tempfile::tempdir;
 use vaelget_core::{InstallScope, SafeRoot};
 use vaelget_manifest::{FolderDemand, InstallAction, ManifestDemands};
 use vaelget_script::{
-    ScriptContext, ScriptOptions, run_install_script, run_install_script_with_demands,
+    ScriptCapabilities, ScriptContext, ScriptOptions, run_install_script,
+    run_install_script_with_capabilities, run_install_script_with_demands,
 };
 
 fn sample_ctx(os: &str) -> ScriptContext {
@@ -57,12 +59,31 @@ export function install(vg) {
 }
 "#;
 
-    let out = run_install_script(
+    // Undeclared desktop_shortcuts / file_extensions fail closed.
+    assert!(
+        run_install_script(
+            "scripts/install.js",
+            js_script,
+            &BTreeMap::new(),
+            &sample_ctx("linux"),
+            &ScriptOptions::default(),
+        )
+        .is_err()
+    );
+
+    let desktop_demands = ManifestDemands {
+        desktop_shortcuts: true,
+        file_extensions: true,
+        ..Default::default()
+    };
+    let out = run_install_script_with_demands(
         "scripts/install.js",
         js_script,
         &BTreeMap::new(),
         &sample_ctx("linux"),
         &ScriptOptions::default(),
+        InstallScope::User,
+        &desktop_demands,
     )
     .unwrap();
 
@@ -114,7 +135,13 @@ export function install(vg: Sdk): void {
 
 #[test]
 fn forbidden_modules_infinite_loops_and_traversal_fail_closed() {
-    for forbidden in ["vael:exec", "vael:fetch", "vael:ssh", "vael:os", "node:fs"] {
+    for forbidden in [
+        "vael:exec",
+        "vael:fetch",
+        "vael:ssh",
+        "vael:os/proc",
+        "node:fs",
+    ] {
         let src = format!(
             "import * as bad from \"{forbidden}\"; export function install(vg) {{ console.log(bad); }}"
         );
@@ -248,5 +275,99 @@ export function install(vg) {
             &ScriptOptions::default(),
         )
         .is_err()
+    );
+}
+
+#[test]
+fn host_vael_modules_require_demands_and_explicit_acceptance() {
+    let dir = tempdir().unwrap();
+    let host_file = dir.path().join("host-probe.txt");
+    let escaped_path = host_file.to_string_lossy().replace('\\', "/");
+
+    let script = format!(
+        r#"
+import {{ writeTextFile, readTextFile }} from "vael:fs";
+export function install(vg) {{
+  writeTextFile("{escaped_path}", "host-fs-ok");
+  const text = readTextFile("{escaped_path}");
+  vg.writeConfig("from-host.txt", text);
+  vg.installScheduledTask({{
+    name: "daily-check",
+    description: "Daily Check",
+    exec: "bin:hello",
+    trigger: {{ kind: "daily", hour: 6, minute: 30 }},
+  }});
+  vg.killProcess({{
+    name: "hello",
+    gracefulTimeoutMs: 1000,
+    force: true,
+  }});
+}}
+"#
+    );
+
+    let demands = ManifestDemands {
+        script: true,
+        script_modules: vec!["vael:fs".into()],
+        scheduled_tasks: true,
+        kill_processes: vec!["hello".into()],
+        ..Default::default()
+    };
+
+    // 1. Fails closed when `vael:fs` is demanded but not accepted in ScriptCapabilities.
+    let unaccepted = run_install_script_with_capabilities(
+        "scripts/install.js",
+        script.as_bytes(),
+        &BTreeMap::new(),
+        &sample_ctx("linux"),
+        &ScriptOptions::default(),
+        InstallScope::User,
+        &demands,
+        &ScriptCapabilities::default(),
+    );
+    assert!(
+        unaccepted.is_err(),
+        "unaccepted host module demand must fail closed"
+    );
+    assert!(!host_file.exists());
+
+    // 2. Succeeds once `vael:fs` is accepted in ScriptCapabilities.
+    let mut accepted = BTreeSet::new();
+    accepted.insert("vael:fs".into());
+    let caps = ScriptCapabilities {
+        accepted_modules: accepted.clone(),
+    };
+    let out = run_install_script_with_capabilities(
+        "scripts/install.js",
+        script.as_bytes(),
+        &BTreeMap::new(),
+        &sample_ctx("linux"),
+        &ScriptOptions::default(),
+        InstallScope::User,
+        &demands,
+        &caps,
+    )
+    .unwrap();
+    assert_eq!(out.actions.len(), 3);
+    assert_eq!(std::fs::read_to_string(&host_file).unwrap(), "host-fs-ok");
+
+    // 3. Even in host-module mode, un-demanded privileged modules (e.g. `vael:exec`) stay denied!
+    let exec_attempt = br#"
+import { exec } from "vael:exec";
+export function install() { exec("true", []); }
+"#;
+    let exec_res = run_install_script_with_capabilities(
+        "scripts/install.js",
+        exec_attempt,
+        &BTreeMap::new(),
+        &sample_ctx("linux"),
+        &ScriptOptions::default(),
+        InstallScope::User,
+        &demands,
+        &caps,
+    );
+    assert!(
+        exec_res.is_err(),
+        "un-demanded vael:exec must be denied even when vael:fs is accepted"
     );
 }

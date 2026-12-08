@@ -10,5 +10,10 @@ license = "MIT"
 authors = ["NeoTales"]
 tags = ["example", "demo"]
 
+[demands]
+desktop_shortcuts = true
+menu_entries = true
+file_extensions = true
+
 [install]
 script = "scripts/install.js"

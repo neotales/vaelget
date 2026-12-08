@@ -121,6 +121,16 @@ pub struct PlatformEnvBases {
     pub xdg_config_home: Option<PathBuf>,
     /// `XDG_CACHE_HOME` (Linux).
     pub xdg_cache_home: Option<PathBuf>,
+    /// `XDG_STATE_HOME` (Linux).
+    pub xdg_state_home: Option<PathBuf>,
+    /// `XDG_RUNTIME_DIR` (Linux).
+    pub xdg_runtime_dir: Option<PathBuf>,
+    /// `XDG_DESKTOP_DIR` from env or `user-dirs.dirs` (Linux).
+    pub xdg_desktop_dir: Option<PathBuf>,
+    /// `XDG_DATA_DIRS` (Linux, ordered by priority).
+    pub xdg_data_dirs: Option<Vec<PathBuf>>,
+    /// `XDG_CONFIG_DIRS` (Linux, ordered by priority).
+    pub xdg_config_dirs: Option<Vec<PathBuf>>,
     /// `LOCALAPPDATA` (Windows).
     pub local_app_data: Option<PathBuf>,
     /// `APPDATA` (Windows).
@@ -133,14 +143,117 @@ pub struct PlatformEnvBases {
     pub windir: Option<PathBuf>,
 }
 
+/// Resolved Freedesktop XDG Base Directories and standard user/app directories.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct XdgPaths {
+    /// `$XDG_DATA_HOME` (defaults to `$HOME/.local/share`).
+    pub data_home: PathBuf,
+    /// `$XDG_CONFIG_HOME` (defaults to `$HOME/.config`).
+    pub config_home: PathBuf,
+    /// `$XDG_CACHE_HOME` (defaults to `$HOME/.cache`).
+    pub cache_home: PathBuf,
+    /// `$XDG_STATE_HOME` (defaults to `$HOME/.local/state`).
+    pub state_home: PathBuf,
+    /// `$XDG_RUNTIME_DIR` when present and absolute.
+    pub runtime_dir: Option<PathBuf>,
+    /// Resolved `XDG_DESKTOP_DIR` (or `$HOME/Desktop`).
+    pub desktop_dir: PathBuf,
+    /// `$XDG_DATA_DIRS` (defaults to `/usr/local/share`, `/usr/share`).
+    pub data_dirs: Vec<PathBuf>,
+    /// `$XDG_CONFIG_DIRS` (defaults to `/etc/xdg`).
+    pub config_dirs: Vec<PathBuf>,
+    /// `$XDG_DATA_HOME/applications`.
+    pub applications_dir: PathBuf,
+    /// `$XDG_DATA_HOME/mime/packages`.
+    pub mime_packages_dir: PathBuf,
+    /// `$XDG_DATA_HOME/icons`.
+    pub icons_dir: PathBuf,
+    /// `$XDG_DATA_HOME/fonts`.
+    pub fonts_dir: PathBuf,
+    /// `$XDG_CONFIG_HOME/autostart`.
+    pub autostart_dir: PathBuf,
+}
+
+fn abs_env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+fn abs_path_opt(p: &Option<PathBuf>) -> Option<PathBuf> {
+    p.as_ref().filter(|p| p.is_absolute()).cloned()
+}
+
+fn abs_env_path_list(key: &str) -> Option<Vec<PathBuf>> {
+    let raw = std::env::var_os(key)?;
+    let list: Vec<PathBuf> = std::env::split_paths(&raw)
+        .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+        .collect();
+    if list.is_empty() { None } else { Some(list) }
+}
+
+/// Parses `XDG_DESKTOP_DIR` from an `xdg-user-dirs` configuration file (`~/.config/user-dirs.dirs`).
+pub fn parse_xdg_user_dirs_desktop(content: &str, home: &Path) -> Option<PathBuf> {
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        if k.trim() != "XDG_DESKTOP_DIR" {
+            continue;
+        }
+        let val = v.trim();
+        let unquoted = if val.starts_with('"') && val.ends_with('"') && val.len() >= 2 {
+            &val[1..val.len() - 1]
+        } else {
+            val
+        };
+        let expanded = if let Some(rest) = unquoted.strip_prefix("$HOME/") {
+            home.join(rest)
+        } else if unquoted == "$HOME" || unquoted == "${HOME}" {
+            home.to_path_buf()
+        } else if let Some(rest) = unquoted.strip_prefix("${HOME}/") {
+            home.join(rest)
+        } else {
+            PathBuf::from(unquoted)
+        };
+        if expanded.is_absolute() && !expanded.to_string_lossy().chars().any(char::is_control) {
+            return Some(expanded);
+        }
+    }
+    None
+}
+
 impl PlatformEnvBases {
-    /// Captures platform base directories from the current process environment.
+    /// Captures platform base directories from the current process environment,
+    /// enforcing XDG Base Directory Specification rules (absolute paths only).
     pub fn from_env() -> Self {
+        let home = abs_env_path("HOME").or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+        let xdg_data_home = abs_env_path("XDG_DATA_HOME");
+        let xdg_config_home = abs_env_path("XDG_CONFIG_HOME");
+        let xdg_cache_home = abs_env_path("XDG_CACHE_HOME");
+        let xdg_state_home = abs_env_path("XDG_STATE_HOME");
+        let xdg_runtime_dir = abs_env_path("XDG_RUNTIME_DIR");
+        let xdg_desktop_dir = abs_env_path("XDG_DESKTOP_DIR").or_else(|| {
+            let h = home.as_deref()?;
+            let cfg_home = xdg_config_home.clone().unwrap_or_else(|| h.join(".config"));
+            let user_dirs = std::fs::read_to_string(cfg_home.join("user-dirs.dirs")).ok()?;
+            parse_xdg_user_dirs_desktop(&user_dirs, h)
+        });
         Self {
-            home: std::env::var_os("HOME").map(PathBuf::from),
-            xdg_data_home: std::env::var_os("XDG_DATA_HOME").map(PathBuf::from),
-            xdg_config_home: std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
-            xdg_cache_home: std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
+            home,
+            xdg_data_home,
+            xdg_config_home,
+            xdg_cache_home,
+            xdg_state_home,
+            xdg_runtime_dir,
+            xdg_desktop_dir,
+            xdg_data_dirs: abs_env_path_list("XDG_DATA_DIRS"),
+            xdg_config_dirs: abs_env_path_list("XDG_CONFIG_DIRS"),
             local_app_data: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
             app_data: std::env::var_os("APPDATA").map(PathBuf::from),
             program_data: std::env::var_os("PROGRAMDATA").map(PathBuf::from),
@@ -149,6 +262,47 @@ impl PlatformEnvBases {
                 .or_else(|| std::env::var_os("SYSTEMROOT"))
                 .map(PathBuf::from),
         }
+    }
+
+    /// Resolves full Freedesktop XDG directories using these environment bases.
+    pub fn xdg_paths(&self) -> Outcome<XdgPaths> {
+        let home = required_base(self.home.as_deref())?;
+        let data_home =
+            abs_path_opt(&self.xdg_data_home).unwrap_or_else(|| home.join(".local/share"));
+        let config_home =
+            abs_path_opt(&self.xdg_config_home).unwrap_or_else(|| home.join(".config"));
+        let cache_home = abs_path_opt(&self.xdg_cache_home).unwrap_or_else(|| home.join(".cache"));
+        let state_home =
+            abs_path_opt(&self.xdg_state_home).unwrap_or_else(|| home.join(".local/state"));
+        let runtime_dir = abs_path_opt(&self.xdg_runtime_dir);
+        let desktop_dir =
+            abs_path_opt(&self.xdg_desktop_dir).unwrap_or_else(|| home.join("Desktop"));
+        let data_dirs = self.xdg_data_dirs.clone().unwrap_or_else(|| {
+            vec![
+                PathBuf::from("/usr/local/share"),
+                PathBuf::from("/usr/share"),
+            ]
+        });
+        let config_dirs = self
+            .xdg_config_dirs
+            .clone()
+            .unwrap_or_else(|| vec![PathBuf::from("/etc/xdg")]);
+
+        Ok(XdgPaths {
+            applications_dir: data_home.join("applications"),
+            mime_packages_dir: data_home.join("mime/packages"),
+            icons_dir: data_home.join("icons"),
+            fonts_dir: data_home.join("fonts"),
+            autostart_dir: config_home.join("autostart"),
+            data_home,
+            config_home,
+            cache_home,
+            state_home,
+            runtime_dir,
+            desktop_dir,
+            data_dirs,
+            config_dirs,
+        })
     }
 }
 
@@ -199,38 +353,32 @@ impl PlatformRoots {
 
         match (os, scope) {
             (TargetOs::Linux | TargetOs::Any, InstallScope::User) => {
-                let home = required_base(bases.home.as_deref())?;
-                let data_home = bases
-                    .xdg_data_home
-                    .clone()
-                    .unwrap_or_else(|| home.join(".local/share"));
-                let config_home = bases
-                    .xdg_config_home
-                    .clone()
-                    .unwrap_or_else(|| home.join(".config"));
-                let cache_home = bases
-                    .xdg_cache_home
-                    .clone()
-                    .unwrap_or_else(|| home.join(".cache"));
-                roots.insert(SafeRoot::Bin, home.join(".local/bin"));
-                roots.insert(SafeRoot::App, data_home.join("vaelget/apps").join(pkg));
-                roots.insert(SafeRoot::Data, data_home.join(pkg));
-                roots.insert(SafeRoot::Config, config_home.join(pkg));
-                roots.insert(SafeRoot::Cache, cache_home.join(pkg));
-                roots.insert(SafeRoot::Fonts, data_home.join("fonts"));
-                roots.insert(SafeRoot::Icons, data_home.join("icons"));
-                roots.insert(SafeRoot::Desktop, home.join("Desktop"));
-                roots.insert(SafeRoot::Menu, data_home.join("applications"));
-                roots.insert(SafeRoot::Mime, data_home.join("mime/packages"));
-                roots.insert(SafeRoot::Completions, data_home.join("vaelget/completions"));
-                roots.insert(SafeRoot::Man, data_home.join("man"));
-                roots.insert(SafeRoot::Env, config_home.join("vaelget/env.d"));
+                let xdg = bases.xdg_paths()?;
+                roots.insert(
+                    SafeRoot::Bin,
+                    required_base(bases.home.as_deref())?.join(".local/bin"),
+                );
+                roots.insert(SafeRoot::App, xdg.data_home.join("vaelget/apps").join(pkg));
+                roots.insert(SafeRoot::Data, xdg.data_home.join(pkg));
+                roots.insert(SafeRoot::Config, xdg.config_home.join(pkg));
+                roots.insert(SafeRoot::Cache, xdg.cache_home.join(pkg));
+                roots.insert(SafeRoot::Fonts, xdg.fonts_dir);
+                roots.insert(SafeRoot::Icons, xdg.icons_dir);
+                roots.insert(SafeRoot::Desktop, xdg.desktop_dir);
+                roots.insert(SafeRoot::Menu, xdg.applications_dir);
+                roots.insert(SafeRoot::Mime, xdg.mime_packages_dir);
+                roots.insert(
+                    SafeRoot::Completions,
+                    xdg.data_home.join("vaelget/completions"),
+                );
+                roots.insert(SafeRoot::Man, xdg.data_home.join("man"));
+                roots.insert(SafeRoot::Env, xdg.config_home.join("vaelget/env.d"));
                 roots.insert(
                     SafeRoot::Tmp,
                     std::env::temp_dir().join("vaelget").join(pkg),
                 );
-                roots.insert(SafeRoot::Services, config_home.join("systemd/user"));
-                roots.insert(SafeRoot::Registry, data_home.join("vaelget/registry"));
+                roots.insert(SafeRoot::Services, xdg.config_home.join("systemd/user"));
+                roots.insert(SafeRoot::Registry, xdg.data_home.join("vaelget/registry"));
             }
             (TargetOs::Linux | TargetOs::Any, InstallScope::Global) => {
                 roots.insert(SafeRoot::Bin, PathBuf::from("/usr/local/bin"));
@@ -433,12 +581,8 @@ impl PlatformRoots {
         }
         match (os, scope) {
             (TargetOs::Linux | TargetOs::Any, InstallScope::User) => {
-                let home = required_base(bases.home.as_deref())?;
-                let data_home = bases
-                    .xdg_data_home
-                    .clone()
-                    .unwrap_or_else(|| home.join(".local/share"));
-                Ok(data_home.join("vaelget/installs"))
+                let xdg = bases.xdg_paths()?;
+                Ok(xdg.data_home.join("vaelget/installs"))
             }
             (TargetOs::Linux | TargetOs::Any, InstallScope::Global) => {
                 Ok(PathBuf::from("/opt/vaelget/installs"))
@@ -495,5 +639,82 @@ impl PlatformRoots {
         base.roots.insert(SafeRoot::Config, ver_dir.join("config"));
         base.roots.insert(SafeRoot::Cache, ver_dir.join("cache"));
         Ok(base)
+    }
+
+    /// Resolves the XDG / platform-appropriate path for Vaelget's own `config.toml`.
+    pub fn vaelget_config_path(
+        scope: InstallScope,
+        os: TargetOs,
+        bases: &PlatformEnvBases,
+        sandbox_root: Option<&Path>,
+    ) -> Outcome<PathBuf> {
+        if let Some(root) = sandbox_root {
+            return Ok(root.join(scope.as_str()).join("config.toml"));
+        }
+        match (os, scope) {
+            (TargetOs::Linux | TargetOs::Any, InstallScope::User) => {
+                Ok(bases.xdg_paths()?.config_home.join("vaelget/config.toml"))
+            }
+            (TargetOs::Linux | TargetOs::Any, InstallScope::Global) => {
+                Ok(PathBuf::from("/etc/vaelget/config.toml"))
+            }
+            (TargetOs::Macos, InstallScope::User) => {
+                let home = required_base(bases.home.as_deref())?;
+                Ok(home.join("Library/Application Support/vaelget/config.toml"))
+            }
+            (TargetOs::Macos, InstallScope::Global) => Ok(PathBuf::from(
+                "/Library/Application Support/vaelget/config.toml",
+            )),
+            (TargetOs::Windows, InstallScope::User) => {
+                let base = bases
+                    .app_data
+                    .as_deref()
+                    .or(bases.local_app_data.as_deref());
+                Ok(required_base(base)?.join("Vaelget/config.toml"))
+            }
+            (TargetOs::Windows, InstallScope::Global) => {
+                Ok(required_base(bases.program_data.as_deref())?.join("Vaelget/config.toml"))
+            }
+        }
+    }
+
+    /// Resolves the XDG / platform-appropriate SQLite state database path.
+    ///
+    /// On Linux user scope, prefers `$XDG_STATE_HOME/vaelget/state.sqlite` unless
+    /// a pre-existing legacy `$XDG_DATA_HOME/vaelget/user/state.sqlite` exists and
+    /// `XDG_STATE_HOME` was not explicitly set.
+    pub fn vaelget_state_db_path(
+        scope: InstallScope,
+        os: TargetOs,
+        bases: &PlatformEnvBases,
+        sandbox_root: Option<&Path>,
+    ) -> Outcome<PathBuf> {
+        if let Some(root) = sandbox_root {
+            return Ok(root.join(scope.as_str()).join("state.sqlite"));
+        }
+        match (os, scope) {
+            (TargetOs::Linux | TargetOs::Any, InstallScope::Global) => {
+                Ok(PathBuf::from("/var/lib/vaelget/state.sqlite"))
+            }
+            (TargetOs::Macos, InstallScope::Global) => Ok(PathBuf::from(
+                "/Library/Application Support/vaelget/state.sqlite",
+            )),
+            (TargetOs::Windows, InstallScope::Global) => {
+                Ok(required_base(bases.program_data.as_deref())?.join("Vaelget/state.sqlite"))
+            }
+            (TargetOs::Windows, InstallScope::User) => {
+                Ok(required_base(bases.local_app_data.as_deref())?
+                    .join("Vaelget/user/state.sqlite"))
+            }
+            (_, InstallScope::User) => {
+                let xdg = bases.xdg_paths()?;
+                let legacy = xdg.data_home.join("vaelget/user/state.sqlite");
+                if bases.xdg_state_home.is_none() && legacy.is_file() {
+                    Ok(legacy)
+                } else {
+                    Ok(xdg.state_home.join("vaelget/state.sqlite"))
+                }
+            }
+        }
     }
 }

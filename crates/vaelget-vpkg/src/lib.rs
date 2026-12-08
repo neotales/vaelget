@@ -15,7 +15,8 @@ use std::path::{Component, Path};
 use serde::{Deserialize, Serialize};
 use tar::{Archive, Builder, Header};
 use vaelget_core::{
-    Checksum, CoreError, Outcome, PackageId, sha256_hex, validate_filename, validate_relative_path,
+    Checksum, CoreError, Outcome, PackageId, Sha256Hasher, sha256_hex, validate_filename,
+    validate_relative_path,
 };
 use vaelget_manifest::{
     BinEntry, InstallSpec, ManifestDemands, ManifestFormat, PackageKind, PackageMetadata,
@@ -25,6 +26,10 @@ use vaelget_manifest::{
 const MAX_VPKG_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_VPKG_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_VPKG_ENTRIES: usize = 8192;
+const MAX_VPKG_DECOMPRESSION_RATIO: u64 = 100;
+const RATIO_FLOOR_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_MANIFEST_ENTRY_BYTES: u64 = 1024 * 1024;
+const MAX_CHECKSUMS_ENTRY_BYTES: u64 = 2 * 1024 * 1024;
 const DEFAULT_ZSTD_LEVEL: i32 = 3;
 
 /// Metadata returned after packing a `.vpkg` archive.
@@ -474,26 +479,29 @@ pub fn pack_binary(
     builder.write_file(output_vpkg)
 }
 
-/// Inspects a `.vpkg` archive from raw bytes without writing anything to disk.
+/// Inspects a `.vpkg` archive from raw bytes without buffering payload files or writing to disk.
 pub fn inspect_bytes(raw_archive: &[u8]) -> Outcome<VpkgInspection> {
     let archive_sha256 = sha256_hex(raw_archive);
-    let entries = decode_vpkg_entries(raw_archive)?;
+    let summary = stream_inspect_vpkg_entries(raw_archive)?;
 
-    let manifest_bytes = entries
-        .get("vpkg.toml")
+    let manifest_bytes = summary
+        .manifest_bytes
         .ok_or_else(|| CoreError::Archive("missing vpkg.toml in .vpkg archive".to_owned()))?;
-    let manifest_str = std::str::from_utf8(manifest_bytes)
+    let manifest_str = std::str::from_utf8(&manifest_bytes)
         .map_err(|_| CoreError::Archive("vpkg.toml is not valid UTF-8".to_owned()))?;
     let manifest = VaelManifest::parse(manifest_str, ManifestFormat::Toml)?;
 
-    let checksums = parse_and_verify_checksums(&entries)?;
-    let entry_names = entries.keys().cloned().collect();
+    let checksum_bytes = summary
+        .checksums_bytes
+        .ok_or_else(|| CoreError::Archive("missing CHECKSUMS.sha256 in .vpkg".to_owned()))?;
+    let checksums = parse_checksums_file(&checksum_bytes)?;
+    verify_digest_map(&checksums, &summary.observed_digests)?;
 
     Ok(VpkgInspection {
         manifest,
         archive_sha256,
         checksums,
-        entries: entry_names,
+        entries: summary.entries.into_iter().collect(),
     })
 }
 
@@ -685,7 +693,160 @@ fn ensure_real_directory(dir: &Path) -> Outcome<()> {
     Ok(())
 }
 
+struct StreamInspectionSummary {
+    entries: BTreeSet<String>,
+    observed_digests: BTreeMap<String, String>,
+    manifest_bytes: Option<Vec<u8>>,
+    checksums_bytes: Option<Vec<u8>>,
+}
+
+fn check_vpkg_bomb_ratio(compressed_len: u64, extracted_so_far: u64) -> Outcome<()> {
+    if extracted_so_far > RATIO_FLOOR_BYTES
+        && extracted_so_far > compressed_len.saturating_mul(MAX_VPKG_DECOMPRESSION_RATIO)
+    {
+        return Err(CoreError::Archive(
+            ".vpkg exceeded 100:1 decompression ratio guard".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn stream_inspect_vpkg_entries(raw_archive: &[u8]) -> Outcome<StreamInspectionSummary> {
+    let compressed_len = raw_archive.len() as u64;
+    let decoder = zstd::stream::read::Decoder::new(Cursor::new(raw_archive))
+        .map_err(|e| CoreError::Archive(format!("invalid .vpkg zstd stream: {e}")))?;
+    let mut archive = Archive::new(BufReader::new(decoder));
+    let tar_entries = archive
+        .entries()
+        .map_err(|e| CoreError::Archive(format!("failed to read .vpkg tar headers: {e}")))?;
+
+    let mut entries = BTreeSet::new();
+    let mut seen_lower = BTreeSet::new();
+    let mut observed_digests = BTreeMap::new();
+    let mut manifest_bytes = None;
+    let mut checksums_bytes = None;
+    let mut total_bytes = 0u64;
+    let mut chunk = [0u8; 64 * 1024];
+
+    for (idx, entry_res) in tar_entries.enumerate() {
+        if idx >= MAX_VPKG_ENTRIES {
+            return Err(CoreError::Archive(".vpkg exceeds entry limit".to_owned()));
+        }
+        let mut entry =
+            entry_res.map_err(|e| CoreError::Archive(format!("corrupt .vpkg entry: {e}")))?;
+        let kind = entry.header().entry_type();
+        if kind.is_dir() {
+            continue;
+        }
+        if !kind.is_file() {
+            return Err(CoreError::Archive(
+                "refusing non-regular entry in .vpkg archive".to_owned(),
+            ));
+        }
+
+        let raw_path = entry
+            .path()
+            .map_err(|e| CoreError::Archive(format!("invalid path in .vpkg: {e}")))?
+            .into_owned();
+        let norm = validate_archive_entry_path(&raw_path)?;
+        if !seen_lower.insert(norm.to_ascii_lowercase()) {
+            return Err(CoreError::Archive(format!(
+                "case-insensitive path collision in .vpkg: {norm}"
+            )));
+        }
+        if !entries.insert(norm.clone()) {
+            return Err(CoreError::Archive(format!(
+                "duplicate entry in .vpkg archive: {norm}"
+            )));
+        }
+
+        let header_size = entry.header().size().unwrap_or(0);
+        if header_size > MAX_VPKG_FILE_BYTES {
+            return Err(CoreError::Archive(
+                ".vpkg entry exceeds file size limit".to_owned(),
+            ));
+        }
+
+        if norm == "vpkg.toml" || norm == "CHECKSUMS.sha256" {
+            let cap = if norm == "vpkg.toml" {
+                MAX_MANIFEST_ENTRY_BYTES
+            } else {
+                MAX_CHECKSUMS_ENTRY_BYTES
+            };
+            let mut buf = Vec::new();
+            (&mut entry).take(cap + 1).read_to_end(&mut buf)?;
+            if buf.len() as u64 > cap {
+                return Err(CoreError::Archive(format!(
+                    ".vpkg metadata entry {norm} exceeds size limit"
+                )));
+            }
+            total_bytes = total_bytes.saturating_add(buf.len() as u64);
+            if total_bytes > MAX_VPKG_TOTAL_BYTES {
+                return Err(CoreError::Archive(
+                    ".vpkg exceeds total extracted size limit".to_owned(),
+                ));
+            }
+            check_vpkg_bomb_ratio(compressed_len, total_bytes)?;
+            if norm == "vpkg.toml" {
+                observed_digests.insert(norm, sha256_hex(&buf));
+                manifest_bytes = Some(buf);
+            } else {
+                checksums_bytes = Some(buf);
+            }
+            continue;
+        }
+
+        let mut hasher = Sha256Hasher::new();
+        let mut entry_bytes = 0u64;
+        loop {
+            let n = entry.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            entry_bytes = entry_bytes.saturating_add(n as u64);
+            if entry_bytes > MAX_VPKG_FILE_BYTES {
+                return Err(CoreError::Archive(
+                    ".vpkg entry exceeded file size limit".to_owned(),
+                ));
+            }
+            total_bytes = total_bytes.saturating_add(n as u64);
+            if total_bytes > MAX_VPKG_TOTAL_BYTES {
+                return Err(CoreError::Archive(
+                    ".vpkg exceeds total extracted size limit".to_owned(),
+                ));
+            }
+            check_vpkg_bomb_ratio(compressed_len, total_bytes)?;
+            hasher.update(&chunk[..n]);
+        }
+        observed_digests.insert(norm, hasher.finalize_hex());
+    }
+
+    Ok(StreamInspectionSummary {
+        entries,
+        observed_digests,
+        manifest_bytes,
+        checksums_bytes,
+    })
+}
+
+fn validate_archive_entry_path(raw_path: &Path) -> Outcome<String> {
+    let norm = normalize_tar_rel_path(raw_path)?;
+    if norm != "vpkg.toml"
+        && norm != "CHECKSUMS.sha256"
+        && !norm.starts_with("bin/")
+        && !norm.starts_with("files/")
+        && !norm.starts_with("scripts/")
+    {
+        return Err(CoreError::Archive(format!(
+            "unexpected entry outside vpkg.toml/bin/files/scripts in .vpkg: {norm}"
+        )));
+    }
+    reject_files_bin_entry(&norm)?;
+    Ok(norm)
+}
+
 fn decode_vpkg_entries(raw_archive: &[u8]) -> Outcome<BTreeMap<String, Vec<u8>>> {
+    let compressed_len = raw_archive.len() as u64;
     let decoder = zstd::stream::read::Decoder::new(Cursor::new(raw_archive))
         .map_err(|e| CoreError::Archive(format!("invalid .vpkg zstd stream: {e}")))?;
     let mut archive = Archive::new(BufReader::new(decoder));
@@ -694,6 +855,7 @@ fn decode_vpkg_entries(raw_archive: &[u8]) -> Outcome<BTreeMap<String, Vec<u8>>>
         .map_err(|e| CoreError::Archive(format!("failed to read .vpkg tar headers: {e}")))?;
 
     let mut out = BTreeMap::new();
+    let mut seen_lower = BTreeSet::new();
     let mut total_bytes = 0u64;
     for (idx, entry_res) in tar_entries.enumerate() {
         if idx >= MAX_VPKG_ENTRIES {
@@ -715,18 +877,12 @@ fn decode_vpkg_entries(raw_archive: &[u8]) -> Outcome<BTreeMap<String, Vec<u8>>>
             .path()
             .map_err(|e| CoreError::Archive(format!("invalid path in .vpkg: {e}")))?
             .into_owned();
-        let norm = normalize_tar_rel_path(&raw_path)?;
-        if norm != "vpkg.toml"
-            && norm != "CHECKSUMS.sha256"
-            && !norm.starts_with("bin/")
-            && !norm.starts_with("files/")
-            && !norm.starts_with("scripts/")
-        {
+        let norm = validate_archive_entry_path(&raw_path)?;
+        if !seen_lower.insert(norm.to_ascii_lowercase()) {
             return Err(CoreError::Archive(format!(
-                "unexpected entry outside vpkg.toml/bin/files/scripts in .vpkg: {norm}"
+                "case-insensitive path collision in .vpkg: {norm}"
             )));
         }
-        reject_files_bin_entry(&norm)?;
 
         let size = entry.header().size().unwrap_or(0);
         if size > MAX_VPKG_FILE_BYTES {
@@ -749,6 +905,7 @@ fn decode_vpkg_entries(raw_archive: &[u8]) -> Outcome<BTreeMap<String, Vec<u8>>>
                 ".vpkg exceeds total extracted size limit".to_owned(),
             ));
         }
+        check_vpkg_bomb_ratio(compressed_len, total_bytes)?;
 
         if out.insert(norm.clone(), buf).is_some() {
             return Err(CoreError::Archive(format!(
@@ -759,12 +916,7 @@ fn decode_vpkg_entries(raw_archive: &[u8]) -> Outcome<BTreeMap<String, Vec<u8>>>
     Ok(out)
 }
 
-fn parse_and_verify_checksums(
-    entries: &BTreeMap<String, Vec<u8>>,
-) -> Outcome<BTreeMap<String, String>> {
-    let raw = entries
-        .get("CHECKSUMS.sha256")
-        .ok_or_else(|| CoreError::Archive("missing CHECKSUMS.sha256 in .vpkg".to_owned()))?;
+fn parse_checksums_file(raw: &[u8]) -> Outcome<BTreeMap<String, String>> {
     let text = std::str::from_utf8(raw)
         .map_err(|_| CoreError::Archive("CHECKSUMS.sha256 is not valid UTF-8".to_owned()))?;
 
@@ -790,24 +942,47 @@ fn parse_and_verify_checksums(
             )));
         }
     }
+    Ok(expected)
+}
 
-    for (path, bytes) in entries {
-        if path == "CHECKSUMS.sha256" {
-            continue;
-        }
+fn verify_digest_map(
+    expected: &BTreeMap<String, String>,
+    observed: &BTreeMap<String, String>,
+) -> Outcome<()> {
+    for (path, actual) in observed {
         let exp = expected
             .get(path)
             .ok_or_else(|| CoreError::Archive(format!("unchecksummed file in .vpkg: {path}")))?;
-        Checksum::sha256(exp)?.verify_bytes(bytes)?;
+        if actual != exp {
+            return Err(CoreError::ChecksumMismatch {
+                expected: exp.clone(),
+                actual: actual.clone(),
+            });
+        }
     }
     for path in expected.keys() {
-        if !entries.contains_key(path) {
+        if !observed.contains_key(path) {
             return Err(CoreError::Archive(format!(
                 "CHECKSUMS.sha256 references missing entry: {path}"
             )));
         }
     }
+    Ok(())
+}
 
+fn parse_and_verify_checksums(
+    entries: &BTreeMap<String, Vec<u8>>,
+) -> Outcome<BTreeMap<String, String>> {
+    let raw = entries
+        .get("CHECKSUMS.sha256")
+        .ok_or_else(|| CoreError::Archive("missing CHECKSUMS.sha256 in .vpkg".to_owned()))?;
+    let expected = parse_checksums_file(raw)?;
+    let observed: BTreeMap<String, String> = entries
+        .iter()
+        .filter(|(path, _)| path.as_str() != "CHECKSUMS.sha256")
+        .map(|(path, bytes)| (path.clone(), sha256_hex(bytes)))
+        .collect();
+    verify_digest_map(&expected, &observed)?;
     Ok(expected)
 }
 

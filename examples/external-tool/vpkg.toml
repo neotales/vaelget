@@ -10,6 +10,9 @@ homepage = "https://github.com/BurntSushi/ripgrep"
 license = "MIT"
 tags = ["search", "external"]
 
+[demands]
+menu_entries = true
+
 [[sources]]
 os = "linux"
 arch = "x86_64"

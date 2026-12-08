@@ -3,10 +3,10 @@
 use std::io::Write;
 use tempfile::NamedTempFile;
 use vaelget_core::{
-    Checksum, PackageId, PackageTarget, ProviderId, SourceRef, TargetArch, TargetOs, TargetTriple,
-    is_dangerous_file_extension, sha256_hex, validate_env_key, validate_exec_ref,
-    validate_extension, validate_filename, validate_mime_type, validate_registry_subkey,
-    validate_relative_path, validate_safe_label, validate_service_name,
+    Checksum, PackageId, PackageTarget, ProviderId, Sha256Hasher, SourceRef, TargetArch, TargetOs,
+    TargetTriple, is_dangerous_file_extension, is_reserved_system_binary, sha256_hex,
+    validate_env_key, validate_exec_ref, validate_extension, validate_filename, validate_mime_type,
+    validate_registry_subkey, validate_relative_path, validate_safe_label, validate_service_name,
 };
 
 #[test]
@@ -59,6 +59,15 @@ fn validates_exec_refs_services_env_and_registry_subkeys() {
 
     assert!(is_dangerous_file_extension(".exe"));
     assert!(!is_dangerous_file_extension(".vhello"));
+
+    assert!(is_reserved_system_binary("sudo"));
+    assert!(is_reserved_system_binary("PowerShell.EXE"));
+    assert!(is_reserved_system_binary("vget"));
+    assert!(!is_reserved_system_binary("hello"));
+
+    assert!(validate_exec_ref("bash").is_err());
+    assert!(validate_exec_ref("bin:sudo").is_err());
+    assert!(validate_exec_ref("cmd.exe").is_err());
 }
 
 #[test]
@@ -89,6 +98,11 @@ fn checksum_verifies_bytes_and_files() {
     let mut tmp = NamedTempFile::new().unwrap();
     tmp.write_all(payload).unwrap();
     csum.verify_file(tmp.path()).unwrap();
+
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(b"vaelget deterministic ");
+    hasher.update(b"test payload");
+    assert_eq!(hasher.finalize_hex(), hex);
 }
 
 #[test]

@@ -11,15 +11,15 @@ use std::{error::Error, fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
-pub use checksum::{Checksum, blake3_hex, sha256_hex};
+pub use checksum::{Checksum, Sha256Hasher, blake3_hex, sha256_hex};
 pub use journal::{
     InstallJournal, InstalledArtifact, InstalledPackage, InstalledVersion, MemoryJournal,
     now_epoch_string,
 };
 pub use path_safety::{
-    is_dangerous_file_extension, validate_env_key, validate_exec_ref, validate_extension,
-    validate_filename, validate_mime_type, validate_registry_subkey, validate_relative_path,
-    validate_safe_label, validate_service_name,
+    is_dangerous_file_extension, is_reserved_system_binary, validate_env_key, validate_exec_ref,
+    validate_extension, validate_filename, validate_mime_type, validate_process_name,
+    validate_registry_subkey, validate_relative_path, validate_safe_label, validate_service_name,
 };
 pub use target::{TargetArch, TargetOs, TargetTriple};
 

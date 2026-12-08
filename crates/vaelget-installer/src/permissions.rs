@@ -156,7 +156,14 @@ fn apply_single(
     let meta = fs::symlink_metadata(path)?;
     #[cfg(unix)]
     let prev_unix_mode = {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if !is_dir && meta.nlink() > 1 {
+            return Err(CoreError::Installer(format!(
+                "refusing set_permissions on hardlinked file {} (nlink={})",
+                path.display(),
+                meta.nlink()
+            )));
+        }
         Some(meta.permissions().mode() & 0o7777)
     };
     #[cfg(not(unix))]

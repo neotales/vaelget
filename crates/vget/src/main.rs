@@ -2,30 +2,44 @@
 //! registry, and constrained `vaeljs-lite` installer CLI.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use tempfile::tempdir;
-use vaelget_config::{PlatformEnvBases, PlatformRoots};
+use vaelget_config::{
+    DemandsPolicy, FeatureFlags, PlatformEnvBases, PlatformRoots, VaelgetConfig,
+    load_vaelget_config,
+};
 use vaelget_core::{
     CoreError, InstallScope, Outcome, PackageId, TargetOs, TargetTriple, validate_filename,
 };
-use vaelget_installer::download::{download_to_path, fetch_and_extract_external};
+use vaelget_installer::download::{
+    download_to_path_with_hosts, fetch_and_extract_external_with_hosts,
+};
 use vaelget_installer::{
     BinaryInstall, CompiledPackage, PackageSource, PrepareOptions, activate_version,
-    commit_compiled_side_by_side, compile_actions, execute_plan, install_binary,
-    install_binary_side_by_side, prepare_package, uninstall_package, uninstall_version,
-    verify_package,
+    commit_compiled_side_by_side, compile_actions, execute_plan, inspect_source_manifest,
+    install_binary, install_binary_side_by_side, prepare_package, uninstall_package,
+    uninstall_version, verify_package,
 };
-use vaelget_manifest::{InstallPlan, VaelManifest};
+use vaelget_manifest::{
+    DemandCategory, DemandRisk, InstallPlan, ManifestFormat, PackageKind, VaelManifest,
+    privileged_script_modules, validate_script_module,
+};
 use vaelget_registry::{
-    RegistryClient, ResolvedArtifact, init_registry, publish_manifest, publish_vpkg,
+    RegistryClient, ResolvedArtifact, init_registry, publish_manifest, publish_manifest_value,
+    publish_vpkg,
+};
+use vaelget_script::{
+    CONFIG_TYPES_DTS, ScriptOptions, eval_config_file, find_config_script_in_dir,
+    is_config_script_path,
 };
 use vaelget_state::StateStore;
-use vaelget_vpkg::{inspect, pack, pack_binary};
+use vaelget_vpkg::{VpkgBuilder, VpkgMetadata, inspect, pack, pack_binary};
 
 #[derive(Parser)]
 #[command(
@@ -70,6 +84,14 @@ struct Cli {
     #[arg(long, global = true)]
     force: bool,
 
+    /// Path to Vaelget policy configuration file (defaults to XDG config path).
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    /// Accept all package capability demands (including privileged script modules) for this run.
+    #[arg(short = 'y', long, alias = "accept-demands", global = true)]
+    yes: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -99,9 +121,88 @@ enum ShellArg {
     Nushell,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum InitKindArg {
+    Package,
+    Meta,
+    External,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum InitFormatArg {
+    Ts,
+    Vts,
+    Toml,
+    Yaml,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum RenderFormatArg {
+    Toml,
+    Yaml,
+    Json,
+}
+
+impl From<RenderFormatArg> for ManifestFormat {
+    fn from(value: RenderFormatArg) -> Self {
+        match value {
+            RenderFormatArg::Toml => Self::Toml,
+            RenderFormatArg::Yaml => Self::Yaml,
+            RenderFormatArg::Json => Self::Json,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
-    /// Pack a source directory (`vpkg.toml`, `bin/`, `files/`, `scripts/`) into a deterministic `.vpkg` archive.
+    /// Initialize a new package config (`vpkg.ts`, `vpkg.vts`, `vpkg.toml`, or `vpkg.yaml`).
+    Init {
+        /// Target package directory (defaults to current directory).
+        dir: Option<PathBuf>,
+        /// Package identifier (defaults to sanitized directory name).
+        #[arg(long)]
+        id: Option<String>,
+        /// Initial SemVer version.
+        #[arg(long, default_value = "0.1.0")]
+        version: String,
+        /// Package kind (`package`, `meta`, or `external`).
+        #[arg(long, default_value = "package")]
+        kind: InitKindArg,
+        /// Manifest author format (`ts`, `vts`, `toml`, or `yaml`).
+        #[arg(long, default_value = "ts")]
+        format: InitFormatArg,
+        /// Do not write `vaelget.d.ts` next to `vpkg.ts` / `vpkg.vts`.
+        #[arg(long)]
+        no_types: bool,
+    },
+    /// Evaluate `vpkg.ts` / `vpkg.vts` (`defineConfig`) and transform it into TOML, YAML, or JSON.
+    #[command(visible_alias = "gen", alias = "generate")]
+    Render {
+        /// Config file path or directory containing `vpkg.vts` / `vpkg.ts` (defaults to `.`).
+        source: Option<PathBuf>,
+        /// Output format (`toml`, `yaml`, or `json`; inferred from `--output` when omitted).
+        #[arg(long)]
+        format: Option<RenderFormatArg>,
+        /// Output file path (prints to stdout when omitted unless `--write` is passed).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Write sibling `vpkg.<ext>` next to the config script.
+        #[arg(short, long)]
+        write: bool,
+        /// Verify an existing output file matches rendered output (non-zero exit on drift).
+        #[arg(long)]
+        check: bool,
+        /// Variable passed to `(ctx) => defineConfig(...)` as `ctx.vars` (`--var KEY=VALUE`).
+        #[arg(long = "var", value_name = "KEY=VALUE")]
+        vars: Vec<String>,
+    },
+    /// Print or write `vaelget.d.ts` TypeScript declarations for `vpkg.ts` and `scripts/install.ts`.
+    Types {
+        /// Write declarations to this path (prints to stdout when omitted).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Pack a source directory (`vpkg.toml` or `vpkg.ts`/`vpkg.vts`, `bin/`, `files/`, `scripts/`) into a `.vpkg` archive.
     Pack {
         /// Source package directory.
         source: PathBuf,
@@ -179,9 +280,38 @@ enum Commands {
         /// Refuse packages declaring JS/TS install or uninstall scripts.
         #[arg(long)]
         deny_scripts: bool,
-        /// Refuse packages declaring OS services or scheduled tasks.
+        /// Refuse packages declaring OS background services.
         #[arg(long)]
         deny_services: bool,
+        /// Refuse packages declaring OS scheduled tasks.
+        #[arg(long)]
+        deny_scheduled_tasks: bool,
+        /// Refuse packages declaring process termination (`kill_processes`).
+        #[arg(long)]
+        deny_kill_processes: bool,
+        /// Explicitly accept a privileged `vael:*` script module (e.g. `vael:fs`).
+        #[arg(long = "accept-script-module")]
+        accept_script_modules: Vec<String>,
+        /// Disable desktop shortcut creation for this install.
+        #[arg(long)]
+        no_desktop: bool,
+        /// Disable OS menu entry creation for this install.
+        #[arg(long)]
+        no_menu: bool,
+        /// Disable file extension / MIME registration for this install.
+        #[arg(long)]
+        no_file_extensions: bool,
+        /// Disable Freedesktop XDG database/cache refreshes for this install.
+        #[arg(long)]
+        no_xdg: bool,
+        /// Force prompting on stdin for unaccepted demands even when stdin is piped.
+        #[arg(long)]
+        interactive: bool,
+    },
+    /// Inspect or initialize Vaelget configuration (`config.toml` auto-accept demands & feature flags).
+    Config {
+        #[command(subcommand)]
+        action: ConfigCmd,
     },
     /// Switch active shared shims to a specific installed side-by-side version (`id@version`).
     Use {
@@ -219,6 +349,20 @@ enum Commands {
     Completion {
         /// Target shell.
         shell: ShellArg,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigCmd {
+    /// Print the active configuration file path.
+    Path,
+    /// Show the effective configuration.
+    Show,
+    /// Write a default documented `config.toml` at the active configuration path.
+    Init {
+        /// Overwrite an existing configuration file.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -282,15 +426,203 @@ fn run(cli: Cli) -> Outcome<()> {
     let target = resolve_target(cli.os.as_deref(), cli.arch.as_deref())?;
 
     match &cli.command {
+        Commands::Init {
+            dir,
+            id,
+            version,
+            kind,
+            format,
+            no_types,
+        } => {
+            let target_dir = dir.clone().unwrap_or_else(|| PathBuf::from("."));
+            fs::create_dir_all(&target_dir)?;
+            let raw_id = match id {
+                Some(explicit) => explicit.clone(),
+                None => derive_dir_package_id(&target_dir)?,
+            };
+            let pkg_id = PackageId::new(raw_id)?;
+            semver::Version::parse(version).map_err(|e| {
+                CoreError::Manifest(format!("invalid SemVer --version {version:?}: {e}"))
+            })?;
+
+            let filename = match format {
+                InitFormatArg::Ts => "vpkg.ts",
+                InitFormatArg::Vts => "vpkg.vts",
+                InitFormatArg::Toml => "vpkg.toml",
+                InitFormatArg::Yaml => "vpkg.yaml",
+            };
+            let manifest_path = target_dir.join(filename);
+            if manifest_path.exists() && !cli.force {
+                return Err(CoreError::Manifest(format!(
+                    "{} already exists; pass `--force` to overwrite",
+                    manifest_path.display()
+                )));
+            }
+            let content = render_init_template(pkg_id.as_str(), version, *kind, *format)?;
+            fs::write(&manifest_path, content)?;
+
+            let mut written_types: Option<PathBuf> = None;
+            if matches!(format, InitFormatArg::Ts | InitFormatArg::Vts) && !*no_types {
+                let dts_path = target_dir.join("vaelget.d.ts");
+                if !dts_path.exists() || cli.force {
+                    fs::write(&dts_path, CONFIG_TYPES_DTS)?;
+                    written_types = Some(dts_path);
+                }
+            }
+
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "package_id": pkg_id.as_str(),
+                        "version": version,
+                        "manifest": manifest_path.to_string_lossy(),
+                        "types": written_types.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    })
+                );
+            } else {
+                println!(
+                    "initialized {} {} at {}",
+                    pkg_id,
+                    version,
+                    manifest_path.display()
+                );
+                if let Some(dts) = written_types {
+                    println!("wrote TypeScript declarations at {}", dts.display());
+                }
+            }
+            Ok(())
+        }
+        Commands::Render {
+            source,
+            format,
+            output,
+            write,
+            check,
+            vars,
+        } => {
+            if output.is_some() && *write {
+                return Err(CoreError::Manifest(
+                    "pass either `--output <path>` or `--write`, not both".to_owned(),
+                ));
+            }
+            let cfg_path = resolve_config_entry(source.as_deref())?;
+            let var_map = parse_var_pairs(vars)?;
+            let eval = eval_config_file(&cfg_path, var_map, &ScriptOptions::default())?;
+            let out_fmt = match format {
+                Some(explicit) => (*explicit).into(),
+                None => match output {
+                    Some(out) => ManifestFormat::from_path(out)?,
+                    None => ManifestFormat::Toml,
+                },
+            };
+            let rendered = eval.manifest.to_format_string(out_fmt)?;
+            let dest_path = if let Some(out) = output {
+                Some(out.clone())
+            } else if *write || *check {
+                let ext = match out_fmt {
+                    ManifestFormat::Toml => "toml",
+                    ManifestFormat::Yaml => "yaml",
+                    ManifestFormat::Json => "json",
+                };
+                Some(
+                    cfg_path
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(format!("vpkg.{ext}")),
+                )
+            } else {
+                None
+            };
+
+            if *check {
+                let path = dest_path.as_ref().expect("check sets dest_path");
+                let existing = fs::read_to_string(path).map_err(|e| {
+                    CoreError::Manifest(format!(
+                        "cannot check {} (run `vget render --write` first): {e}",
+                        path.display()
+                    ))
+                })?;
+                if existing != rendered {
+                    return Err(CoreError::Manifest(format!(
+                        "{} is out of date with {} (re-run `vget render --write`)",
+                        path.display(),
+                        cfg_path.display()
+                    )));
+                }
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "up_to_date",
+                            "source": cfg_path.to_string_lossy(),
+                            "target": path.to_string_lossy(),
+                        })
+                    );
+                } else {
+                    println!("up-to-date: {}", path.display());
+                }
+                return Ok(());
+            }
+
+            if let Some(path) = dest_path {
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&path, rendered.as_bytes())?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "source": cfg_path.to_string_lossy(),
+                            "output": path.to_string_lossy(),
+                            "package_id": eval.manifest.package.id.as_str(),
+                            "version": eval.manifest.package.version,
+                        })
+                    );
+                } else {
+                    println!(
+                        "rendered {} {} -> {}",
+                        eval.manifest.package.id,
+                        eval.manifest.package.version,
+                        path.display()
+                    );
+                }
+            } else if cli.json {
+                println!("{}", eval.manifest.to_json_string()?);
+            } else {
+                print!("{rendered}");
+            }
+            Ok(())
+        }
+        Commands::Types { output } => {
+            if let Some(path) = output {
+                if path.exists() && !cli.force {
+                    return Err(CoreError::Manifest(format!(
+                        "{} already exists; pass `--force` to overwrite",
+                        path.display()
+                    )));
+                }
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(path, CONFIG_TYPES_DTS)?;
+                if cli.json {
+                    println!("{}", serde_json::json!({ "types": path.to_string_lossy() }));
+                } else {
+                    println!("wrote {}", path.display());
+                }
+            } else {
+                print!("{CONFIG_TYPES_DTS}");
+            }
+            Ok(())
+        }
         Commands::Pack { source, output } => {
-            let manifest = VaelManifest::from_file(&source.join("vpkg.toml"))?;
-            let out_path = output.clone().unwrap_or_else(|| {
-                PathBuf::from(format!(
-                    "{}-{}.vpkg",
-                    manifest.package.id, manifest.package.version
-                ))
-            });
-            let meta = pack(source, &out_path)?;
+            let (id, version, out_path, meta) = pack_from_source(source, output.as_deref())?;
             if cli.json {
                 println!(
                     "{}",
@@ -300,8 +632,8 @@ fn run(cli: Cli) -> Outcome<()> {
             } else {
                 println!(
                     "packed {} {} -> {} (sha256: {})",
-                    meta.id,
-                    meta.version,
+                    id,
+                    version,
                     out_path.display(),
                     meta.sha256
                 );
@@ -446,31 +778,18 @@ fn run(cli: Cli) -> Outcome<()> {
             Ok(())
         }
         Commands::Demands { target: tgt } => {
-            let as_path = Path::new(tgt);
-            let manifest = if as_path.is_file() {
-                let is_vpkg = as_path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("vpkg"));
-                if is_vpkg {
-                    inspect(as_path)?.manifest
-                } else {
-                    VaelManifest::from_file(as_path)?
-                }
-            } else {
-                let staging = tempdir()?;
-                prepare_target(
-                    tgt,
-                    scope,
-                    &target,
-                    cli.registry.as_deref(),
-                    cli.allow_file_urls,
-                    false,
-                    false,
-                    staging.path(),
-                )?
-                .manifest
-            };
+            let manifest = inspect_target_manifest(
+                tgt,
+                scope,
+                &target,
+                cli.registry.as_deref(),
+                cli.allow_file_urls,
+            )?
+            .ok_or_else(|| {
+                CoreError::Registry(format!(
+                    "target {tgt:?} resolves to a remote .vpkg URL whose manifest is not indexed locally"
+                ))
+            })?;
             let report = manifest.demands_report(scope, &target);
             if cli.json {
                 println!(
@@ -515,7 +834,7 @@ fn run(cli: Cli) -> Outcome<()> {
             Ok(())
         }
         Commands::Validate { manifest } => {
-            let parsed = VaelManifest::from_file(manifest)?;
+            let parsed = load_manifest_from_path(manifest)?;
             if cli.json {
                 println!(
                     "{}",
@@ -540,8 +859,7 @@ fn run(cli: Cli) -> Outcome<()> {
                 &target,
                 cli.registry.as_deref(),
                 cli.allow_file_urls,
-                false,
-                false,
+                &PrepareOptions::default(),
                 staging.path(),
             )?;
             if cli.json {
@@ -573,6 +891,14 @@ fn run(cli: Cli) -> Outcome<()> {
             no_activate,
             deny_scripts,
             deny_services,
+            deny_scheduled_tasks,
+            deny_kill_processes,
+            accept_script_modules,
+            no_desktop,
+            no_menu,
+            no_file_extensions,
+            no_xdg,
+            interactive,
         } => {
             if cli.root.is_none() && target.os != TargetOs::current() && !cli.dry_run {
                 return Err(CoreError::Installer(format!(
@@ -581,6 +907,68 @@ fn run(cli: Cli) -> Outcome<()> {
                     TargetOs::current()
                 )));
             }
+            let bases = PlatformEnvBases::from_env();
+            let cfg_path = match &cli.config {
+                Some(p) => p.clone(),
+                None => PlatformRoots::vaelget_config_path(
+                    scope,
+                    TargetOs::current(),
+                    &bases,
+                    cli.root.as_deref(),
+                )?,
+            };
+            let mut cfg = load_vaelget_config(&cfg_path)?;
+            if *no_desktop {
+                cfg.features.desktop_shortcuts = false;
+            }
+            if *no_menu {
+                cfg.features.menu_entries = false;
+            }
+            if *no_file_extensions {
+                cfg.features.register_file_extensions = false;
+            }
+            if *no_xdg {
+                cfg.features.xdg_integration = false;
+            }
+
+            let mut prep_opts = PrepareOptions {
+                scope,
+                target: target.clone(),
+                allow_file_urls: cli.allow_file_urls,
+                expected_sha256: None,
+                deny_scripts: *deny_scripts,
+                deny_services: *deny_services,
+                deny_scheduled_tasks: *deny_scheduled_tasks,
+                deny_kill_processes: *deny_kill_processes,
+                accepted_script_modules: BTreeSet::new(),
+                features: cfg.features.clone(),
+                allowed_external_hosts: cfg.network.allowed_external_hosts.clone(),
+            };
+
+            let inspected_manifest = inspect_target_manifest(
+                tgt,
+                scope,
+                &target,
+                cli.registry.as_deref(),
+                cli.allow_file_urls,
+            )?;
+
+            if let Some(ref manifest) = inspected_manifest {
+                prep_opts.accepted_script_modules = evaluate_and_confirm_demands(
+                    manifest,
+                    scope,
+                    &target,
+                    cli.root.is_some(),
+                    cli.dry_run,
+                    cli.yes,
+                    accept_script_modules,
+                    *interactive,
+                    &cfg.demands,
+                    &cfg.features,
+                    cli.json,
+                )?;
+            }
+
             let staging = tempdir()?;
             let compiled = prepare_target(
                 tgt,
@@ -588,10 +976,25 @@ fn run(cli: Cli) -> Outcome<()> {
                 &target,
                 cli.registry.as_deref(),
                 cli.allow_file_urls,
-                *deny_scripts,
-                *deny_services,
+                &prep_opts,
                 staging.path(),
             )?;
+            if inspected_manifest.is_none() {
+                let _ = evaluate_and_confirm_demands(
+                    &compiled.manifest,
+                    scope,
+                    &target,
+                    cli.root.is_some(),
+                    cli.dry_run,
+                    cli.yes,
+                    accept_script_modules,
+                    *interactive,
+                    &cfg.demands,
+                    &cfg.features,
+                    cli.json,
+                )?;
+            }
+
             if cli.dry_run {
                 if cli.json {
                     println!(
@@ -618,7 +1021,7 @@ fn run(cli: Cli) -> Outcome<()> {
                 return Ok(());
             }
 
-            if !cli.json {
+            if !cli.json && inspected_manifest.is_none() {
                 print!(
                     "{}",
                     compiled
@@ -628,7 +1031,6 @@ fn run(cli: Cli) -> Outcome<()> {
                 );
             }
 
-            let bases = PlatformEnvBases::from_env();
             let db_path = resolve_state_db_path(scope, &bases, cli.root.as_deref())?;
             if let Some(parent) = db_path.parent() {
                 fs::create_dir_all(parent)?;
@@ -668,7 +1070,11 @@ fn run(cli: Cli) -> Outcome<()> {
                     &compiled.plan.package_id,
                     cli.root.as_deref(),
                 )?;
-                let install_opts = compiled.install_options(cli.force, cli.root.is_some());
+                let install_opts = compiled.install_options_with_features(
+                    cli.force,
+                    cli.root.is_some(),
+                    cfg.features,
+                );
                 let report = execute_plan(
                     &compiled.plan,
                     staging.path(),
@@ -692,6 +1098,75 @@ fn run(cli: Cli) -> Outcome<()> {
                 }
             }
             Ok(())
+        }
+        Commands::Config { action } => {
+            let bases = PlatformEnvBases::from_env();
+            let cfg_path = match &cli.config {
+                Some(p) => p.clone(),
+                None => PlatformRoots::vaelget_config_path(
+                    scope,
+                    TargetOs::current(),
+                    &bases,
+                    cli.root.as_deref(),
+                )?,
+            };
+            match action {
+                ConfigCmd::Path => {
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({ "path": cfg_path.to_string_lossy() })
+                        );
+                    } else {
+                        println!("{}", cfg_path.display());
+                    }
+                    Ok(())
+                }
+                ConfigCmd::Show => {
+                    let cfg = load_vaelget_config(&cfg_path)?;
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&cfg).map_err(|e| CoreError::Config {
+                                code: "CONFIG_SERIALIZE",
+                                message: e.to_string()
+                            })?
+                        );
+                    } else {
+                        println!("# {}", cfg_path.display());
+                        if cfg_path.is_file() {
+                            print!("{}", fs::read_to_string(&cfg_path)?);
+                        } else {
+                            print!("{}", VaelgetConfig::to_default_toml());
+                        }
+                    }
+                    Ok(())
+                }
+                ConfigCmd::Init { force } => {
+                    if cfg_path.exists() && !*force {
+                        return Err(CoreError::Config {
+                            code: "CONFIG_EXISTS",
+                            message: format!(
+                                "{} already exists; pass `--force` to overwrite",
+                                cfg_path.display()
+                            ),
+                        });
+                    }
+                    if let Some(parent) = cfg_path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(&cfg_path, VaelgetConfig::to_default_toml())?;
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({ "initialized": cfg_path.to_string_lossy() })
+                        );
+                    } else {
+                        println!("wrote default configuration to {}", cfg_path.display());
+                    }
+                    Ok(())
+                }
+            }
         }
         Commands::Use {
             target: spec,
@@ -878,14 +1353,19 @@ fn run(cli: Cli) -> Outcome<()> {
                 artifact,
                 force,
             } => {
+                let overwrite = cli.force || *force;
                 let is_vpkg = artifact
                     .extension()
                     .and_then(|s| s.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("vpkg"));
                 let pub_ver = if is_vpkg {
-                    publish_vpkg(dir, artifact, *force)?
+                    publish_vpkg(dir, artifact, overwrite)?
+                } else if is_config_script_path(artifact) {
+                    let eval =
+                        eval_config_file(artifact, BTreeMap::new(), &ScriptOptions::default())?;
+                    publish_manifest_value(dir, &eval.manifest, overwrite)?
                 } else {
-                    publish_manifest(dir, artifact, *force)?
+                    publish_manifest(dir, artifact, overwrite)?
                 };
                 if cli.json {
                     println!(
@@ -971,37 +1451,286 @@ fn run(cli: Cli) -> Outcome<()> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn prepare_target(
+fn inspect_target_manifest(
     target_arg: &str,
-    scope: InstallScope,
+    _scope: InstallScope,
     target: &TargetTriple,
     registry: Option<&str>,
-    allow_file_urls: bool,
-    deny_scripts: bool,
-    deny_services: bool,
-    staging_dir: &Path,
-) -> Outcome<CompiledPackage> {
-    let prep_opts = PrepareOptions {
-        scope,
-        target: target.clone(),
-        allow_file_urls,
-        expected_sha256: None,
-        deny_scripts,
-        deny_services,
-    };
+    _allow_file_urls: bool,
+) -> Outcome<Option<VaelManifest>> {
     let as_path = Path::new(target_arg);
     if as_path.is_file() {
         let is_vpkg = as_path
             .extension()
             .and_then(|s| s.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("vpkg"));
-        let source = if is_vpkg {
-            PackageSource::VpkgFile(as_path)
+        if is_vpkg {
+            return Ok(Some(inspect_source_manifest(
+                PackageSource::VpkgFile(as_path),
+                &PrepareOptions::default(),
+            )?));
+        }
+        return Ok(Some(load_manifest_from_path(as_path)?));
+    }
+
+    let reg_loc = registry.ok_or_else(|| {
+        CoreError::Registry(format!(
+            "{target_arg:?} is not a local file and --registry was not supplied"
+        ))
+    })?;
+    let client = RegistryClient::open(reg_loc)?;
+    let pkg_id = PackageId::new(target_arg)?;
+    match client.resolve(&pkg_id, None, target)? {
+        ResolvedArtifact::Vpkg { manifest, .. } | ResolvedArtifact::External { manifest, .. } => {
+            Ok(Some(manifest))
+        }
+        ResolvedArtifact::VpkgUrl { .. } => Ok(None),
+        ResolvedArtifact::Ospm { ospm, .. } => Err(CoreError::Registry(format!(
+            "package {} resolves to OS package manager {}:{} — run `vpm install {}:{}`",
+            pkg_id, ospm.provider, ospm.package, ospm.provider, ospm.package
+        ))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_and_confirm_demands(
+    manifest: &VaelManifest,
+    scope: InstallScope,
+    target: &TargetTriple,
+    sandboxed: bool,
+    dry_run: bool,
+    cli_yes: bool,
+    cli_accept_modules: &[String],
+    interactive: bool,
+    policy: &DemandsPolicy,
+    features: &FeatureFlags,
+    json_mode: bool,
+) -> Outcome<BTreeSet<String>> {
+    let report = manifest.demands_report(scope, target);
+    if !dry_run && !json_mode {
+        print!("{}", report.format_human());
+    }
+
+    let mut cli_mod_set = BTreeSet::new();
+    for raw in cli_accept_modules {
+        if raw.trim() == "*" {
+            cli_mod_set.insert("*".to_owned());
         } else {
-            PackageSource::ManifestFile(as_path)
-        };
-        return prepare_package(source, staging_dir, &prep_opts);
+            cli_mod_set.insert(validate_script_module(raw)?.to_owned());
+        }
+    }
+
+    if !features.install_services
+        && (manifest.demands.services || !manifest.install.services.is_empty())
+    {
+        return Err(CoreError::Installer(
+            "OS service installation is disabled in configuration/CLI flags".to_owned(),
+        ));
+    }
+    if !features.install_scheduled_tasks
+        && (manifest.demands.scheduled_tasks || !manifest.install.scheduled_tasks.is_empty())
+    {
+        return Err(CoreError::Installer(
+            "scheduled task installation is disabled in configuration/CLI flags".to_owned(),
+        ));
+    }
+    if !features.kill_processes
+        && (!manifest.demands.kill_processes.is_empty()
+            || !manifest.install.kill_processes.is_empty())
+    {
+        return Err(CoreError::Installer(
+            "process termination is disabled in configuration/CLI flags".to_owned(),
+        ));
+    }
+    if !features.register_file_extensions && !manifest.install.file_extensions.is_empty() {
+        return Err(CoreError::Installer(
+            "file extension registration is disabled in configuration/CLI flags".to_owned(),
+        ));
+    }
+    if !features.desktop_shortcuts && !manifest.install.desktop_icons.is_empty() {
+        return Err(CoreError::Installer(
+            "desktop shortcuts are disabled in configuration/CLI flags".to_owned(),
+        ));
+    }
+    if !features.menu_entries && !manifest.install.menu_entries.is_empty() {
+        return Err(CoreError::Installer(
+            "menu entries are disabled in configuration/CLI flags".to_owned(),
+        ));
+    }
+
+    for item in &report.items {
+        let is_passive_user_scope =
+            item.category == DemandCategory::Scope && item.risk == DemandRisk::Low;
+        if !is_passive_user_scope
+            && policy
+                .deny
+                .iter()
+                .any(|d| d == "*" || d == item.category.label())
+        {
+            return Err(CoreError::Installer(format!(
+                "demand category `{}` is denied by configuration policy",
+                item.category.label()
+            )));
+        }
+    }
+
+    let demanded_privileged = privileged_script_modules(&manifest.demands.script_modules);
+    for raw_mod in &manifest.demands.script_modules {
+        let canonical = validate_script_module(raw_mod)?;
+        if policy
+            .deny_script_modules
+            .iter()
+            .any(|d| d == "*" || validate_script_module(d).ok() == Some(canonical))
+        {
+            return Err(CoreError::Installer(format!(
+                "script module `{canonical}` is denied by configuration policy"
+            )));
+        }
+    }
+
+    let mod_accepted = |m: &str| -> bool {
+        cli_yes
+            || policy.auto_accept_all
+            || cli_mod_set.contains("*")
+            || cli_mod_set.contains(m)
+            || policy
+                .auto_accept_script_modules
+                .iter()
+                .any(|p| p == "*" || validate_script_module(p).ok() == Some(m))
+    };
+
+    let mut unaccepted_modules: Vec<String> = Vec::new();
+    let mut granted_modules = BTreeSet::new();
+    for m in &demanded_privileged {
+        if mod_accepted(m) {
+            granted_modules.insert(m.clone());
+        } else {
+            unaccepted_modules.push(m.clone());
+        }
+    }
+
+    let mut unaccepted_categories: Vec<String> = Vec::new();
+    for item in &report.items {
+        if item.category == DemandCategory::ScriptModules {
+            continue;
+        }
+        if item.category == DemandCategory::Scope && item.risk == DemandRisk::Low {
+            continue;
+        }
+        let explicit_auto = cli_yes
+            || policy.auto_accept_all
+            || policy
+                .auto_accept
+                .iter()
+                .any(|c| c == "*" || c == item.category.label());
+        if explicit_auto {
+            continue;
+        }
+        if item.risk == DemandRisk::Low && policy.auto_accept_low_risk {
+            continue;
+        }
+        // Preserve ergonomics for standard sandboxed installs unless prompt_in_sandbox = true,
+        // while always gating process termination (`kill_processes`) on explicit acceptance.
+        if sandboxed && !policy.prompt_in_sandbox && item.category != DemandCategory::ProcessControl
+        {
+            continue;
+        }
+        unaccepted_categories.push(format!("{}: {}", item.category.label(), item.summary));
+    }
+
+    if dry_run || (unaccepted_modules.is_empty() && unaccepted_categories.is_empty()) {
+        return Ok(granted_modules);
+    }
+
+    let stdin = io::stdin();
+    if stdin.is_terminal() || interactive {
+        let mut msg = String::from("Acceptance required for package demands:\n");
+        for m in &unaccepted_modules {
+            msg.push_str(&format!("  * privileged script module: {m}\n"));
+        }
+        if !unaccepted_modules.is_empty() {
+            msg.push_str(
+                "  [WARNING] Privileged vael:* modules run with host access outside SafeRoot and are not tracked or rolled back by vaelget-state.\n",
+            );
+        }
+        for c in &unaccepted_categories {
+            msg.push_str(&format!("  * {c}\n"));
+        }
+        if json_mode {
+            eprint!("{msg}Accept these demands and continue? [y/N]: ");
+            let _ = io::stderr().flush();
+        } else {
+            print!("{msg}Accept these demands and continue? [y/N]: ");
+            let _ = io::stdout().flush();
+        }
+        let mut line = String::new();
+        stdin.lock().read_line(&mut line).map_err(CoreError::Io)?;
+        let ans = line.trim();
+        if ans.eq_ignore_ascii_case("y") || ans.eq_ignore_ascii_case("yes") {
+            for m in demanded_privileged {
+                granted_modules.insert(m);
+            }
+            return Ok(granted_modules);
+        }
+        return Err(CoreError::Installer(
+            "installation declined by user".to_owned(),
+        ));
+    }
+
+    let mut reasons = unaccepted_modules;
+    reasons.extend(unaccepted_categories);
+    Err(CoreError::Installer(format!(
+        "package requires demand acceptance ({}) — pass `--yes`, `--accept-script-module <mod>`, `--interactive`, or configure auto-accept in `vget config init`",
+        reasons.join("; ")
+    )))
+}
+
+fn prepare_target(
+    target_arg: &str,
+    scope: InstallScope,
+    target: &TargetTriple,
+    registry: Option<&str>,
+    allow_file_urls: bool,
+    prep_opts: &PrepareOptions,
+    staging_dir: &Path,
+) -> Outcome<CompiledPackage> {
+    let as_path = Path::new(target_arg);
+    if as_path.is_file() {
+        let is_vpkg = as_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("vpkg"));
+        if is_vpkg {
+            return prepare_package(PackageSource::VpkgFile(as_path), staging_dir, prep_opts);
+        }
+        if is_config_script_path(as_path) {
+            let eval = eval_config_file(as_path, BTreeMap::new(), &ScriptOptions::default())?;
+            let base_dir = as_path.parent().unwrap_or_else(|| Path::new("."));
+            let bin_dir = base_dir.join("bin");
+            let files_dir = base_dir.join("files");
+            let scripts_dir = base_dir.join("scripts");
+            let source = PackageSource::Manifest {
+                manifest: Box::new(eval.manifest),
+                bin_dir: if bin_dir.is_dir() {
+                    Some(bin_dir.as_path())
+                } else {
+                    None
+                },
+                files_dir: if files_dir.is_dir() {
+                    Some(files_dir.as_path())
+                } else {
+                    None
+                },
+                scripts_dir: if scripts_dir.is_dir() {
+                    Some(scripts_dir.as_path())
+                } else {
+                    None
+                },
+                source_label: format!("config:{}", as_path.display()),
+            };
+            return prepare_package(source, staging_dir, prep_opts);
+        }
+        return prepare_package(PackageSource::ManifestFile(as_path), staging_dir, prep_opts);
     }
 
     let reg_loc = registry.ok_or_else(|| {
@@ -1016,13 +1745,16 @@ fn prepare_target(
         ResolvedArtifact::Vpkg {
             location, sha256, ..
         } => {
-            let vpkg_opts = PrepareOptions {
-                expected_sha256: Some(sha256),
-                ..prep_opts
-            };
+            let mut vpkg_opts = prep_opts.clone();
+            vpkg_opts.expected_sha256 = Some(sha256);
             if location.starts_with("https://") || location.starts_with("file://") {
                 let downloaded = staging_dir.join(".downloaded.vpkg");
-                download_to_path(&location, &downloaded, allow_file_urls)?;
+                download_to_path_with_hosts(
+                    &location,
+                    &downloaded,
+                    allow_file_urls,
+                    &prep_opts.allowed_external_hosts,
+                )?;
                 prepare_package(
                     PackageSource::VpkgFile(&downloaded),
                     staging_dir,
@@ -1038,11 +1770,14 @@ fn prepare_target(
         }
         ResolvedArtifact::VpkgUrl { url, sha256, .. } => {
             let downloaded = staging_dir.join(".downloaded.vpkg");
-            download_to_path(&url, &downloaded, allow_file_urls)?;
-            let vpkg_opts = PrepareOptions {
-                expected_sha256: Some(sha256),
-                ..prep_opts
-            };
+            download_to_path_with_hosts(
+                &url,
+                &downloaded,
+                allow_file_urls,
+                &prep_opts.allowed_external_hosts,
+            )?;
+            let mut vpkg_opts = prep_opts.clone();
+            vpkg_opts.expected_sha256 = Some(sha256);
             prepare_package(
                 PackageSource::VpkgFile(&downloaded),
                 staging_dir,
@@ -1052,7 +1787,12 @@ fn prepare_target(
         ResolvedArtifact::External {
             manifest, source, ..
         } => {
-            let archive_sha = fetch_and_extract_external(&source, staging_dir, allow_file_urls)?;
+            let archive_sha = fetch_and_extract_external_with_hosts(
+                &source,
+                staging_dir,
+                allow_file_urls,
+                &prep_opts.allowed_external_hosts,
+            )?;
             let actions = compile_actions(&manifest, None, &BTreeMap::new(), &[], scope, target)?;
             Ok(CompiledPackage {
                 plan: InstallPlan {
@@ -1091,43 +1831,287 @@ fn resolve_state_db_path(
     bases: &PlatformEnvBases,
     sandbox_root: Option<&Path>,
 ) -> Outcome<PathBuf> {
-    if let Some(root) = sandbox_root {
-        return Ok(root.join(scope.as_str()).join("state.sqlite"));
+    PlatformRoots::vaelget_state_db_path(scope, TargetOs::current(), bases, sandbox_root)
+}
+
+fn load_manifest_from_path(path: &Path) -> Outcome<VaelManifest> {
+    if is_config_script_path(path) {
+        Ok(eval_config_file(path, BTreeMap::new(), &ScriptOptions::default())?.manifest)
+    } else {
+        VaelManifest::from_file(path)
     }
-    match (TargetOs::current(), scope) {
-        (TargetOs::Linux | TargetOs::Any, InstallScope::Global) => {
-            Ok(PathBuf::from("/var/lib/vaelget/state.sqlite"))
+}
+
+fn resolve_config_entry(source: Option<&Path>) -> Outcome<PathBuf> {
+    let target = source.unwrap_or_else(|| Path::new("."));
+    if target.is_dir() {
+        find_config_script_in_dir(target).ok_or_else(|| {
+            CoreError::Manifest(format!(
+                "no vpkg.vts, vpkg.ts, vpkg.mts, vpkg.js, or vpkg.mjs found in {}",
+                target.display()
+            ))
+        })
+    } else if target.is_file() {
+        if is_config_script_path(target) {
+            Ok(target.to_path_buf())
+        } else {
+            Err(CoreError::Manifest(format!(
+                "{} is not a TypeScript/JavaScript config file (.vts/.ts/.mts/.js/.mjs)",
+                target.display()
+            )))
         }
-        (TargetOs::Macos, InstallScope::Global) => Ok(PathBuf::from(
-            "/Library/Application Support/vaelget/state.sqlite",
-        )),
-        (TargetOs::Windows, InstallScope::Global) => {
-            let prog = bases.program_data.as_ref().ok_or_else(|| {
-                CoreError::Installer(
-                    "PROGRAMDATA missing for global state db; pass --root <dir>".to_owned(),
-                )
-            })?;
-            Ok(prog.join("Vaelget/state.sqlite"))
+    } else {
+        Err(CoreError::Manifest(format!(
+            "config source does not exist: {}",
+            target.display()
+        )))
+    }
+}
+
+fn parse_var_pairs(raw_vars: &[String]) -> Outcome<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    for entry in raw_vars {
+        let Some((k, v)) = entry.split_once('=') else {
+            return Err(CoreError::Manifest(format!(
+                "invalid --var {entry:?}: expected KEY=VALUE"
+            )));
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(CoreError::Manifest(
+                "invalid --var: key cannot be empty".to_owned(),
+            ));
         }
-        (TargetOs::Windows, InstallScope::User) => {
-            let local = bases.local_app_data.as_ref().ok_or_else(|| {
-                CoreError::Installer(
-                    "LOCALAPPDATA missing for user state db; pass --root <dir>".to_owned(),
-                )
-            })?;
-            Ok(local.join("Vaelget/user/state.sqlite"))
+        map.insert(key.to_owned(), v.to_owned());
+    }
+    Ok(map)
+}
+
+fn pack_from_source(
+    source: &Path,
+    output: Option<&Path>,
+) -> Outcome<(String, String, PathBuf, VpkgMetadata)> {
+    if source.is_file() {
+        if !is_config_script_path(source) {
+            return Err(CoreError::Archive(format!(
+                "pack expects a package directory or vpkg.ts/vpkg.vts config file (got {})",
+                source.display()
+            )));
         }
-        (_, InstallScope::User) => {
-            let base = bases
-                .xdg_data_home
-                .clone()
-                .or_else(|| bases.home.as_ref().map(|h| h.join(".local/share")))
-                .ok_or_else(|| {
-                    CoreError::Installer(
-                        "cannot determine user state directory; pass --root <dir>".to_owned(),
-                    )
-                })?;
-            Ok(base.join("vaelget/user/state.sqlite"))
+        let base_dir = source.parent().unwrap_or_else(|| Path::new("."));
+        return pack_from_config_script(source, base_dir, output);
+    }
+
+    if !source.is_dir() {
+        return Err(CoreError::Archive(format!(
+            "package source does not exist: {}",
+            source.display()
+        )));
+    }
+
+    let toml_path = source.join("vpkg.toml");
+    if toml_path.is_file() {
+        let manifest = VaelManifest::from_file(&toml_path)?;
+        let out_path = output.map(Path::to_path_buf).unwrap_or_else(|| {
+            PathBuf::from(format!(
+                "{}-{}.vpkg",
+                manifest.package.id, manifest.package.version
+            ))
+        });
+        let meta = pack(source, &out_path)?;
+        return Ok((
+            manifest.package.id.as_str().to_owned(),
+            manifest.package.version,
+            out_path,
+            meta,
+        ));
+    }
+
+    if let Some(cfg_path) = find_config_script_in_dir(source) {
+        return pack_from_config_script(&cfg_path, source, output);
+    }
+
+    Err(CoreError::Archive(format!(
+        "missing vpkg.toml or vpkg.ts/vpkg.vts in {}",
+        source.display()
+    )))
+}
+
+fn pack_from_config_script(
+    config_path: &Path,
+    base_dir: &Path,
+    output: Option<&Path>,
+) -> Outcome<(String, String, PathBuf, VpkgMetadata)> {
+    let eval = eval_config_file(config_path, BTreeMap::new(), &ScriptOptions::default())?;
+    let manifest_toml = eval.manifest.to_toml_string()?;
+    let mut builder = VpkgBuilder::from_toml(manifest_toml)?;
+
+    let bin_dir = base_dir.join("bin");
+    if bin_dir.exists() {
+        builder.add_bins_dir(&bin_dir)?;
+    }
+    let files_dir = base_dir.join("files");
+    if files_dir.exists() {
+        builder.add_dir(&files_dir)?;
+    }
+    let scripts_dir = base_dir.join("scripts");
+    if scripts_dir.exists() {
+        builder.add_scripts_dir(&scripts_dir)?;
+    }
+
+    let id = eval.manifest.package.id.as_str().to_owned();
+    let version = eval.manifest.package.version.clone();
+    let out_path = output
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(format!("{id}-{version}.vpkg")));
+    let meta = builder.write_file(&out_path)?;
+    Ok((id, version, out_path, meta))
+}
+
+fn derive_dir_package_id(dir: &Path) -> Outcome<String> {
+    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let stem = canonical
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("my-package");
+    let mut out = String::new();
+    for ch in stem.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() || matches!(lower, '-' | '_' | '.')
+        {
+            out.push(lower);
+        } else {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches(|c| c == '-' || c == '.');
+    if trimmed.is_empty() {
+        Ok("my-package".to_owned())
+    } else {
+        Ok(trimmed.to_owned())
+    }
+}
+
+fn render_init_template(
+    id: &str,
+    version: &str,
+    kind: InitKindArg,
+    format: InitFormatArg,
+) -> Outcome<String> {
+    match format {
+        InitFormatArg::Ts | InitFormatArg::Vts => Ok(match kind {
+            InitKindArg::Package => format!(
+                r#"import {{ defineConfig }} from "vaelget:config";
+
+// Declarative config evaluated hermetically by Vaelget and transformed into vpkg.toml.
+// Only add `install.script` (`scripts/install.ts`) when execution order or runtime scripting is needed.
+export default defineConfig((ctx) => ({{
+  schemaVersion: 1,
+  package: {{
+    id: "{id}",
+    version: ctx.vars.version ?? "{version}",
+    kind: "package",
+  }},
+  install: {{
+    bins: ["bin/{id}"],
+  }},
+}}));
+"#
+            ),
+            InitKindArg::Meta => format!(
+                r#"import {{ defineConfig }} from "vaelget:config";
+
+const targets = [];
+for (const os of ["linux", "macos", "windows"] as const) {{
+  for (const arch of ["x86_64", "aarch64"] as const) {{
+    targets.push({{
+      os,
+      arch,
+      package: `{id}-${{os}}-${{arch}}`,
+    }});
+  }}
+}}
+
+export default defineConfig({{
+  schemaVersion: 1,
+  package: {{
+    id: "{id}",
+    version: "{version}",
+    kind: "meta",
+  }},
+  targets,
+}});
+"#
+            ),
+            InitKindArg::External => format!(
+                r#"import {{ defineConfig }} from "vaelget:config";
+
+const checksums: Array<{{ os: "linux" | "macos" | "windows"; arch: "x86_64" | "aarch64"; sha256: string }}> = [
+  {{
+    os: "linux",
+    arch: "x86_64",
+    sha256: "{sha}",
+  }},
+  {{
+    os: "macos",
+    arch: "aarch64",
+    sha256: "{sha}",
+  }},
+];
+
+const sources = [];
+for (const item of checksums) {{
+  sources.push({{
+    os: item.os,
+    arch: item.arch,
+    url: `https://example.com/{id}-v{version}-${{item.os}}-${{item.arch}}.tar.gz`,
+    sha256: item.sha256,
+    format: "tar.gz" as const,
+    stripComponents: 1,
+    verifyBin: "{id}",
+  }});
+}}
+
+export default defineConfig({{
+  schemaVersion: 1,
+  package: {{
+    id: "{id}",
+    version: "{version}",
+    kind: "external",
+  }},
+  demands: {{
+    network: true,
+  }},
+  sources,
+  install: {{
+    bin: "{id}",
+  }},
+}});
+"#,
+                sha = "0".repeat(64)
+            ),
+        }),
+        InitFormatArg::Toml | InitFormatArg::Yaml => {
+            let pkg_kind = match kind {
+                InitKindArg::Package => PackageKind::Package,
+                InitKindArg::Meta => PackageKind::Meta,
+                InitKindArg::External => PackageKind::External,
+            };
+            let starter_ts = render_init_template(id, version, kind, InitFormatArg::Ts)?;
+            let eval = vaelget_script::eval_config_source(
+                "vpkg.ts",
+                starter_ts.as_bytes(),
+                &BTreeMap::new(),
+                &vaelget_script::ConfigEvalContext::default(),
+                &ScriptOptions::default(),
+            )?;
+            let _ = pkg_kind;
+            match format {
+                InitFormatArg::Toml => eval.manifest.to_toml_string(),
+                InitFormatArg::Yaml => eval.manifest.to_yaml_string(),
+                InitFormatArg::Ts | InitFormatArg::Vts => unreachable!(),
+            }
         }
     }
 }
@@ -1135,16 +2119,16 @@ fn resolve_state_db_path(
 fn completion_text(shell: ShellArg) -> &'static str {
     match shell {
         ShellArg::Bash => {
-            "complete -W \"pack pack-bin install-bin demands inspect validate plan install use versions uninstall list verify registry completion\" vget"
+            "complete -W \"init render types pack pack-bin install-bin demands inspect validate plan install use versions uninstall list verify registry config completion\" vget"
         }
         ShellArg::Zsh => {
-            "#compdef vget\n_arguments '1:command:(pack pack-bin install-bin demands inspect validate plan install use versions uninstall list verify registry completion)'"
+            "#compdef vget\n_arguments '1:command:(init render types pack pack-bin install-bin demands inspect validate plan install use versions uninstall list verify registry config completion)'"
         }
         ShellArg::Fish => {
-            "complete -c vget -f -a 'pack pack-bin install-bin demands inspect validate plan install use versions uninstall list verify registry completion'"
+            "complete -c vget -f -a 'init render types pack pack-bin install-bin demands inspect validate plan install use versions uninstall list verify registry config completion'"
         }
         ShellArg::Powershell => {
-            "Register-ArgumentCompleter -Native -CommandName vget -ScriptBlock { param($w) 'pack','pack-bin','install-bin','demands','inspect','validate','plan','install','use','versions','uninstall','list','verify','registry','completion' }"
+            "Register-ArgumentCompleter -Native -CommandName vget -ScriptBlock { param($w) 'init','render','types','pack','pack-bin','install-bin','demands','inspect','validate','plan','install','use','versions','uninstall','list','verify','registry','config','completion' }"
         }
         ShellArg::Nushell => "export extern \"vget\" [ command: string ]",
     }

@@ -7,9 +7,10 @@ use serde::{Deserialize, Serialize};
 use vaelget_core::checksum::normalize_hex_64;
 use vaelget_core::{
     CoreError, InstallScope, Outcome, PackageId, SafeRoot, SourceRef, TargetArch, TargetOs,
-    TargetTriple, is_dangerous_file_extension, validate_env_key, validate_exec_ref,
-    validate_extension, validate_filename, validate_mime_type, validate_registry_subkey,
-    validate_relative_path, validate_safe_label, validate_service_name,
+    TargetTriple, is_dangerous_file_extension, is_reserved_system_binary, validate_env_key,
+    validate_exec_ref, validate_extension, validate_filename, validate_mime_type,
+    validate_process_name, validate_registry_subkey, validate_relative_path, validate_safe_label,
+    validate_service_name,
 };
 
 use crate::schema::{ArchiveFormat, ManifestDemands};
@@ -71,7 +72,7 @@ pub struct WindowsAclGrant {
 #[serde(deny_unknown_fields)]
 pub struct WindowsAclSpec {
     /// Break parent ACL inheritance when `true` (`PROTECTED_DACL_SECURITY_INFORMATION`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub protected: bool,
     /// Explicit access control entries.
     pub grants: Vec<WindowsAclGrant>,
@@ -154,21 +155,16 @@ pub struct ServiceSpec {
     /// Safe executable reference (`<bin>`, `bin:<name>`, or `app:<rel>`).
     pub exec: String,
     /// Literal CLI arguments (no shell interpolation).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
     /// Optional working directory (must be a package-private root).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<SafeRoot>,
-    /// Safe environment variables.
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    /// Execution/schedule trigger.
-    pub trigger: ServiceTrigger,
     /// Enable service on boot/login.
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub enable: bool,
     /// Start service immediately during install (live host only).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub start_now: bool,
     /// Optional target OS filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,10 +172,23 @@ pub struct ServiceSpec {
     /// Optional target architecture filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arch: Option<Vec<TargetArch>>,
+    /// Safe environment variables.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Execution/schedule trigger.
+    pub trigger: ServiceTrigger,
 }
 
-fn default_true() -> bool {
+const fn default_true() -> bool {
     true
+}
+
+const fn is_true(b: &bool) -> bool {
+    *b
+}
+
+const fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Windows Registry hive target.
@@ -407,8 +416,21 @@ pub enum InstallAction {
         #[serde(default)]
         recursive: bool,
     },
-    /// Install a cross-platform OS background service or scheduled task (`demands.services = true`).
+    /// Install a cross-platform OS background service (`demands.services = true`).
     InstallService(ServiceSpec),
+    /// Install a cross-platform scheduled task (`demands.scheduled_tasks = true` or `demands.services = true`).
+    InstallScheduledTask(ServiceSpec),
+    /// Terminate running instances of `name` before replacing files (`demands.kill_processes`).
+    KillProcess {
+        /// Validated process image name (no paths or wildcards).
+        name: String,
+        /// Milliseconds to wait gracefully before optional force kill.
+        #[serde(default = "default_kill_timeout_ms")]
+        graceful_timeout_ms: u64,
+        /// Forcefully terminate after `graceful_timeout_ms` if still running.
+        #[serde(default)]
+        force: bool,
+    },
     /// Set a Windows Registry value under an allowlisted `demands.win_registry` prefix.
     SetRegistryValue {
         /// Target hive (`hkcu` for User scope, `hklm` for Global scope).
@@ -481,6 +503,10 @@ pub struct InstallPlan {
 const MAX_WRITE_FILE_BYTES: usize = 1024 * 1024;
 const MAX_REGISTRY_BINARY_BYTES: usize = 64 * 1024;
 
+const fn default_kill_timeout_ms() -> u64 {
+    5_000
+}
+
 /// Validates `action` structurally (without demand checks).
 pub fn validate_action(action: &InstallAction) -> Outcome<()> {
     match action {
@@ -514,8 +540,17 @@ pub fn validate_action(action: &InstallAction) -> Outcome<()> {
         }
         InstallAction::InstallBin { src, name } => {
             SourceRef::parse(src)?;
-            if let Some(name) = name {
-                validate_filename(name)?;
+            let published_name = match name {
+                Some(n) => {
+                    validate_filename(n)?;
+                    n.as_str()
+                }
+                None => src.rsplit('/').next().unwrap_or(src.as_str()),
+            };
+            if is_reserved_system_binary(published_name) {
+                return Err(CoreError::Manifest(format!(
+                    "refusing to publish reserved system binary name {published_name:?}"
+                )));
             }
         }
         InstallAction::InstallFont { src, name } => {
@@ -650,8 +685,20 @@ pub fn validate_action(action: &InstallAction) -> Outcome<()> {
                 validate_windows_acl(acl)?;
             }
         }
-        InstallAction::InstallService(spec) => {
+        InstallAction::InstallService(spec) | InstallAction::InstallScheduledTask(spec) => {
             validate_service_spec(spec)?;
+        }
+        InstallAction::KillProcess {
+            name,
+            graceful_timeout_ms,
+            ..
+        } => {
+            validate_process_name(name)?;
+            if *graceful_timeout_ms > 60_000 {
+                return Err(CoreError::Manifest(
+                    "kill_process graceful_timeout_ms must be <= 60000".to_owned(),
+                ));
+            }
         }
         InstallAction::SetRegistryValue {
             subkey,
@@ -799,15 +846,59 @@ pub fn validate_action_with_demands(
                     )
                 })
             {
-                // Allowed only if Global or explicitly System/Admins? Safer to restrict Administrators/System grants to Global or keep Users read-only.
-                // Users principal cannot be granted Modify/FullControl (checked in validate_windows_acl).
+                return Err(CoreError::Manifest(
+                    "windows_acl cannot grant Administrators or System principals under user scope; use machine/global scope".to_owned(),
+                ));
             }
+        }
+        InstallAction::InstallDesktopIcon { .. } if !demands.desktop_shortcuts => {
+            return Err(CoreError::Manifest(
+                "install_desktop_icon requires `[demands] desktop_shortcuts = true`".to_owned(),
+            ));
+        }
+        InstallAction::InstallMenuEntry { .. } if !demands.menu_entries => {
+            return Err(CoreError::Manifest(
+                "install_menu_entry requires `[demands] menu_entries = true`".to_owned(),
+            ));
+        }
+        InstallAction::RegisterFileExtension { .. } if !demands.file_extensions => {
+            return Err(CoreError::Manifest(
+                "register_file_extension requires `[demands] file_extensions = true`".to_owned(),
+            ));
         }
         InstallAction::InstallService(_) => {
             if !demands.services {
                 return Err(CoreError::Manifest(
                     "install_service requires `[demands] services = true`".to_owned(),
                 ));
+            }
+        }
+        InstallAction::InstallScheduledTask(_) => {
+            if !(demands.scheduled_tasks || demands.services) {
+                return Err(CoreError::Manifest(
+                    "install_scheduled_task requires `[demands] scheduled_tasks = true` (or `services = true`)"
+                        .to_owned(),
+                ));
+            }
+        }
+        InstallAction::KillProcess { name, .. } => {
+            let norm = name
+                .strip_suffix(".exe")
+                .or_else(|| name.strip_suffix(".EXE"))
+                .unwrap_or(name)
+                .to_ascii_lowercase();
+            let allowed = demands.kill_processes.iter().any(|d| {
+                let d_norm = d
+                    .strip_suffix(".exe")
+                    .or_else(|| d.strip_suffix(".EXE"))
+                    .unwrap_or(d)
+                    .to_ascii_lowercase();
+                d_norm == norm
+            });
+            if !allowed {
+                return Err(CoreError::Manifest(format!(
+                    "kill_process {name:?} is not listed in `[demands] kill_processes`"
+                )));
             }
         }
         InstallAction::SetRegistryValue { hive, subkey, .. } => {

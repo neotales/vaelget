@@ -217,13 +217,24 @@ pub fn publish_manifest(
     let raw = fs::read_to_string(manifest_path)?;
     let format = ManifestFormat::from_path(manifest_path)?;
     let manifest = VaelManifest::parse(&raw, format)?;
+    publish_manifest_value(root, &manifest, force)
+}
+
+/// Publishes a validated in-memory `kind = "meta"` or `kind = "external"` [`VaelManifest`]
+/// into a local registry directory.
+pub fn publish_manifest_value(
+    root: &Path,
+    manifest: &VaelManifest,
+    force: bool,
+) -> Outcome<PublishedVersion> {
+    manifest.validate()?;
     if manifest.package.kind == PackageKind::Package {
         return Err(CoreError::Registry(
             "kind = \"package\" must be packed into .vpkg and published with publish_vpkg"
                 .to_owned(),
         ));
     }
-    let manifest_toml = toml::to_string_pretty(&manifest)
+    let manifest_toml = toml::to_string_pretty(manifest)
         .map_err(|e| CoreError::Registry(format!("failed to serialize manifest: {e}")))?;
     let sha256 = sha256_hex(manifest_toml.as_bytes());
     let id = &manifest.package.id;
@@ -263,7 +274,7 @@ pub fn publish_manifest(
         targets,
         yanked: false,
     };
-    upsert_index(root, &manifest, entry.clone(), force)?;
+    upsert_index(root, manifest, entry.clone(), force)?;
     Ok(entry)
 }
 

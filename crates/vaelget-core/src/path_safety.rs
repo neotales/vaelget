@@ -20,6 +20,54 @@ const DANGEROUS_FILE_EXTENSIONS: &[&str] = &[
 
 const BLOCKED_ENV_KEYS: &[&str] = &["PATH", "IFS", "BASH_ENV", "ENV", "COMSPEC", "PATHEXT"];
 
+const RESERVED_SYSTEM_BINARIES: &[&str] = &[
+    "sudo",
+    "su",
+    "doas",
+    "pkexec",
+    "sudoedit",
+    "ssh",
+    "sshd",
+    "scp",
+    "sftp",
+    "gpg",
+    "gpg2",
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    "fish",
+    "ksh",
+    "csh",
+    "tcsh",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "passwd",
+    "login",
+    "mount",
+    "umount",
+    "chmod",
+    "chown",
+    "rm",
+    "mv",
+    "cp",
+    "dd",
+    "vget",
+    "vpm",
+];
+
+/// Returns true if `name` (or its stem before `.exe`/`.cmd`/`.bat`/`.com`/`.ps1`) is a
+/// sensitive OS/auth/shell/package-manager executable name that packages must not shadow.
+pub fn is_reserved_system_binary(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let stem = [".exe", ".cmd", ".bat", ".com", ".ps1"]
+        .into_iter()
+        .find_map(|ext| lower.strip_suffix(ext))
+        .unwrap_or(&lower);
+    RESERVED_SYSTEM_BINARIES.contains(&stem)
+}
+
 /// Returns true if `name` (or its stem before `.`) is a Windows reserved device name.
 pub fn is_windows_reserved_device(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name);
@@ -205,6 +253,11 @@ pub fn validate_exec_ref(raw: &str) -> Outcome<String> {
     }
     if let Some(bin_name) = raw.strip_prefix("bin:") {
         validate_filename(bin_name)?;
+        if is_reserved_system_binary(bin_name) {
+            return Err(CoreError::InvalidPath(format!(
+                "refusing reserved system executable reference {raw:?}"
+            )));
+        }
         return Ok(raw.to_owned());
     }
     if let Some(app_rel) = raw.strip_prefix("app:") {
@@ -212,6 +265,11 @@ pub fn validate_exec_ref(raw: &str) -> Outcome<String> {
         return Ok(raw.to_owned());
     }
     validate_filename(raw)?;
+    if is_reserved_system_binary(raw) {
+        return Err(CoreError::InvalidPath(format!(
+            "refusing reserved system executable reference {raw:?}"
+        )));
+    }
     Ok(raw.to_owned())
 }
 
@@ -316,4 +374,46 @@ pub fn validate_registry_subkey(raw: &str) -> Outcome<String> {
     }
 
     Ok(raw.to_owned())
+}
+
+const CRITICAL_SYSTEM_PROCESSES: &[&str] = &[
+    "init",
+    "systemd",
+    "launchd",
+    "kernel_task",
+    "sshd",
+    "login",
+    "dbus-daemon",
+    "csrss",
+    "lsass",
+    "smss",
+    "wininit",
+    "winlogon",
+    "services",
+    "svchost",
+    "explorer",
+    "system",
+    "ntoskrnl",
+    "dwm",
+];
+
+/// Validates a target process image name for safe pre-install/uninstall termination.
+///
+/// Rejects path separators, wildcards (`*`, `?`), control characters, and critical
+/// OS system processes (with or without `.exe`, case-insensitively).
+pub fn validate_process_name(raw: &str) -> Outcome<String> {
+    if raw.contains('*') || raw.contains('?') {
+        return Err(CoreError::InvalidPath(format!(
+            "invalid process name {raw:?}: wildcards are forbidden"
+        )));
+    }
+    let validated = validate_filename(raw)?;
+    let lower = validated.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if CRITICAL_SYSTEM_PROCESSES.contains(&stem) {
+        return Err(CoreError::InvalidPath(format!(
+            "refusing to target critical OS system process {raw:?}"
+        )));
+    }
+    Ok(validated)
 }

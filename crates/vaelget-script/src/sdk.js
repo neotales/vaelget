@@ -1,4 +1,4 @@
-import { readTextFile } from "vael:fs";
+import { getContextJson } from "vaelget:internal";
 
 // Capture primordials before any package script executes to resist prototype pollution.
 const hasOwn = Object.hasOwn;
@@ -10,7 +10,7 @@ const jsonParse = JSON.parse;
 const pushArray = Array.prototype.push;
 const mapArray = Array.prototype.map;
 
-const rawContext = readTextFile("/vaelget/context.json");
+const rawContext = getContextJson();
 const parsedContext = jsonParse(rawContext);
 
 const frozenVars = createNull();
@@ -246,9 +246,45 @@ export function setPermissions(opts) {
   record(entry);
 }
 
-export function installService(opts) {
+function buildTrigger(opts, fnName) {
+  const trigger = own(opts, "trigger");
+  if (!trigger || typeof trigger !== "object") {
+    throw new TypeError(`${fnName} requires trigger`);
+  }
+  const kind = assertString(own(trigger, "kind"), "trigger.kind");
+  if (kind === "always") {
+    return { kind: "always", keep_alive: Boolean(own(trigger, "keepAlive")) };
+  }
+  if (kind === "on_boot") {
+    return { kind: "on_boot" };
+  }
+  if (kind === "on_logon") {
+    return { kind: "on_logon" };
+  }
+  if (kind === "interval") {
+    return { kind: "interval", seconds: Number(own(trigger, "seconds")) };
+  }
+  if (kind === "daily") {
+    return {
+      kind: "daily",
+      hour: Number(own(trigger, "hour")),
+      minute: Number(own(trigger, "minute")),
+    };
+  }
+  if (kind === "weekly") {
+    return {
+      kind: "weekly",
+      weekday: Number(own(trigger, "weekday")),
+      hour: Number(own(trigger, "hour")),
+      minute: Number(own(trigger, "minute")),
+    };
+  }
+  throw new TypeError(`unsupported service trigger kind: ${kind}`);
+}
+
+function buildServiceSpec(opts, actionName, fnName) {
   if (!opts || typeof opts !== "object") {
-    throw new TypeError("installService requires an options object");
+    throw new TypeError(`${fnName} requires an options object`);
   }
   const rawEnv = own(opts, "env");
   const env = createNull();
@@ -257,39 +293,41 @@ export function installService(opts) {
       env[k] = String(rawEnv[k]);
     }
   }
-  const trigger = own(opts, "trigger");
-  if (!trigger || typeof trigger !== "object") {
-    throw new TypeError("installService requires trigger");
-  }
-  const kind = assertString(own(trigger, "kind"), "trigger.kind");
-  let cleanTrigger;
-  if (kind === "always") {
-    cleanTrigger = { kind: "always", keep_alive: Boolean(own(trigger, "keepAlive")) };
-  } else if (kind === "interval") {
-    cleanTrigger = { kind: "interval", seconds: Number(own(trigger, "seconds")) };
-  } else if (kind === "daily") {
-    cleanTrigger = {
-      kind: "daily",
-      hour: Number(own(trigger, "hour")),
-      minute: Number(own(trigger, "minute")),
-    };
-  } else {
-    throw new TypeError(`unsupported service trigger kind: ${kind}`);
-  }
   const entry = {
-    action: "install_service",
+    action: actionName,
     name: assertString(own(opts, "name"), "name"),
     description: assertString(own(opts, "description"), "description"),
     exec: assertString(own(opts, "exec"), "exec"),
     args: stringList(own(opts, "args")),
     env,
-    trigger: cleanTrigger,
+    trigger: buildTrigger(opts, fnName),
     enable: own(opts, "enable") === undefined ? true : Boolean(own(opts, "enable")),
     start_now: Boolean(own(opts, "startNow")),
   };
   const wd = own(opts, "workingDir");
   if (wd !== undefined && wd !== null) entry.working_dir = assertString(wd, "workingDir");
-  record(entry);
+  return entry;
+}
+
+export function installService(opts) {
+  record(buildServiceSpec(opts, "install_service", "installService"));
+}
+
+export function installScheduledTask(opts) {
+  record(buildServiceSpec(opts, "install_scheduled_task", "installScheduledTask"));
+}
+
+export function killProcess(opts) {
+  if (!opts || typeof opts !== "object") {
+    throw new TypeError("killProcess requires an options object");
+  }
+  const timeout = own(opts, "gracefulTimeoutMs");
+  record({
+    action: "kill_process",
+    name: assertString(own(opts, "name"), "name"),
+    graceful_timeout_ms: typeof timeout === "number" ? timeout : 5000,
+    force: Boolean(own(opts, "force")),
+  });
 }
 
 export function setRegistryValue(opts) {
@@ -354,6 +392,8 @@ export const sdk = freeze({
   extractArchive,
   setPermissions,
   installService,
+  installScheduledTask,
+  killProcess,
   setRegistryValue,
   getActions,
 });

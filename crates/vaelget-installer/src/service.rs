@@ -2,6 +2,7 @@
 //! and clean reversal on rollback/uninstall (systemd, launchd, Windows Task Scheduler).
 
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
 use neotales_exec::Command;
 
@@ -12,6 +13,17 @@ use vaelget_manifest::{ServiceSpec, ServiceTrigger};
 
 use crate::safety::{OverwrittenFileBackup, atomic_write_bytes, resolve_contained_file};
 
+/// Distinction between persistent OS background services and scheduled tasks.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceMode {
+    /// Persistent OS daemon/service (`systemd`, `launchd`, `sc.exe` on global Windows / logon task on user Windows).
+    #[default]
+    Service,
+    /// Scheduled task / timer (`systemd` timer/oneshot, `launchd`, Windows Task Scheduler XML).
+    ScheduledTask,
+}
+
 /// Persisted metadata for `kind = "service_unit"` so uninstall deactivates cleanly before file deletion.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ServiceUnitRecord {
@@ -21,9 +33,12 @@ pub struct ServiceUnitRecord {
     pub scope: InstallScope,
     /// Primary unit/label/task identifier (e.g. `vaelget-pkg-svc.service`, `org.vaelget.pkg.svc`, `\Vaelget\pkg\svc`).
     pub unit_id: String,
-    /// Secondary timer unit ID on Linux when `trigger` is `Interval` or `Daily`.
+    /// Secondary timer unit ID on Linux when `trigger` is `Interval`, `Daily`, or `Weekly`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timer_unit_id: Option<String>,
+    /// Backend used (`"systemd"`, `"systemd_timer"`, `"launchd"`, `"task_scheduler"`, `"windows_service"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
     /// Whether live OS registration/activation ran (`false` in `--root` sandbox or cross-OS).
     pub activated: bool,
 }
@@ -36,20 +51,22 @@ pub struct RenderedServiceFiles {
     pub unit_record: ServiceUnitRecord,
 }
 
-/// Parameters for rendering and optionally activating a service.
+/// Parameters for rendering and optionally activating a service or scheduled task.
 #[derive(Clone, Copy, Debug)]
 pub struct ServiceInstallRequest<'a> {
     /// Owning package identifier.
     pub package_id: &'a str,
-    /// Validated service specification.
+    /// Validated service or scheduled task specification.
     pub spec: &'a ServiceSpec,
     /// Target OS format.
     pub target_os: TargetOs,
     /// Install scope.
     pub scope: InstallScope,
+    /// Service vs scheduled task execution mode.
+    pub mode: ServiceMode,
     /// Resolved platform roots.
     pub roots: &'a PlatformRoots,
-    /// True when running under `--root` sandbox (skips live systemctl/launchctl/schtasks).
+    /// True when running under `--root` sandbox (skips live systemctl/launchctl/schtasks/sc.exe).
     pub sandboxed: bool,
     /// Allow overwriting existing rendered files.
     pub force_overwrite: bool,
@@ -99,9 +116,20 @@ pub fn install_service(
 
             let mut activated = false;
             if !sandboxed && target_os == TargetOs::current() && (spec.enable || spec.start_now) {
-                activate_systemd(scope, &service_filename, timer_unit_id.as_deref(), spec)?;
+                activate_systemd(
+                    scope,
+                    &service_filename,
+                    timer_unit_id.as_deref(),
+                    spec,
+                    force_overwrite,
+                )?;
                 activated = true;
             }
+            let backend = if timer_unit_id.is_some() {
+                "systemd_timer"
+            } else {
+                "systemd"
+            };
 
             Ok(RenderedServiceFiles {
                 files,
@@ -110,6 +138,7 @@ pub fn install_service(
                     scope,
                     unit_id: service_filename,
                     timer_unit_id,
+                    backend: Some(backend.to_owned()),
                     activated,
                 },
             })
@@ -126,7 +155,7 @@ pub fn install_service(
                 atomic_write_bytes(&plist_path, plist_text.as_bytes(), false, force_overwrite)?;
             let mut activated = false;
             if !sandboxed && target_os == TargetOs::current() && (spec.enable || spec.start_now) {
-                activate_launchd(scope, &plist_path)?;
+                activate_launchd(scope, &label, &plist_path, force_overwrite)?;
                 activated = true;
             }
             Ok(RenderedServiceFiles {
@@ -136,11 +165,53 @@ pub fn install_service(
                     scope,
                     unit_id: label,
                     timer_unit_id: None,
+                    backend: Some("launchd".to_owned()),
                     activated,
                 },
             })
         }
         TargetOs::Windows => {
+            if req.mode == ServiceMode::Service
+                && scope == InstallScope::Global
+                && matches!(spec.trigger, ServiceTrigger::Always { .. })
+            {
+                let svc_name = format!("vaelget-{package_id}-{}", spec.name);
+                let descriptor_filename = format!("{svc_name}.service.json");
+                let descriptor = serde_json::json!({
+                    "service_name": svc_name,
+                    "display_name": format!("{} ({})", spec.description, package_id),
+                    "exec": exec_abs.to_string_lossy(),
+                    "args": spec.args,
+                    "enable": spec.enable,
+                    "start_now": spec.start_now,
+                })
+                .to_string();
+                let desc_path = resolve_contained_file(
+                    services_dir,
+                    Path::new(&descriptor_filename),
+                    created_dirs,
+                )?;
+                let (sha, backup) =
+                    atomic_write_bytes(&desc_path, descriptor.as_bytes(), false, force_overwrite)?;
+                let mut activated = false;
+                if !sandboxed && target_os == TargetOs::current() && (spec.enable || spec.start_now)
+                {
+                    activate_windows_service(&svc_name, &exec_abs, spec, force_overwrite)?;
+                    activated = true;
+                }
+                return Ok(RenderedServiceFiles {
+                    files: vec![(desc_path, sha, backup)],
+                    unit_record: ServiceUnitRecord {
+                        os: TargetOs::Windows,
+                        scope,
+                        unit_id: svc_name,
+                        timer_unit_id: None,
+                        backend: Some("windows_service".to_owned()),
+                        activated,
+                    },
+                });
+            }
+
             let task_name = format!(r"\Vaelget\{package_id}\{}", spec.name);
             let xml_filename = format!("vaelget-{package_id}-{}.xml", spec.name);
             let xml_text = render_windows_task_xml(spec, &exec_abs, work_dir.as_deref(), scope);
@@ -160,6 +231,7 @@ pub fn install_service(
                     scope,
                     unit_id: task_name,
                     timer_unit_id: None,
+                    backend: Some("task_scheduler".to_owned()),
                     activated,
                 },
             })
@@ -198,6 +270,29 @@ pub fn deactivate_service(record: &ServiceUnitRecord) -> Outcome<()> {
                 .status();
         }
         TargetOs::Windows => {
+            if record.backend.as_deref() == Some("windows_service") {
+                let _ = Command::new("sc.exe")
+                    .args(["stop", &record.unit_id])
+                    .stdin(Stdio::null())
+                    .status();
+                let status = Command::new("sc.exe")
+                    .args(["delete", &record.unit_id])
+                    .stdin(Stdio::null())
+                    .status()
+                    .map_err(|e| {
+                        CoreError::Installer(format!(
+                            "sc.exe delete failed for {}: {e}",
+                            record.unit_id
+                        ))
+                    })?;
+                if !status.success() {
+                    return Err(CoreError::Installer(format!(
+                        "sc.exe delete failed for {}",
+                        record.unit_id
+                    )));
+                }
+                return Ok(());
+            }
             let _ = Command::new("schtasks")
                 .args(["/End", "/TN", &record.unit_id])
                 .status();
@@ -533,6 +628,7 @@ fn activate_systemd(
     service_unit: &str,
     timer_unit: Option<&str>,
     spec: &ServiceSpec,
+    force_overwrite: bool,
 ) -> Outcome<()> {
     let mut base: Vec<&str> = Vec::new();
     if scope == InstallScope::User {
@@ -543,31 +639,104 @@ fn activate_systemd(
     run_cmd("systemctl", &reload)?;
 
     let target_unit = timer_unit.unwrap_or(service_unit);
-    let mut args = base;
-    if spec.enable && spec.start_now {
-        args.extend(["enable", "--now", target_unit]);
-    } else if spec.enable {
-        args.extend(["enable", target_unit]);
-    } else {
-        args.extend(["start", target_unit]);
+    if spec.enable {
+        let mut args = base.clone();
+        if spec.start_now {
+            args.extend(["enable", "--now", target_unit]);
+        } else {
+            args.extend(["enable", target_unit]);
+        }
+        run_cmd("systemctl", &args)?;
     }
-    run_cmd("systemctl", &args)
+    if spec.start_now && (!spec.enable || force_overwrite) {
+        let mut restart = base;
+        restart.extend(["restart", target_unit]);
+        run_cmd("systemctl", &restart)?;
+    }
+    Ok(())
 }
 
 fn launchd_domain(scope: InstallScope) -> String {
     match scope {
         InstallScope::User => {
-            let uid = std::env::var("UID").unwrap_or_else(|_| "501".to_owned());
+            let uid = Command::new("id")
+                .arg("-u")
+                .stdin(Stdio::null())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .or_else(|| std::env::var("UID").ok())
+                .unwrap_or_else(|| "501".to_owned());
             format!("gui/{uid}")
         }
         InstallScope::Global => "system".to_owned(),
     }
 }
 
-fn activate_launchd(scope: InstallScope, plist_path: &Path) -> Outcome<()> {
+fn activate_launchd(
+    scope: InstallScope,
+    label: &str,
+    plist_path: &Path,
+    force_overwrite: bool,
+) -> Outcome<()> {
     let domain = launchd_domain(scope);
+    if force_overwrite {
+        let target = format!("{domain}/{label}");
+        let _ = Command::new("launchctl")
+            .args(["bootout", &target])
+            .stdin(Stdio::null())
+            .status();
+    }
     let p = plist_path.to_string_lossy().into_owned();
     run_cmd("launchctl", &["bootstrap", &domain, &p])
+}
+
+fn activate_windows_service(
+    svc_name: &str,
+    exec_abs: &Path,
+    spec: &ServiceSpec,
+    force_overwrite: bool,
+) -> Outcome<()> {
+    if force_overwrite {
+        let _ = Command::new("sc.exe")
+            .args(["stop", svc_name])
+            .stdin(Stdio::null())
+            .status();
+        let _ = Command::new("sc.exe")
+            .args(["delete", svc_name])
+            .stdin(Stdio::null())
+            .status();
+    }
+    let mut bin_path = format!("\"{}\"", exec_abs.to_string_lossy());
+    for arg in &spec.args {
+        bin_path.push(' ');
+        if arg.chars().any(char::is_whitespace) {
+            bin_path.push_str(&format!("\"{}\"", arg.replace('"', "\\\"")));
+        } else {
+            bin_path.push_str(arg);
+        }
+    }
+    let start_mode = if spec.enable { "auto" } else { "demand" };
+    run_cmd(
+        "sc.exe",
+        &[
+            "create",
+            svc_name,
+            "binPath=",
+            &bin_path,
+            "start=",
+            start_mode,
+            "DisplayName=",
+            &spec.description,
+        ],
+    )?;
+    run_cmd("sc.exe", &["description", svc_name, &spec.description])?;
+    if spec.start_now {
+        run_cmd("sc.exe", &["start", svc_name])?;
+    }
+    Ok(())
 }
 
 fn activate_windows_task(

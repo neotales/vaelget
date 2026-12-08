@@ -3,8 +3,9 @@
 use std::path::Path;
 
 use vaelget_config::{
-    BinRootOverrides, BinRootPlatform, Format, PlatformEnvBases, PlatformRoots, parse_bundle,
-    parse_neoenv_tools, resolve_bin_root,
+    BinRootOverrides, BinRootPlatform, Format, PlatformEnvBases, PlatformRoots, VaelgetConfig,
+    parse_bundle, parse_neoenv_tools, parse_vaelget_config, parse_xdg_user_dirs_desktop,
+    resolve_bin_root,
 };
 use vaelget_core::{InstallScope, PackageId, SafeRoot, TargetOs};
 
@@ -222,6 +223,88 @@ fn resolves_versioned_side_by_side_and_extended_roots() {
             &pkg,
             "../escape",
             None,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn xdg_paths_and_vaelget_policy_config_work() {
+    let home = Path::new("/home/alice");
+    let custom_desktop = parse_xdg_user_dirs_desktop(
+        "# comment\nXDG_DOWNLOAD_DIR=\"$HOME/Downloads\"\nXDG_DESKTOP_DIR=\"$HOME/MyDesktop\"\n",
+        home,
+    )
+    .unwrap();
+    assert_eq!(custom_desktop, Path::new("/home/alice/MyDesktop"));
+
+    // Relative XDG_* paths are ignored per Freedesktop XDG Base Directory Specification.
+    let bases = PlatformEnvBases {
+        home: Some(home.to_path_buf()),
+        xdg_data_home: Some("relative/data".into()),
+        xdg_config_home: Some("/xdg/config".into()),
+        xdg_state_home: Some("/xdg/state".into()),
+        xdg_runtime_dir: Some("/run/user/1000".into()),
+        xdg_desktop_dir: Some(custom_desktop),
+        ..Default::default()
+    };
+    let xdg = bases.xdg_paths().unwrap();
+    assert_eq!(xdg.data_home, Path::new("/home/alice/.local/share"));
+    assert_eq!(xdg.config_home, Path::new("/xdg/config"));
+    assert_eq!(xdg.state_home, Path::new("/xdg/state"));
+    assert_eq!(
+        xdg.runtime_dir.as_deref(),
+        Some(Path::new("/run/user/1000"))
+    );
+    assert_eq!(xdg.desktop_dir, Path::new("/home/alice/MyDesktop"));
+    assert_eq!(
+        xdg.applications_dir,
+        Path::new("/home/alice/.local/share/applications")
+    );
+
+    let cfg_path =
+        PlatformRoots::vaelget_config_path(InstallScope::User, TargetOs::Linux, &bases, None)
+            .unwrap();
+    assert_eq!(cfg_path, Path::new("/xdg/config/vaelget/config.toml"));
+    let db_path =
+        PlatformRoots::vaelget_state_db_path(InstallScope::User, TargetOs::Linux, &bases, None)
+            .unwrap();
+    assert_eq!(db_path, Path::new("/xdg/state/vaelget/state.sqlite"));
+
+    let default_cfg = parse_vaelget_config(&VaelgetConfig::to_default_toml()).unwrap();
+    assert!(!default_cfg.demands.auto_accept_all);
+    assert!(default_cfg.demands.auto_accept_low_risk);
+    assert!(default_cfg.features.xdg_integration);
+
+    let custom_cfg = parse_vaelget_config(
+        r#"
+version = 1
+[demands]
+auto_accept = ["scheduler", "kill_processes"]
+auto_accept_script_modules = ["vael:fs"]
+deny = ["win_registry"]
+[features]
+install_services = true
+desktop_shortcuts = false
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        custom_cfg.demands.auto_accept_script_modules,
+        vec!["vael:fs"]
+    );
+    assert!(!custom_cfg.features.desktop_shortcuts);
+
+    assert!(parse_vaelget_config("version = 1\n[demands]\nauto_accept = [\"made_up\"]\n").is_err());
+
+    let net_cfg = parse_vaelget_config(
+        "version = 1\n[network]\nallowed_external_hosts = [\"github.com\", \"objects.githubusercontent.com\"]\n",
+    )
+    .unwrap();
+    assert_eq!(net_cfg.network.allowed_external_hosts.len(), 2);
+    assert!(
+        parse_vaelget_config(
+            "version = 1\n[network]\nallowed_external_hosts = [\"https://github.com/bad\"]\n"
         )
         .is_err()
     );
