@@ -31,11 +31,22 @@ pub fn fetch_and_extract_external(
     staging_dir: &Path,
     allow_file_urls: bool,
 ) -> Outcome<String> {
+    fetch_and_extract_external_with_hosts(source, staging_dir, allow_file_urls, &[])
+}
+
+/// Downloads and verifies an external upstream artifact, optionally enforcing a hostname
+/// allowlist (`allowed_hosts`) on the initial URL and all HTTPS redirects.
+pub fn fetch_and_extract_external_with_hosts(
+    source: &ExternalSource,
+    staging_dir: &Path,
+    allow_file_urls: bool,
+    allowed_hosts: &[String],
+) -> Outcome<String> {
     let url = resolve_source_url(source)?;
     fs::create_dir_all(staging_dir)?;
 
     let tmp_download = NamedTempFile::new_in(staging_dir)?;
-    download_to_path(&url, tmp_download.path(), allow_file_urls)?;
+    download_to_path_with_hosts(&url, tmp_download.path(), allow_file_urls, allowed_hosts)?;
 
     let sha = Checksum::sha256(&source.sha256)?;
     sha.verify_file(tmp_download.path())?;
@@ -83,6 +94,17 @@ pub fn fetch_and_extract_external(
 
 /// Downloads an `https://` or `file://` URL to `dest_path`, refusing HTTP downgrades on redirects.
 pub fn download_to_path(url: &str, dest_path: &Path, allow_file_urls: bool) -> Outcome<()> {
+    download_to_path_with_hosts(url, dest_path, allow_file_urls, &[])
+}
+
+/// Downloads an `https://` or `file://` URL to `dest_path`, enforcing credential-free HTTPS URLs
+/// and an optional hostname allowlist (`allowed_hosts`) across initial and redirected hops.
+pub fn download_to_path_with_hosts(
+    url: &str,
+    dest_path: &Path,
+    allow_file_urls: bool,
+    allowed_hosts: &[String],
+) -> Outcome<()> {
     if let Some(file_path) = url.strip_prefix("file://") {
         if !allow_file_urls {
             return Err(CoreError::Installer(
@@ -99,6 +121,8 @@ pub fn download_to_path(url: &str, dest_path: &Path, allow_file_urls: bool) -> O
         fs::copy(path, dest_path)?;
         return Ok(());
     }
+
+    validate_https_host(url, allowed_hosts)?;
 
     #[cfg(not(feature = "network"))]
     {
@@ -117,11 +141,7 @@ pub fn download_to_path(url: &str, dest_path: &Path, allow_file_urls: bool) -> O
             .build();
 
         for hop in 0..=MAX_HTTPS_REDIRECTS {
-            if !current.starts_with("https://") {
-                return Err(CoreError::Installer(format!(
-                    "refusing non-HTTPS download URL: {current}"
-                )));
-            }
+            validate_https_host(&current, allowed_hosts)?;
             let resp = agent.get(&current).call().map_err(|e| {
                 CoreError::Installer(format!("HTTPS download failed for {current}: {e}"))
             })?;
@@ -136,11 +156,7 @@ pub fn download_to_path(url: &str, dest_path: &Path, allow_file_urls: bool) -> O
                 let location = resp.header("Location").ok_or_else(|| {
                     CoreError::Installer("redirect response missing Location header".to_owned())
                 })?;
-                if !location.starts_with("https://") {
-                    return Err(CoreError::Installer(format!(
-                        "refusing redirect to non-HTTPS URL: {location}"
-                    )));
-                }
+                validate_https_host(location, allowed_hosts)?;
                 current = location.to_owned();
                 continue;
             }
@@ -161,6 +177,53 @@ pub fn download_to_path(url: &str, dest_path: &Path, allow_file_urls: bool) -> O
             "HTTPS redirect loop exceeded limit".to_owned(),
         ))
     }
+}
+
+/// Validates that `url` uses `https://` without embedded credentials and matches `allowed_hosts` when non-empty.
+pub fn validate_https_host(url: &str, allowed_hosts: &[String]) -> Outcome<()> {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err(CoreError::Installer(format!(
+            "refusing non-HTTPS download URL: {url}"
+        )));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(CoreError::Installer(format!(
+            "download URL must specify a host without embedded credentials: {url}"
+        )));
+    }
+    let host = if authority.starts_with('[') {
+        let Some(end) = authority.find(']') else {
+            return Err(CoreError::Installer(format!(
+                "invalid IPv6 host in download URL: {url}"
+            )));
+        };
+        authority[1..end].to_ascii_lowercase()
+    } else {
+        authority
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+    };
+    if host.is_empty() {
+        return Err(CoreError::Installer(format!(
+            "download URL has empty hostname: {url}"
+        )));
+    }
+    if !allowed_hosts.is_empty() {
+        let permitted = allowed_hosts.iter().any(|allowed| {
+            let pat = allowed.trim().trim_end_matches('.').to_ascii_lowercase();
+            !pat.is_empty() && (host == pat || host.ends_with(&format!(".{pat}")))
+        });
+        if !permitted {
+            return Err(CoreError::Installer(format!(
+                "external download host `{host}` is not permitted by network.allowed_external_hosts"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn resolve_source_url(source: &ExternalSource) -> Outcome<String> {

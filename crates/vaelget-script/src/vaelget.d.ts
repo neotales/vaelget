@@ -1,0 +1,535 @@
+// Type definitions for Vaelget `vpkg.ts` / `vpkg.vts` (`defineConfig`)
+// and optional `scripts/install.ts` (`install(vg)`).
+
+export {};
+
+export type TargetOs = "linux" | "macos" | "windows" | "any";
+export type TargetArch = "x86_64" | "aarch64" | "x86" | "arm" | "riscv64" | "any";
+export type PackageKind = "package" | "meta" | "external";
+export type SafeRoot =
+  | "bin"
+  | "app"
+  | "data"
+  | "config"
+  | "cache"
+  | "fonts"
+  | "icons"
+  | "desktop"
+  | "menu"
+  | "mime"
+  | "completions"
+  | "man"
+  | "env"
+  | "tmp";
+export type PackagePrivateRoot = "app" | "data" | "config" | "cache";
+export type PathRoot = "bin" | "app" | "data";
+export type ArchiveFormat = "raw" | "tar" | "tar.gz" | "tgz" | "tar.zst" | "tzst" | "tar.xz" | "zip";
+export type CompletionShell = "bash" | "zsh" | "fish" | "powershell" | "nushell";
+export type PermissionPreset = "private" | "read_only" | "private_read_only" | "standard";
+export type WindowsAclPrincipal = "current_user" | "administrators" | "system" | "users";
+export type WindowsAclAccess = "read" | "read_execute" | "modify" | "full_control";
+export type RegistryHive = "hkcu" | "hklm";
+
+export interface PackageMetadataConfig {
+  id: string;
+  name?: string;
+  version: string;
+  kind?: PackageKind;
+  description?: string;
+  homepage?: string;
+  license?: string;
+  authors?: string[];
+  tags?: string[];
+}
+
+export interface FolderDemandConfig {
+  root: PackagePrivateRoot;
+  path: string;
+  allow_chmod?: boolean;
+  allowChmod?: boolean;
+  allow_acl?: boolean;
+  allowAcl?: boolean;
+  allow_extract?: boolean;
+  allowExtract?: boolean;
+}
+
+export interface ManifestDemandsConfig {
+  tmp?: boolean;
+  folders?: FolderDemandConfig[];
+  services?: boolean;
+  scheduled_tasks?: boolean;
+  scheduledTasks?: boolean;
+  kill_processes?: string[];
+  killProcesses?: string[];
+  win_registry?: string[];
+  winRegistry?: string[];
+  env?: boolean;
+  file_extensions?: boolean;
+  fileExtensions?: boolean;
+  desktop_shortcuts?: boolean;
+  desktopShortcuts?: boolean;
+  menu_entries?: boolean;
+  menuEntries?: boolean;
+  script?: boolean;
+  script_modules?: string[];
+  scriptModules?: string[];
+  network?: boolean;
+  machine?: boolean;
+}
+
+export interface DependencySpecConfig {
+  id: string;
+  version_req?: string;
+  versionReq?: string;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+  optional?: boolean;
+}
+
+export interface OspmTargetConfig {
+  provider: string;
+  package: string;
+  version?: string;
+}
+
+export interface MetaTargetConfig {
+  os: TargetOs;
+  arch: TargetArch;
+  abi?: string;
+  package?: string;
+  version?: string;
+  url?: string;
+  sha256?: string;
+  ospm?: OspmTargetConfig;
+}
+
+export interface GithubReleaseRefConfig {
+  repo: string;
+  tag: string;
+  asset: string;
+}
+
+export interface ExternalSourceConfig {
+  os: TargetOs;
+  arch: TargetArch;
+  abi?: string;
+  url?: string;
+  github?: GithubReleaseRefConfig;
+  sha256: string;
+  blake3?: string;
+  format?: ArchiveFormat;
+  strip_components?: number;
+  stripComponents?: number;
+  members?: string[];
+  verify_bin?: string;
+  verifyBin?: string;
+}
+
+export interface BinSpecConfig {
+  src: string;
+  name?: string;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export type BinEntryConfig = string | BinSpecConfig;
+
+export interface DirSpecConfig {
+  root: SafeRoot;
+  path: string;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface FileCopySpecConfig {
+  src: string;
+  root: SafeRoot;
+  dest: string;
+  executable?: boolean;
+  overwrite?: boolean;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface DirCopySpecConfig {
+  src: string;
+  root: SafeRoot;
+  dest: string;
+  overwrite?: boolean;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface FontSpecConfig {
+  src: string;
+  name?: string;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface IconSpecConfig {
+  src: string;
+  name: string;
+  size?: string;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface DesktopEntrySpecConfig {
+  name: string;
+  exec: string;
+  icon?: string;
+  comment?: string;
+  categories?: string[];
+  terminal?: boolean;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface MenuEntrySpecConfig {
+  name: string;
+  exec: string;
+  icon?: string;
+  comment?: string;
+  categories?: string[];
+  terminal?: boolean;
+  mime_types?: string[];
+  mimeTypes?: string[];
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface FileExtensionSpecConfig {
+  extension: string;
+  mime_type?: string;
+  mimeType?: string;
+  app_name?: string;
+  appName?: string;
+  exec: string;
+  icon?: string;
+  description?: string;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface CompletionSpecConfig {
+  src: string;
+  shell: CompletionShell;
+  name?: string;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface ManPageSpecConfig {
+  src: string;
+  section: number;
+  name?: string;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface EnvVarSpecConfig {
+  key: string;
+  value: string;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface PathEntrySpecConfig {
+  root?: PathRoot;
+  path?: string;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface ConfigFileSpecConfig {
+  path: string;
+  content: string;
+  template?: boolean;
+  overwrite?: boolean;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface ExtractArchiveSpecConfig {
+  src: string;
+  format: Exclude<ArchiveFormat, "raw">;
+  root: SafeRoot;
+  dest: string;
+  strip_components?: number;
+  stripComponents?: number;
+  members?: string[];
+  sha256?: string;
+  overwrite?: boolean;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface WindowsAclGrantConfig {
+  principal: WindowsAclPrincipal;
+  access: WindowsAclAccess;
+}
+
+export interface WindowsAclSpecConfig {
+  protected?: boolean;
+  grants: WindowsAclGrantConfig[];
+}
+
+export interface PermissionSpecConfig {
+  root: PackagePrivateRoot;
+  path: string;
+  preset?: PermissionPreset;
+  unix_mode?: number;
+  unixMode?: number;
+  windows_acl?: WindowsAclSpecConfig;
+  windowsAcl?: WindowsAclSpecConfig;
+  recursive?: boolean;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export type ServiceTriggerConfig =
+  | { kind: "always"; keep_alive?: boolean; keepAlive?: boolean }
+  | { kind: "on_boot" }
+  | { kind: "on_logon" }
+  | { kind: "interval"; seconds: number }
+  | { kind: "daily"; hour: number; minute: number }
+  | { kind: "weekly"; weekday: number; hour: number; minute: number };
+
+export interface ServiceSpecConfig {
+  name: string;
+  description: string;
+  exec: string;
+  args?: string[];
+  working_dir?: PackagePrivateRoot;
+  workingDir?: PackagePrivateRoot;
+  env?: Record<string, string>;
+  trigger: ServiceTriggerConfig;
+  enable?: boolean;
+  start_now?: boolean;
+  startNow?: boolean;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface KillProcessSpecConfig {
+  name: string;
+  graceful_timeout_ms?: number;
+  gracefulTimeoutMs?: number;
+  force?: boolean;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export type RegistryValueDataConfig =
+  | { type: "string"; data: string }
+  | { type: "expand_string"; data: string }
+  | { type: "dword"; data: number }
+  | { type: "qword"; data: number }
+  | { type: "multi_string"; data: string[] }
+  | { type: "binary"; data: number[] };
+
+export interface WinRegistrySpecConfig {
+  hive: RegistryHive;
+  subkey: string;
+  name: string;
+  value: RegistryValueDataConfig;
+  overwrite?: boolean;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface InstallSpecConfig {
+  script?: string;
+  uninstall_script?: string;
+  uninstallScript?: string;
+  bin?: BinEntryConfig;
+  dirs?: DirSpecConfig[];
+  files?: FileCopySpecConfig[];
+  copy_dirs?: DirCopySpecConfig[];
+  copyDirs?: DirCopySpecConfig[];
+  bins?: BinEntryConfig[];
+  fonts?: FontSpecConfig[];
+  icons?: IconSpecConfig[];
+  desktop_icons?: DesktopEntrySpecConfig[];
+  desktopIcons?: DesktopEntrySpecConfig[];
+  menu_entries?: MenuEntrySpecConfig[];
+  menuEntries?: MenuEntrySpecConfig[];
+  file_extensions?: FileExtensionSpecConfig[];
+  fileExtensions?: FileExtensionSpecConfig[];
+  completions?: CompletionSpecConfig[];
+  man_pages?: ManPageSpecConfig[];
+  manPages?: ManPageSpecConfig[];
+  env?: EnvVarSpecConfig[];
+  add_to_path?: PathEntrySpecConfig[];
+  addToPath?: PathEntrySpecConfig[];
+  configs?: ConfigFileSpecConfig[];
+  extract_archives?: ExtractArchiveSpecConfig[];
+  extractArchives?: ExtractArchiveSpecConfig[];
+  permissions?: PermissionSpecConfig[];
+  services?: ServiceSpecConfig[];
+  scheduled_tasks?: ServiceSpecConfig[];
+  scheduledTasks?: ServiceSpecConfig[];
+  kill_processes?: KillProcessSpecConfig[];
+  killProcesses?: KillProcessSpecConfig[];
+  win_registry?: WinRegistrySpecConfig[];
+  winRegistry?: WinRegistrySpecConfig[];
+}
+
+export interface VaelManifestConfig {
+  schema_version?: 1;
+  schemaVersion?: 1;
+  package: PackageMetadataConfig;
+  demands?: ManifestDemandsConfig;
+  dependencies?: DependencySpecConfig[];
+  targets?: MetaTargetConfig[];
+  sources?: ExternalSourceConfig[];
+  install?: InstallSpecConfig;
+}
+
+export interface ConfigEvalContext {
+  vars: Record<string, string>;
+  dirFiles: string[];
+}
+
+export type ConfigFactory<T extends VaelManifestConfig = VaelManifestConfig> = (
+  ctx: ConfigEvalContext,
+) => T | Promise<T>;
+
+export interface VaelInstallSdk {
+  readonly context: {
+    readonly packageId: string;
+    readonly version: string;
+    readonly name: string;
+    readonly os: string;
+    readonly arch: string;
+    readonly scope: string;
+    readonly stagingFiles: readonly string[];
+    readonly vars: Readonly<Record<string, string>>;
+  };
+  mkdir(root: SafeRoot, path: string): void;
+  copyFile(
+    src: string,
+    root: SafeRoot,
+    dest: string,
+    opts?: { executable?: boolean; overwrite?: boolean },
+  ): void;
+  copyDir(src: string, root: SafeRoot, dest: string, opts?: { overwrite?: boolean }): void;
+  writeFile(
+    root: SafeRoot,
+    dest: string,
+    content: string,
+    opts?: { executable?: boolean; overwrite?: boolean },
+  ): void;
+  writeConfig(
+    dest: string,
+    content: string,
+    opts?: { executable?: boolean; overwrite?: boolean },
+  ): void;
+  installBin(src: string, name?: string): void;
+  installFont(src: string, name?: string): void;
+  installIcon(src: string, name: string, size?: string): void;
+  installDesktopIcon(opts: {
+    name: string;
+    exec: string;
+    icon?: string;
+    comment?: string;
+    categories?: string[];
+    terminal?: boolean;
+  }): void;
+  installMenuEntry(opts: {
+    name: string;
+    exec: string;
+    icon?: string;
+    comment?: string;
+    categories?: string[];
+    terminal?: boolean;
+    mimeTypes?: string[];
+  }): void;
+  registerFileExtension(opts: {
+    extension: string;
+    mimeType: string;
+    appName: string;
+    exec: string;
+    icon?: string;
+    description?: string;
+  }): void;
+  extractArchive(opts: {
+    src: string;
+    format: Exclude<ArchiveFormat, "raw">;
+    root: SafeRoot;
+    dest: string;
+    stripComponents?: number;
+    members?: string[];
+    sha256?: string;
+    overwrite?: boolean;
+  }): void;
+  setPermissions(opts: {
+    root: PackagePrivateRoot;
+    path: string;
+    preset?: PermissionPreset;
+    unixMode?: number;
+    windowsAcl?: WindowsAclSpecConfig;
+    recursive?: boolean;
+  }): void;
+  installService(opts: ServiceSpecConfig): void;
+  installScheduledTask(opts: ServiceSpecConfig): void;
+  killProcess(opts: { name: string; gracefulTimeoutMs?: number; force?: boolean }): void;
+  setRegistryValue(opts: {
+    hive: RegistryHive;
+    subkey: string;
+    name?: string;
+    value: RegistryValueDataConfig;
+    overwrite?: boolean;
+  }): void;
+  getActions(): readonly unknown[];
+}
+
+declare module "vaelget:config" {
+  export const OS: {
+    readonly LINUX: "linux";
+    readonly MACOS: "macos";
+    readonly WINDOWS: "windows";
+    readonly ANY: "any";
+  };
+  export const ARCH: {
+    readonly X86_64: "x86_64";
+    readonly AARCH64: "aarch64";
+    readonly X86: "x86";
+    readonly ARM: "arm";
+    readonly RISCV64: "riscv64";
+    readonly ANY: "any";
+  };
+  export const KIND: {
+    readonly PACKAGE: "package";
+    readonly META: "meta";
+    readonly EXTERNAL: "external";
+  };
+  export function defineConfig<T extends VaelManifestConfig>(config: T | ConfigFactory<T>): T | ConfigFactory<T>;
+  export function matrix<Axes extends Record<string, readonly unknown[]>>(
+    axes: Axes,
+  ): Array<{ [K in keyof Axes]: Axes[K][number] }>;
+  export function matrix<Axes extends Record<string, readonly unknown[]>, Out>(
+    axes: Axes,
+    mapFn: (combo: { [K in keyof Axes]: Axes[K][number] }, index: number) => Out | readonly Out[] | null | undefined,
+  ): Out[];
+  const _default: {
+    defineConfig: typeof defineConfig;
+    matrix: typeof matrix;
+    OS: typeof OS;
+    ARCH: typeof ARCH;
+    KIND: typeof KIND;
+  };
+  export default _default;
+}
+
+declare module "vaelget:vpkg" {
+  export * from "vaelget:config";
+  export { default } from "vaelget:config";
+}
+
+declare global {
+  function defineConfig<T extends VaelManifestConfig>(
+    config: T | ConfigFactory<T>,
+  ): T | ConfigFactory<T>;
+}

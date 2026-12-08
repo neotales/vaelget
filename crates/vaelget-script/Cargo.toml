@@ -11,18 +11,44 @@ authors.workspace = true
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = "3"
 vaelget-core = { path = "../vaelget-core" }
 vaelget-manifest = { path = "../vaelget-manifest" }
-vaeljs-lite-core = { version = "=0.0.0-alpha.5", default-features = false, features = [
+vaeljs-lite-core = { version = "=0.0.0-alpha.9", default-features = false, features = [
     "virtual-fs",
+    "typescript",
+    "timers",
+    "vael-ansi",
+    "vael-assert",
+    "vael-chars",
+    "vael-concurrency",
     "vael-console",
+    "vael-crypto",
+    "vael-darwin-plist",
+    "vael-dotenv",
     "vael-error",
     "vael-fmt",
+    "vael-html",
     "vael-path",
+    "vael-resilience",
     "vael-results",
+    "vael-slices",
     "vael-strings",
     "vael-template",
-    "typescript",
+    "vael-uuid",
+    "vael-win32-pe",
+    "vael-archive",
+    "vael-darwin",
+    "vael-env",
+    "vael-exec",
+    "vael-fetch",
+    "vael-freebsd",
+    "vael-fs",
+    "vael-linux",
+    "vael-os",
+    "vael-os-facades",
+    "vael-unix",
+    "vael-win32",
 ] }
 
 [lints]

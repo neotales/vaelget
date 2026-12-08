@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use vaelget_core::checksum::normalize_hex_64;
 use vaelget_core::{
     CoreError, InstallScope, Outcome, PackageId, ProviderId, SafeRoot, TargetArch, TargetOs,
-    validate_filename, validate_registry_subkey, validate_relative_path, validate_safe_label,
+    validate_filename, validate_process_name, validate_registry_subkey, validate_relative_path,
+    validate_safe_label,
 };
 
 use crate::action::{
@@ -15,11 +16,20 @@ use crate::action::{
     WindowsAclSpec, validate_action_with_demands,
 };
 use crate::compiler::compile_declarative_actions;
+use crate::script_modules::validate_script_module;
 
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 
 const fn default_schema_version() -> u32 {
     1
+}
+
+const fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+const fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 /// Supported manifest serialization formats.
@@ -86,29 +96,67 @@ impl PackageKind {
 #[serde(deny_unknown_fields)]
 pub struct ManifestDemands {
     /// Allow ephemeral `SafeRoot::Tmp` scratch dir and `tmp:<rel>` source chaining.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub tmp: bool,
-    /// Package-private folders demanded for `chmod`/`ACL` and/or nested archive extraction.
-    #[serde(default)]
-    pub folders: Vec<FolderDemand>,
     /// Allow installing OS services (`systemd`, Windows Task Scheduler, `launchd`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub services: bool,
+    /// Allow installing periodic/boot/logon scheduled tasks (`systemd` timer, `launchd`, Windows Task Scheduler).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scheduled_tasks: bool,
+    /// Allowlisted target process names that may be stopped before install/uninstall (`KillProcess`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kill_processes: Vec<String>,
     /// Allowlisted Windows Registry subkey prefixes under `Software\<Vendor>`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub win_registry: Vec<String>,
     /// Allow managed environment variables (`SetEnv`) and PATH additions (`AddToPath`) in `SafeRoot::Env`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub env: bool,
+    /// Explicit demand for file extension / MIME type registrations (`install.file_extensions`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub file_extensions: bool,
+    /// Explicit demand for desktop shortcut launchers (`install.desktop_icons`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub desktop_shortcuts: bool,
+    /// Explicit demand for OS application menu entries (`install.menu_entries`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub menu_entries: bool,
     /// Explicit advisory flag indicating the manifest executes a JS/TS install script.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub script: bool,
+    /// Explicit `vael:*` script modules requested by `install.script` / `install.uninstall_script`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub script_modules: Vec<String>,
     /// Explicit advisory flag indicating external HTTPS archive/binary downloads.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub network: bool,
     /// Require machine-wide (`global` / `machine`) install scope; rejected under `user` scope.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub machine: bool,
+    /// Package-private folders demanded for `chmod`/`ACL` and/or nested archive extraction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<FolderDemand>,
+}
+
+impl ManifestDemands {
+    /// Returns `true` if no capability demands are declared.
+    pub fn is_empty(&self) -> bool {
+        !self.tmp
+            && !self.services
+            && !self.scheduled_tasks
+            && self.kill_processes.is_empty()
+            && self.win_registry.is_empty()
+            && !self.env
+            && !self.file_extensions
+            && !self.desktop_shortcuts
+            && !self.menu_entries
+            && !self.script
+            && self.script_modules.is_empty()
+            && !self.network
+            && !self.machine
+            && self.folders.is_empty()
+    }
 }
 
 /// One demanded package-private folder and its granted operations.
@@ -120,13 +168,13 @@ pub struct FolderDemand {
     /// Safe relative folder path inside `root` (or `"."` for the package root itself).
     pub path: String,
     /// Permit `SetPermissions` Unix `chmod` / portable preset on owned files/dirs here.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub allow_chmod: bool,
     /// Permit `SetPermissions` Windows ACL / portable preset on owned files/dirs here.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub allow_acl: bool,
     /// Permit `ExtractArchive` directly into this folder.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub allow_extract: bool,
 }
 
@@ -140,19 +188,19 @@ pub struct VaelManifest {
     /// Package identity & metadata.
     pub package: PackageMetadata,
     /// Explicit capability demands (`tmp`, `folders`, `services`, `win_registry`, `env`, `machine`, `script`, `network`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "ManifestDemands::is_empty")]
     pub demands: ManifestDemands,
     /// Optional dependencies filtered by OS/arch.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependencies: Vec<DependencySpec>,
     /// Platform/arch targets when `package.kind == PackageKind::Meta`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<MetaTarget>,
     /// Upstream software sources when `package.kind == PackageKind::External`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<ExternalSource>,
     /// Declarative installer actions and optional constrained `vaeljs-lite` script.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "InstallSpec::is_empty")]
     pub install: InstallSpec,
 }
 
@@ -180,10 +228,10 @@ pub struct PackageMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub license: Option<String>,
     /// Authors list.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authors: Vec<String>,
     /// Search tags.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
 }
 
@@ -203,7 +251,7 @@ pub struct DependencySpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arch: Option<Vec<TargetArch>>,
     /// Whether installation can continue if omitted/optional.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub optional: bool,
 }
 
@@ -284,9 +332,6 @@ pub struct ExternalSource {
     /// Direct download URL (`https://...`, or `file://...` when allowed by policy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    /// GitHub release asset coordinates.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub github: Option<GithubReleaseRef>,
     /// Mandatory 64-hex SHA-256 digest of the downloaded artifact.
     pub sha256: String,
     /// Optional additional 64-hex BLAKE3 digest.
@@ -296,14 +341,17 @@ pub struct ExternalSource {
     #[serde(default)]
     pub format: ArchiveFormat,
     /// Number of leading directory components to strip when extracting archives.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub strip_components: u32,
     /// Optional relative path allowlist of members to extract.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<String>,
     /// Optional relative path within staging verified to exist after extraction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_bin: Option<String>,
+    /// GitHub release asset coordinates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<GithubReleaseRef>,
 }
 
 /// Explicit GitHub release download reference for external software manifests.
@@ -357,59 +405,89 @@ pub struct InstallSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bin: Option<BinEntry>,
     /// Directories to create inside safe roots.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dirs: Vec<DirSpec>,
     /// Individual files to copy into safe roots.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<FileCopySpec>,
     /// Directories to recursively copy into safe roots.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copy_dirs: Vec<DirCopySpec>,
     /// Executable binaries to publish into `SafeRoot::Bin` (`["rg", "fd"]` or `[[install.bins]]`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bins: Vec<BinEntry>,
     /// Font files to install into `SafeRoot::Fonts`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fonts: Vec<FontSpec>,
     /// Icon assets to install into `SafeRoot::Icons`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub icons: Vec<IconSpec>,
     /// Desktop shortcuts to install into `SafeRoot::Desktop`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub desktop_icons: Vec<DesktopEntrySpec>,
     /// OS menu entries to install into `SafeRoot::Menu`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub menu_entries: Vec<MenuEntrySpec>,
     /// File extensions & MIME associations to register in `SafeRoot::Mime`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_extensions: Vec<FileExtensionSpec>,
     /// Managed shell completion scripts to install into `SafeRoot::Completions`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub completions: Vec<CompletionSpec>,
     /// Manual pages to install into `SafeRoot::Man` on Unix targets.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub man_pages: Vec<ManPageSpec>,
     /// Managed environment variable entries emitted in `SafeRoot::Env` (`demands.env = true`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<EnvVarSpec>,
     /// Managed PATH entries emitted in `SafeRoot::Env` (`demands.env = true`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub add_to_path: Vec<PathEntrySpec>,
     /// Generated configuration files (with optional safe `{{key}}` templating).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub configs: Vec<ConfigFileSpec>,
     /// Nested archives to extract into `SafeRoot::Tmp` or `demands.folders` (`allow_extract`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extract_archives: Vec<ExtractArchiveSpec>,
     /// Bounded chmod / Windows ACL updates on demanded package-owned paths.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permissions: Vec<PermissionSpec>,
-    /// OS background services / scheduled tasks (`demands.services = true`).
-    #[serde(default)]
+    /// OS background services (`demands.services = true`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub services: Vec<ServiceSpec>,
+    /// OS scheduled tasks (`demands.scheduled_tasks = true` or `demands.services = true`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scheduled_tasks: Vec<ServiceSpec>,
+    /// Target process names to terminate before file replacement (`demands.kill_processes`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kill_processes: Vec<KillProcessSpec>,
     /// Windows Registry values under `demands.win_registry`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub win_registry: Vec<WinRegistrySpec>,
+}
+
+const fn default_graceful_timeout_ms() -> u64 {
+    5_000
+}
+
+/// Declarative process termination item (`demands.kill_processes`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KillProcessSpec {
+    /// Target process image name (validated via `validate_process_name`).
+    pub name: String,
+    /// Milliseconds to wait after graceful termination before optional force kill (default 5000).
+    #[serde(default = "default_graceful_timeout_ms")]
+    pub graceful_timeout_ms: u64,
+    /// Forcefully terminate if the process is still running after `graceful_timeout_ms`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub force: bool,
+    /// Optional OS filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<Vec<TargetOs>>,
+    /// Optional architecture filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<Vec<TargetArch>>,
 }
 
 /// Declarative nested archive extraction item.
@@ -425,16 +503,16 @@ pub struct ExtractArchiveSpec {
     /// Target relative subdirectory (or `"."`).
     pub dest: String,
     /// Leading directory components to strip.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub strip_components: u32,
     /// Optional explicit member allowlist.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<String>,
     /// Optional expected SHA-256 hex digest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     /// Allow overwriting existing files.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub overwrite: bool,
     /// Optional OS filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -458,11 +536,8 @@ pub struct PermissionSpec {
     /// Explicit Unix mode (`0o400..=0o777`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unix_mode: Option<u32>,
-    /// Explicit Windows ACL rules.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub windows_acl: Option<WindowsAclSpec>,
     /// Apply recursively to owned descendants.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub recursive: bool,
     /// Optional OS filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -470,6 +545,9 @@ pub struct PermissionSpec {
     /// Optional architecture filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arch: Option<Vec<TargetArch>>,
+    /// Explicit Windows ACL rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_acl: Option<WindowsAclSpec>,
 }
 
 /// Declarative Windows Registry value item.
@@ -482,10 +560,8 @@ pub struct WinRegistrySpec {
     pub subkey: String,
     /// Value name (`""` for default).
     pub name: String,
-    /// Typed value payload.
-    pub value: RegistryValueData,
     /// Allow overwriting existing value (snapshotted for rollback).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub overwrite: bool,
     /// Optional OS filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -493,6 +569,8 @@ pub struct WinRegistrySpec {
     /// Optional architecture filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arch: Option<Vec<TargetArch>>,
+    /// Typed value payload.
+    pub value: RegistryValueData,
 }
 
 /// Declarative directory creation item.
@@ -522,10 +600,10 @@ pub struct FileCopySpec {
     /// Relative destination path.
     pub dest: String,
     /// Set executable permissions on Unix.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub executable: bool,
     /// Overwrite unmanaged destination if present.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub overwrite: bool,
     /// Optional OS filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -546,7 +624,7 @@ pub struct DirCopySpec {
     /// Relative destination directory.
     pub dest: String,
     /// Overwrite unmanaged files if present.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub overwrite: bool,
     /// Optional OS filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -624,10 +702,10 @@ pub struct DesktopEntrySpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
     /// Desktop categories.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub categories: Vec<String>,
     /// Terminal flag.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub terminal: bool,
     /// Optional OS filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -652,13 +730,13 @@ pub struct MenuEntrySpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
     /// Menu categories.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub categories: Vec<String>,
     /// Terminal flag.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub terminal: bool,
     /// Associated MIME types.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mime_types: Vec<String>,
     /// Optional OS filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -779,10 +857,10 @@ pub struct ConfigFileSpec {
     /// File text content.
     pub content: String,
     /// Whether to expand safe `{{key}}` variables from installer context.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub template: bool,
     /// Whether overwriting existing config files is allowed.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub overwrite: bool,
     /// Optional OS filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -815,6 +893,8 @@ impl InstallSpec {
             && self.extract_archives.is_empty()
             && self.permissions.is_empty()
             && self.services.is_empty()
+            && self.scheduled_tasks.is_empty()
+            && self.kill_processes.is_empty()
             && self.win_registry.is_empty()
     }
 }
@@ -854,6 +934,29 @@ impl VaelManifest {
         self.validate()?;
         toml::to_string_pretty(self)
             .map_err(|e| CoreError::Manifest(format!("failed to serialize TOML manifest: {e}")))
+    }
+
+    /// Validates this manifest and serializes it to canonical YAML text.
+    pub fn to_yaml_string(&self) -> Outcome<String> {
+        self.validate()?;
+        serde_yaml_ng::to_string(self)
+            .map_err(|e| CoreError::Manifest(format!("failed to serialize YAML manifest: {e}")))
+    }
+
+    /// Validates this manifest and serializes it to pretty JSON text.
+    pub fn to_json_string(&self) -> Outcome<String> {
+        self.validate()?;
+        serde_json::to_string_pretty(self)
+            .map_err(|e| CoreError::Manifest(format!("failed to serialize JSON manifest: {e}")))
+    }
+
+    /// Validates this manifest and serializes it in the requested [`ManifestFormat`].
+    pub fn to_format_string(&self, format: ManifestFormat) -> Outcome<String> {
+        match format {
+            ManifestFormat::Toml => self.to_toml_string(),
+            ManifestFormat::Yaml => self.to_yaml_string(),
+            ManifestFormat::Json => self.to_json_string(),
+        }
     }
 
     /// Validates all fields, SemVer version, `[demands]`, kind invariants, and actions.
@@ -945,6 +1048,16 @@ impl VaelManifest {
             validate_script_path(script, "install.uninstall_script")?;
         }
 
+        if !self.demands.script_modules.is_empty()
+            && !self.demands.script
+            && self.install.script.is_none()
+            && self.install.uninstall_script.is_none()
+        {
+            return Err(CoreError::Manifest(
+                "demands.script_modules requires a script or demands.script = true".to_owned(),
+            ));
+        }
+
         let actions = compile_declarative_actions(&self.install, &Default::default())?;
         for action in &actions {
             let check_scope = if self.demands.machine {
@@ -981,6 +1094,22 @@ fn validate_demands(demands: &ManifestDemands) -> Outcome<()> {
                 f.root, f.path
             )));
         }
+    }
+    if demands.kill_processes.len() > 64 {
+        return Err(CoreError::Manifest(
+            "demands.kill_processes exceeds 64 entries".to_owned(),
+        ));
+    }
+    for proc_name in &demands.kill_processes {
+        validate_process_name(proc_name)?;
+    }
+    if demands.script_modules.len() > 64 {
+        return Err(CoreError::Manifest(
+            "demands.script_modules exceeds 64 entries".to_owned(),
+        ));
+    }
+    for spec in &demands.script_modules {
+        validate_script_module(spec)?;
     }
     for prefix in &demands.win_registry {
         validate_registry_subkey(prefix)?;

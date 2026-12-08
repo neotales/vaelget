@@ -1,7 +1,12 @@
 //! Cross-platform desktop shortcut, OS menu entry, and file-extension
 //! registration renderers with strict escaping.
 
-use vaelget_core::TargetOs;
+use std::path::PathBuf;
+use std::process::Stdio;
+
+use neotales_exec::Command;
+use vaelget_config::PlatformRoots;
+use vaelget_core::{InstallScope, SafeRoot, TargetOs};
 
 /// Parameters for rendering a cross-platform desktop shortcut or OS menu entry.
 #[derive(Clone, Copy, Debug)]
@@ -47,14 +52,48 @@ pub struct FileExtensionEntry<'a> {
     pub description: Option<&'a str>,
 }
 
+/// Resolves an executable reference (`app:<rel>`, `bin:<name>`, or `<name>`) against [`PlatformRoots`].
+pub fn resolve_launcher_exec(roots: &PlatformRoots, exec_ref: &str, target_os: TargetOs) -> String {
+    if let Some(app_rel) = exec_ref.strip_prefix("app:") {
+        return roots
+            .get(SafeRoot::App)
+            .join(app_rel)
+            .to_string_lossy()
+            .into_owned();
+    }
+    let bin_name = exec_ref.strip_prefix("bin:").unwrap_or(exec_ref);
+    let mut candidate = roots.get(SafeRoot::Bin).join(bin_name);
+    if target_os == TargetOs::Windows && !candidate.exists() {
+        let lower = bin_name.to_ascii_lowercase();
+        if !(lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat")) {
+            let exe_cand = roots.get(SafeRoot::Bin).join(format!("{bin_name}.exe"));
+            if exe_cand.exists() {
+                candidate = exe_cand;
+            }
+        }
+    }
+    candidate.to_string_lossy().into_owned()
+}
+
 /// Rendered launcher files `(relative_path, content_bytes, executable)`.
 pub fn render_launcher_files(entry: &LauncherEntry<'_>) -> Vec<(String, Vec<u8>, bool)> {
-    let slug = slugify(entry.name);
     let exec_target = entry
         .exec
         .strip_prefix("bin:")
         .or_else(|| entry.exec.strip_prefix("app:"))
         .unwrap_or(entry.exec);
+    render_launcher_files_with_exec(entry, exec_target, false)
+}
+
+/// Renders launcher files using an explicit resolved executable path.
+///
+/// When `is_desktop_shortcut` is `true`, Linux `.desktop` files are marked executable (`0o755`).
+pub fn render_launcher_files_with_exec(
+    entry: &LauncherEntry<'_>,
+    resolved_exec: &str,
+    is_desktop_shortcut: bool,
+) -> Vec<(String, Vec<u8>, bool)> {
+    let slug = slugify(entry.name);
     match entry.os {
         TargetOs::Linux | TargetOs::Any => {
             let mut out = String::new();
@@ -62,7 +101,7 @@ pub fn render_launcher_files(entry: &LauncherEntry<'_>) -> Vec<(String, Vec<u8>,
             out.push_str("Type=Application\n");
             out.push_str("Version=1.0\n");
             out.push_str(&format!("Name={}\n", entry.name));
-            out.push_str(&format!("Exec={exec_target}\n"));
+            out.push_str(&format!("Exec={}\n", quote_desktop_exec(resolved_exec)));
             if let Some(icon) = entry.icon {
                 out.push_str(&format!("Icon={icon}\n"));
             }
@@ -82,7 +121,7 @@ pub fn render_launcher_files(entry: &LauncherEntry<'_>) -> Vec<(String, Vec<u8>,
             vec![(
                 format!("{}-{slug}.desktop", entry.package_id),
                 out.into_bytes(),
-                false,
+                is_desktop_shortcut,
             )]
         }
         TargetOs::Macos => {
@@ -106,8 +145,8 @@ pub fn render_launcher_files(entry: &LauncherEntry<'_>) -> Vec<(String, Vec<u8>,
                 name = xml_escape(entry.name),
             );
             let launcher = format!(
-                "#!/bin/sh\nexec \"{}\" \"$@\"\n",
-                exec_target.replace('"', "")
+                "#!/bin/sh\nexec {} \"$@\"\n",
+                posix_single_quote(resolved_exec)
             );
             vec![
                 (
@@ -123,7 +162,7 @@ pub fn render_launcher_files(entry: &LauncherEntry<'_>) -> Vec<(String, Vec<u8>,
             ]
         }
         TargetOs::Windows => {
-            let escaped = escape_cmd_literal(exec_target);
+            let escaped = escape_cmd_literal(resolved_exec);
             let cmd = format!("@echo off\r\nstart \"\" \"{escaped}\" %*\r\n");
             vec![(
                 format!("{}-{slug}.cmd", entry.package_id),
@@ -134,17 +173,53 @@ pub fn render_launcher_files(entry: &LauncherEntry<'_>) -> Vec<(String, Vec<u8>,
     }
 }
 
+/// Renders a hidden Linux MIME handler `.desktop` entry for `RegisterFileExtension`
+/// (`<pkg>-mime-<ext>.desktop` in `SafeRoot::Menu`).
+pub fn render_mime_handler_desktop(
+    entry: &FileExtensionEntry<'_>,
+    resolved_exec: &str,
+) -> (String, Vec<u8>) {
+    let ext_no_dot = entry.extension.strip_prefix('.').unwrap_or(entry.extension);
+    let mut out = String::new();
+    out.push_str("[Desktop Entry]\n");
+    out.push_str("Type=Application\n");
+    out.push_str("Version=1.0\n");
+    out.push_str("NoDisplay=true\n");
+    out.push_str(&format!("Name={}\n", entry.app_name));
+    out.push_str(&format!("Exec={} %f\n", quote_desktop_exec(resolved_exec)));
+    if let Some(icon) = entry.icon {
+        out.push_str(&format!("Icon={icon}\n"));
+    }
+    if let Some(desc) = entry.description {
+        out.push_str(&format!("Comment={desc}\n"));
+    }
+    out.push_str(&format!("MimeType={};\n", entry.mime_type));
+    (
+        format!("{}-mime-{ext_no_dot}.desktop", entry.package_id),
+        out.into_bytes(),
+    )
+}
+
 /// Renders a cross-platform file-extension / MIME registration artifact.
 ///
 /// Returns `(relative_filename, content_bytes)`.
 pub fn render_file_extension(entry: &FileExtensionEntry<'_>) -> (String, Vec<u8>) {
-    let ext_no_dot = entry.extension.strip_prefix('.').unwrap_or(entry.extension);
-    let desc = entry.description.unwrap_or(entry.app_name);
     let exec_target = entry
         .exec
         .strip_prefix("bin:")
         .or_else(|| entry.exec.strip_prefix("app:"))
         .unwrap_or(entry.exec);
+    render_file_extension_with_scope(entry, InstallScope::User, exec_target)
+}
+
+/// Renders a cross-platform file-extension / MIME registration artifact with scope and resolved exec path.
+pub fn render_file_extension_with_scope(
+    entry: &FileExtensionEntry<'_>,
+    scope: InstallScope,
+    resolved_exec: &str,
+) -> (String, Vec<u8>) {
+    let ext_no_dot = entry.extension.strip_prefix('.').unwrap_or(entry.extension);
+    let desc = entry.description.unwrap_or(entry.app_name);
 
     match entry.os {
         TargetOs::Linux | TargetOs::Any => {
@@ -205,25 +280,104 @@ pub fn render_file_extension(entry: &FileExtensionEntry<'_>) -> (String, Vec<u8>
             )
         }
         TargetOs::Windows => {
+            let hive = match scope {
+                InstallScope::User => "HKEY_CURRENT_USER",
+                InstallScope::Global => "HKEY_LOCAL_MACHINE",
+            };
             let prog_id = format!("Vaelget.{}.{ext_no_dot}", entry.package_id);
             let reg = format!(
                 "Windows Registry Editor Version 5.00\r\n\r\n\
-                 [HKEY_CURRENT_USER\\Software\\Classes\\.{ext_no_dot}]\r\n\
+                 [{hive}\\Software\\Classes\\.{ext_no_dot}]\r\n\
                  @=\"{prog_id}\"\r\n\
                  \"Content Type\"=\"{mime_type}\"\r\n\r\n\
-                 [HKEY_CURRENT_USER\\Software\\Classes\\{prog_id}]\r\n\
+                 [{hive}\\Software\\Classes\\{prog_id}]\r\n\
                  @=\"{desc_esc}\"\r\n\r\n\
-                 [HKEY_CURRENT_USER\\Software\\Classes\\{prog_id}\\shell\\open\\command]\r\n\
+                 [{hive}\\Software\\Classes\\{prog_id}\\shell\\open\\command]\r\n\
                  @=\"\\\"{exec_esc}\\\" \\\"%1\\\"\"\r\n",
                 mime_type = escape_reg_string(entry.mime_type),
                 desc_esc = escape_reg_string(desc),
-                exec_esc = escape_reg_string(exec_target),
+                exec_esc = escape_reg_string(resolved_exec),
             );
             (
                 format!("{}-{ext_no_dot}.reg", entry.package_id),
                 reg.into_bytes(),
             )
         }
+    }
+}
+
+/// Creates a native Windows `.lnk` shortcut via `WScript.Shell` on live Windows.
+///
+/// Returns `Some(lnk_path)` if created on live Windows, or `None` otherwise.
+pub fn create_windows_lnk_shortcut(
+    dest_dir: &std::path::Path,
+    package_id: &str,
+    name: &str,
+    resolved_exec: &str,
+    icon: Option<&str>,
+    comment: Option<&str>,
+    sandboxed: bool,
+) -> Option<PathBuf> {
+    if sandboxed || !cfg!(windows) {
+        return None;
+    }
+    let slug = slugify(name);
+    let lnk_path = dest_dir.join(format!("{package_id}-{slug}.lnk"));
+    let esc_ps = |s: &str| s.replace('\'', "''");
+    let mut ps = format!(
+        "$ws = New-Object -ComObject WScript.Shell; \
+         $s = $ws.CreateShortcut('{}'); \
+         $s.TargetPath = '{}';",
+        esc_ps(&lnk_path.to_string_lossy()),
+        esc_ps(resolved_exec),
+    );
+    if let Some(desc) = comment {
+        ps.push_str(&format!(" $s.Description = '{}';", esc_ps(desc)));
+    }
+    if let Some(ic) = icon {
+        ps.push_str(&format!(" $s.IconLocation = '{}';", esc_ps(ic)));
+    }
+    ps.push_str(" $s.Save()");
+    let ok = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if ok && lnk_path.is_file() {
+        Some(lnk_path)
+    } else {
+        None
+    }
+}
+
+/// Registers a `.app` bundle or app artifact with macOS Launch Services (`lsregister`) on live macOS.
+pub fn register_macos_launch_services(path: &std::path::Path, sandboxed: bool) -> bool {
+    if sandboxed || !cfg!(target_os = "macos") {
+        return false;
+    }
+    const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+    Command::new(LSREGISTER)
+        .args(["-f"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn quote_desktop_exec(exec: &str) -> String {
+    if exec.chars().any(char::is_whitespace) {
+        let escaped = exec
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('$', "\\$")
+            .replace('`', "\\`");
+        format!("\"{escaped}\"")
+    } else {
+        exec.to_owned()
     }
 }
 
@@ -259,4 +413,8 @@ fn xml_escape(input: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+fn posix_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
 }

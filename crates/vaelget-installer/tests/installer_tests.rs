@@ -7,12 +7,13 @@ use std::fs;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use tempfile::tempdir;
-use vaelget_config::{PlatformEnvBases, PlatformRoots};
+use vaelget_config::{FeatureFlags, PlatformEnvBases, PlatformRoots};
 use vaelget_core::{
     InstallJournal, InstallScope, MemoryJournal, PackageId, SafeRoot, TargetArch, TargetOs,
     TargetTriple, sha256_hex,
 };
 use vaelget_installer::download::fetch_and_extract_external;
+use vaelget_installer::process_kill::kill_matching_processes;
 use vaelget_installer::{
     BinaryInstall, InstallOptions, PackageSource, PrepareOptions, activate_version, execute_plan,
     install_binary, install_binary_side_by_side, install_package, install_side_by_side,
@@ -50,12 +51,18 @@ fn installs_verifies_and_cleanly_uninstalls_all_artifact_types() {
     .unwrap();
     let mut store = StateStore::open(&db_path).unwrap();
 
+    let all_demands = ManifestDemands {
+        desktop_shortcuts: true,
+        menu_entries: true,
+        file_extensions: true,
+        ..Default::default()
+    };
     let plan = InstallPlan {
         package_id: pkg_id.clone(),
         version: "0.1.0".into(),
         target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
         scope: InstallScope::User,
-        demands: ManifestDemands::default(),
+        demands: all_demands.clone(),
         actions: vec![
             InstallAction::CreateDir {
                 root: SafeRoot::Data,
@@ -115,7 +122,8 @@ fn installs_verifies_and_cleanly_uninstalls_all_artifact_types() {
             manifest_sha256: "0".repeat(64),
             force_overwrite: false,
             sandboxed: true,
-            demands: ManifestDemands::default(),
+            demands: all_demands,
+            features: FeatureFlags::default(),
         },
     )
     .unwrap();
@@ -298,6 +306,7 @@ fn nested_archive_tmp_chaining_permissions_services_and_registry_reverse_cleanly
             force_overwrite: false,
             sandboxed: true,
             demands: demands.clone(),
+            features: FeatureFlags::default(),
         },
     )
     .unwrap();
@@ -418,6 +427,7 @@ fn nested_archive_tmp_chaining_permissions_services_and_registry_reverse_cleanly
             force_overwrite: false,
             sandboxed: true,
             demands,
+            features: FeatureFlags::default(),
         },
     )
     .unwrap();
@@ -514,6 +524,7 @@ fn rollback_restores_overwritten_files_instead_of_deleting_them() {
                 force_overwrite: false,
                 sandboxed: true,
                 demands: ManifestDemands::default(),
+                features: FeatureFlags::default(),
             },
         )
         .is_err()
@@ -1006,6 +1017,7 @@ fn installs_completions_man_env_extended_schedulers_and_machine_scope() {
                 force_overwrite: false,
                 sandboxed: true,
                 demands: demands.clone(),
+                features: FeatureFlags::default(),
             },
         )
         .is_err()
@@ -1034,6 +1046,7 @@ fn installs_completions_man_env_extended_schedulers_and_machine_scope() {
             force_overwrite: false,
             sandboxed: true,
             demands: demands.clone(),
+            features: FeatureFlags::default(),
         },
     )
     .unwrap();
@@ -1140,4 +1153,249 @@ fn installs_completions_man_env_extended_schedulers_and_machine_scope() {
     )
     .unwrap();
     assert_eq!(sbs_rep.version.bins, vec!["hello"]);
+}
+
+#[test]
+fn desktop_shortcut_executable_scheduled_task_mime_handler_and_process_kill() {
+    let tmp = tempdir().unwrap();
+    let staging = tmp.path().join("staging");
+    let sandbox = tmp.path().join("sandbox");
+    fs::create_dir_all(staging.join("bin")).unwrap();
+    fs::write(staging.join("bin/demoapp"), b"#!/bin/sh\necho demo\n").unwrap();
+
+    let pkg_id = PackageId::new("desktop-demo").unwrap();
+    let linux_roots = PlatformRoots::resolve(
+        InstallScope::User,
+        TargetOs::Linux,
+        &PlatformEnvBases::default(),
+        &pkg_id,
+        Some(&sandbox),
+    )
+    .unwrap();
+
+    let demands = ManifestDemands {
+        scheduled_tasks: true,
+        kill_processes: vec!["demoapp".into()],
+        file_extensions: true,
+        desktop_shortcuts: true,
+        menu_entries: true,
+        ..Default::default()
+    };
+    let plan = InstallPlan {
+        package_id: pkg_id.clone(),
+        version: "1.0.0".into(),
+        target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
+        scope: InstallScope::User,
+        demands: demands.clone(),
+        actions: vec![
+            InstallAction::KillProcess {
+                name: "demoapp".into(),
+                graceful_timeout_ms: 500,
+                force: false,
+            },
+            InstallAction::InstallBin {
+                src: "bin/demoapp".into(),
+                name: None,
+            },
+            InstallAction::InstallDesktopIcon {
+                name: "Demo App".into(),
+                exec: "bin:demoapp".into(),
+                icon: None,
+                comment: Some("Launch Demo".into()),
+                categories: vec!["Utility".into()],
+                terminal: false,
+            },
+            InstallAction::RegisterFileExtension {
+                extension: ".vdemo".into(),
+                mime_type: "application/x-vdemo".into(),
+                app_name: "Demo App".into(),
+                exec: "bin:demoapp".into(),
+                icon: None,
+                description: Some("Demo Document".into()),
+            },
+            InstallAction::InstallScheduledTask(ServiceSpec {
+                name: "nightly".into(),
+                description: "Nightly Task".into(),
+                exec: "bin:demoapp".into(),
+                args: vec![],
+                working_dir: None,
+                env: BTreeMap::new(),
+                trigger: ServiceTrigger::Daily {
+                    hour: 2,
+                    minute: 30,
+                },
+                enable: true,
+                start_now: false,
+                os: None,
+                arch: None,
+            }),
+        ],
+    };
+
+    let mut store = MemoryJournal::new();
+    execute_plan(
+        &plan,
+        &staging,
+        &linux_roots,
+        &mut store,
+        &InstallOptions {
+            scope: InstallScope::User,
+            target_os: TargetOs::Linux,
+            package_kind: "package".into(),
+            source_label: "test".into(),
+            manifest_sha256: "5".repeat(64),
+            force_overwrite: false,
+            sandboxed: true,
+            demands: demands.clone(),
+            features: FeatureFlags::default(),
+        },
+    )
+    .unwrap();
+
+    let desktop_path = linux_roots
+        .get(SafeRoot::Desktop)
+        .join("desktop-demo-demo-app.desktop");
+    let desktop_text = fs::read_to_string(&desktop_path).unwrap();
+    let expected_exec = linux_roots.get(SafeRoot::Bin).join("demoapp");
+    assert!(
+        desktop_text.contains(expected_exec.to_string_lossy().as_ref()),
+        "desktop Exec should resolve to installed SafeRoot::Bin path"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(
+            fs::metadata(&desktop_path).unwrap().permissions().mode() & 0o111,
+            0,
+            "Linux desktop shortcut .desktop file must be executable"
+        );
+    }
+
+    assert!(
+        linux_roots
+            .get(SafeRoot::Mime)
+            .join("desktop-demo-vdemo.xml")
+            .is_file()
+    );
+    let handler_path = linux_roots
+        .get(SafeRoot::Menu)
+        .join("desktop-demo-mime-vdemo.desktop");
+    assert!(handler_path.is_file());
+    assert!(
+        fs::read_to_string(&handler_path)
+            .unwrap()
+            .contains("NoDisplay=true")
+    );
+    assert!(
+        linux_roots
+            .get(SafeRoot::Services)
+            .join("vaelget-desktop-demo-nightly.timer")
+            .is_file()
+    );
+
+    assert!(
+        verify_package(&pkg_id, InstallScope::User, &store)
+            .unwrap()
+            .is_ok()
+    );
+
+    // Live Linux process kill test against an isolated dummy child binary.
+    #[cfg(target_os = "linux")]
+    if let Some(sleep_bin) = ["/usr/bin/sleep", "/bin/sleep"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).is_file())
+    {
+        let proc_copy = tmp.path().join("vgkilltest");
+        fs::copy(sleep_bin, &proc_copy).unwrap();
+        let mut child = std::process::Command::new(&proc_copy)
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let kill_rec =
+            kill_matching_processes("vgkilltest", 2000, true, TargetOs::Linux, false).unwrap();
+        let _ = child.wait();
+        assert!(kill_rec.executed);
+        assert!(kill_rec.matched_pids.contains(&pid));
+        assert!(kill_rec.terminated_pids.contains(&pid));
+    }
+
+    uninstall_package(&pkg_id, InstallScope::User, &mut store).unwrap();
+    assert!(!handler_path.exists());
+    assert!(!desktop_path.exists());
+
+    // macOS launcher uses POSIX single-quoting (neutralizes $, backticks, and single quotes).
+    let mac_files = vaelget_installer::desktop::render_launcher_files_with_exec(
+        &vaelget_installer::desktop::LauncherEntry {
+            os: TargetOs::Macos,
+            package_id: "mac-app",
+            name: "Mac App",
+            exec: "app",
+            icon: None,
+            comment: None,
+            categories: &[],
+            terminal: false,
+            mime_types: &[],
+        },
+        "/tmp/dir with $HOME `id` and 'quote'/app",
+        false,
+    );
+    let launcher_script = std::str::from_utf8(&mac_files[1].1).unwrap();
+    assert!(
+        launcher_script.contains("exec '/tmp/dir with $HOME `id` and '\\''quote'\\''/app' \"$@\"")
+    );
+
+    // External download host allowlist enforces allowed hosts & rejects embedded credentials.
+    let hosts = vec!["github.com".to_owned()];
+    assert!(
+        vaelget_installer::download::validate_https_host(
+            "https://objects.github.com/file.tar.gz",
+            &hosts
+        )
+        .is_ok()
+    );
+    assert!(
+        vaelget_installer::download::validate_https_host(
+            "https://evil.example.com/file.tar.gz",
+            &hosts
+        )
+        .is_err()
+    );
+    assert!(
+        vaelget_installer::download::validate_https_host(
+            "https://user:pass@github.com/file.tar.gz",
+            &hosts
+        )
+        .is_err()
+    );
+
+    // Unix hardlink guard refuses set_permissions on files with nlink > 1.
+    #[cfg(unix)]
+    {
+        let hl_dir = tmp.path().join("hardlink-perm");
+        fs::create_dir_all(&hl_dir).unwrap();
+        let file_a = hl_dir.join("a.txt");
+        let file_b = hl_dir.join("b.txt");
+        fs::write(&file_a, b"secret").unwrap();
+        fs::hard_link(&file_a, &file_b).unwrap();
+        let mut owned = std::collections::BTreeSet::new();
+        owned.insert(hl_dir.clone());
+        owned.insert(file_a.clone());
+        assert!(
+            vaelget_installer::permissions::apply_permissions(
+                &vaelget_installer::permissions::PermissionRequest {
+                    root: SafeRoot::Data,
+                    root_dir: &hl_dir,
+                    rel_path: "a.txt",
+                    preset: Some(vaelget_manifest::PermissionPreset::Private),
+                    unix_mode: None,
+                    windows_acl: None,
+                    recursive: false,
+                },
+                &owned,
+            )
+            .is_err()
+        );
+    }
 }

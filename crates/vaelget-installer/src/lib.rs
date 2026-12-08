@@ -7,10 +7,12 @@ pub mod desktop;
 pub mod download;
 pub mod permissions;
 pub mod pipeline;
+pub mod process_kill;
 pub mod registry;
 pub mod safety;
 pub mod service;
 pub mod side_by_side;
+pub mod xdg;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -18,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
-use vaelget_config::PlatformRoots;
+use vaelget_config::{FeatureFlags, PlatformRoots};
 use vaelget_core::{
     Checksum, CoreError, InstallScope, Outcome, PackageId, SafeRoot, SourceRef, TargetOs,
     validate_env_key, validate_extension, validate_filename, validate_relative_path,
@@ -27,11 +29,15 @@ pub use vaelget_core::{
     InstallJournal, InstalledArtifact, InstalledPackage, InstalledVersion, MemoryJournal,
     now_epoch_string,
 };
-use vaelget_manifest::{InstallAction, InstallPlan, ManifestDemands, validate_action_with_demands};
+use vaelget_manifest::{
+    InstallAction, InstallPlan, ManifestDemands, RegistryHive, RegistryValueData,
+    validate_action_with_demands,
+};
 
 pub use crate::pipeline::{
-    BinaryInstall, CompiledPackage, PackageSource, PrepareOptions, compile_actions, install_binary,
-    install_package, plan_package, prepare_binary, prepare_package,
+    BinaryInstall, CompiledPackage, PackageSource, PrepareOptions, compile_actions,
+    compile_actions_with_capabilities, inspect_source_manifest, install_binary, install_package,
+    plan_package, prepare_binary, prepare_package,
 };
 pub use crate::side_by_side::{
     SideBySideInstallReport, activate_version, commit_compiled_side_by_side,
@@ -43,11 +49,14 @@ use crate::archive::{
     extract_archive_file,
 };
 use crate::desktop::{
-    FileExtensionEntry, LauncherEntry, render_file_extension, render_launcher_files,
+    FileExtensionEntry, LauncherEntry, create_windows_lnk_shortcut, register_macos_launch_services,
+    render_file_extension_with_scope, render_launcher_files_with_exec, render_mime_handler_desktop,
+    resolve_launcher_exec,
 };
 use crate::permissions::{
     PermissionRequest, PermissionSnapshot, apply_permissions, restore_permission_snapshot,
 };
+use crate::process_kill::kill_matching_processes;
 use crate::registry::{
     RegKeyRecord, RegValueRecord, apply_registry_value, revert_registry_key, revert_registry_value,
 };
@@ -57,7 +66,11 @@ use crate::safety::{
     verify_no_symlinks_path,
 };
 use crate::service::{
-    ServiceInstallRequest, ServiceUnitRecord, deactivate_service, install_service,
+    ServiceInstallRequest, ServiceMode, ServiceUnitRecord, deactivate_service, install_service,
+};
+use crate::xdg::{
+    XdgRefreshRecord, mark_desktop_shortcut_trusted, refresh_desktop_database, refresh_font_cache,
+    refresh_icon_cache, refresh_mime_database, register_xdg_mime_default, replay_xdg_refresh,
 };
 
 /// Options controlling package installation.
@@ -79,6 +92,8 @@ pub struct InstallOptions {
     pub sandboxed: bool,
     /// Explicit `[demands]` capability policy enforced during execution.
     pub demands: ManifestDemands,
+    /// Feature enablement toggles (`config.features` / CLI flags).
+    pub features: FeatureFlags,
 }
 
 /// Summary returned after an install transaction commits.
@@ -504,14 +519,32 @@ fn apply_actions(
                         validate_filename(base)?
                     }
                 };
+                let fonts_root = roots.get(SafeRoot::Fonts);
                 let abs_dest = resolve_contained_file(
-                    roots.get(SafeRoot::Fonts),
+                    fonts_root,
                     Path::new(&font_name),
                     &mut journal.created_dirs,
                 )?;
                 let (sha, backup) =
                     atomic_write_bytes(&abs_dest, &bytes, false, opts.force_overwrite)?;
                 journal.record_file("font", abs_dest, sha, "{}", backup);
+                if refresh_font_cache(
+                    fonts_root,
+                    opts.target_os,
+                    opts.sandboxed,
+                    opts.features.xdg_integration,
+                ) {
+                    let meta = serde_json::to_string(&XdgRefreshRecord {
+                        kind: "fonts".to_owned(),
+                        path: fonts_root.to_string_lossy().into_owned(),
+                    })
+                    .map_err(|e| CoreError::Installer(e.to_string()))?;
+                    journal.record_meta_artifact(
+                        "xdg_refresh",
+                        fonts_root.to_string_lossy().into_owned(),
+                        meta,
+                    );
+                }
             }
             InstallAction::InstallIcon { src, name, size } => {
                 let bytes = read_source_file(staging_dir, tmp_dir, src)?;
@@ -520,14 +553,28 @@ fn apply_actions(
                     Some(sz) => PathBuf::from(validate_filename(sz)?).join(icon_name),
                     None => PathBuf::from(icon_name),
                 };
-                let abs_dest = resolve_contained_file(
-                    roots.get(SafeRoot::Icons),
-                    &rel,
-                    &mut journal.created_dirs,
-                )?;
+                let icons_root = roots.get(SafeRoot::Icons);
+                let abs_dest = resolve_contained_file(icons_root, &rel, &mut journal.created_dirs)?;
                 let (sha, backup) =
                     atomic_write_bytes(&abs_dest, &bytes, false, opts.force_overwrite)?;
                 journal.record_file("icon", abs_dest, sha, "{}", backup);
+                if refresh_icon_cache(
+                    icons_root,
+                    opts.target_os,
+                    opts.sandboxed,
+                    opts.features.xdg_integration,
+                ) {
+                    let meta = serde_json::to_string(&XdgRefreshRecord {
+                        kind: "icons".to_owned(),
+                        path: icons_root.to_string_lossy().into_owned(),
+                    })
+                    .map_err(|e| CoreError::Installer(e.to_string()))?;
+                    journal.record_meta_artifact(
+                        "xdg_refresh",
+                        icons_root.to_string_lossy().into_owned(),
+                        meta,
+                    );
+                }
             }
             InstallAction::InstallDesktopIcon {
                 name,
@@ -537,27 +584,66 @@ fn apply_actions(
                 categories,
                 terminal,
             } => {
-                let files = render_launcher_files(&LauncherEntry {
-                    os: opts.target_os,
-                    package_id: plan.package_id.as_str(),
-                    name,
-                    exec,
-                    icon: icon.as_deref(),
-                    comment: comment.as_deref(),
-                    categories,
-                    terminal: *terminal,
-                    mime_types: &[],
-                });
+                if !opts.features.desktop_shortcuts {
+                    return Err(CoreError::Installer(
+                        "desktop shortcut installation is disabled by configuration/CLI flag"
+                            .to_owned(),
+                    ));
+                }
+                let resolved_exec = resolve_launcher_exec(roots, exec, opts.target_os);
+                let files = render_launcher_files_with_exec(
+                    &LauncherEntry {
+                        os: opts.target_os,
+                        package_id: plan.package_id.as_str(),
+                        name,
+                        exec,
+                        icon: icon.as_deref(),
+                        comment: comment.as_deref(),
+                        categories,
+                        terminal: *terminal,
+                        mime_types: &[],
+                    },
+                    &resolved_exec,
+                    true,
+                );
+                let desktop_root = roots.get(SafeRoot::Desktop);
                 for (rel_name, body, executable) in files {
                     let rel = validate_relative_path(&rel_name)?;
-                    let abs_dest = resolve_contained_file(
-                        roots.get(SafeRoot::Desktop),
-                        &rel,
-                        &mut journal.created_dirs,
-                    )?;
+                    let abs_dest =
+                        resolve_contained_file(desktop_root, &rel, &mut journal.created_dirs)?;
                     let (sha, backup) =
                         atomic_write_bytes(&abs_dest, &body, executable, opts.force_overwrite)?;
+                    if abs_dest
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("desktop"))
+                    {
+                        let _ = mark_desktop_shortcut_trusted(
+                            &abs_dest,
+                            opts.target_os,
+                            opts.sandboxed,
+                            opts.features.xdg_integration,
+                        );
+                    }
+                    if opts.target_os == TargetOs::Macos {
+                        let _ = register_macos_launch_services(&abs_dest, opts.sandboxed);
+                    }
                     journal.record_file("desktop", abs_dest, sha, "{}", backup);
+                }
+                if opts.target_os == TargetOs::Windows
+                    && let Some(lnk_path) = create_windows_lnk_shortcut(
+                        desktop_root,
+                        plan.package_id.as_str(),
+                        name,
+                        &resolved_exec,
+                        icon.as_deref(),
+                        comment.as_deref(),
+                        opts.sandboxed,
+                    )
+                    && let Ok(lnk_bytes) = fs::read(&lnk_path)
+                {
+                    let sha = vaelget_core::sha256_hex(&lnk_bytes);
+                    journal.record_file("desktop", lnk_path, sha, r#"{"format":"lnk"}"#, None);
                 }
             }
             InstallAction::InstallMenuEntry {
@@ -569,27 +655,71 @@ fn apply_actions(
                 terminal,
                 mime_types,
             } => {
-                let files = render_launcher_files(&LauncherEntry {
-                    os: opts.target_os,
-                    package_id: plan.package_id.as_str(),
-                    name,
-                    exec,
-                    icon: icon.as_deref(),
-                    comment: comment.as_deref(),
-                    categories,
-                    terminal: *terminal,
-                    mime_types,
-                });
+                if !opts.features.menu_entries {
+                    return Err(CoreError::Installer(
+                        "OS menu entry installation is disabled by configuration/CLI flag"
+                            .to_owned(),
+                    ));
+                }
+                let resolved_exec = resolve_launcher_exec(roots, exec, opts.target_os);
+                let files = render_launcher_files_with_exec(
+                    &LauncherEntry {
+                        os: opts.target_os,
+                        package_id: plan.package_id.as_str(),
+                        name,
+                        exec,
+                        icon: icon.as_deref(),
+                        comment: comment.as_deref(),
+                        categories,
+                        terminal: *terminal,
+                        mime_types,
+                    },
+                    &resolved_exec,
+                    false,
+                );
+                let menu_root = roots.get(SafeRoot::Menu);
                 for (rel_name, body, executable) in files {
                     let rel = validate_relative_path(&rel_name)?;
-                    let abs_dest = resolve_contained_file(
-                        roots.get(SafeRoot::Menu),
-                        &rel,
-                        &mut journal.created_dirs,
-                    )?;
+                    let abs_dest =
+                        resolve_contained_file(menu_root, &rel, &mut journal.created_dirs)?;
                     let (sha, backup) =
                         atomic_write_bytes(&abs_dest, &body, executable, opts.force_overwrite)?;
+                    if opts.target_os == TargetOs::Macos {
+                        let _ = register_macos_launch_services(&abs_dest, opts.sandboxed);
+                    }
                     journal.record_file("menu", abs_dest, sha, "{}", backup);
+                }
+                if opts.target_os == TargetOs::Windows
+                    && let Some(lnk_path) = create_windows_lnk_shortcut(
+                        menu_root,
+                        plan.package_id.as_str(),
+                        name,
+                        &resolved_exec,
+                        icon.as_deref(),
+                        comment.as_deref(),
+                        opts.sandboxed,
+                    )
+                    && let Ok(lnk_bytes) = fs::read(&lnk_path)
+                {
+                    let sha = vaelget_core::sha256_hex(&lnk_bytes);
+                    journal.record_file("menu", lnk_path, sha, r#"{"format":"lnk"}"#, None);
+                }
+                if refresh_desktop_database(
+                    menu_root,
+                    opts.target_os,
+                    opts.sandboxed,
+                    opts.features.xdg_integration,
+                ) {
+                    let meta = serde_json::to_string(&XdgRefreshRecord {
+                        kind: "desktop_db".to_owned(),
+                        path: menu_root.to_string_lossy().into_owned(),
+                    })
+                    .map_err(|e| CoreError::Installer(e.to_string()))?;
+                    journal.record_meta_artifact(
+                        "xdg_refresh",
+                        menu_root.to_string_lossy().into_owned(),
+                        meta,
+                    );
                 }
             }
             InstallAction::RegisterFileExtension {
@@ -600,8 +730,15 @@ fn apply_actions(
                 icon,
                 description,
             } => {
+                if !opts.features.register_file_extensions {
+                    return Err(CoreError::Installer(
+                        "file extension registration is disabled by configuration/CLI flag"
+                            .to_owned(),
+                    ));
+                }
                 let norm_ext = validate_extension(extension)?;
-                let (rel_name, body) = render_file_extension(&FileExtensionEntry {
+                let resolved_exec = resolve_launcher_exec(roots, exec, opts.target_os);
+                let ext_entry = FileExtensionEntry {
                     os: opts.target_os,
                     package_id: plan.package_id.as_str(),
                     extension: &norm_ext,
@@ -610,13 +747,12 @@ fn apply_actions(
                     exec,
                     icon: icon.as_deref(),
                     description: description.as_deref(),
-                });
+                };
+                let (rel_name, body) =
+                    render_file_extension_with_scope(&ext_entry, opts.scope, &resolved_exec);
                 let rel = validate_relative_path(&rel_name)?;
-                let abs_dest = resolve_contained_file(
-                    roots.get(SafeRoot::Mime),
-                    &rel,
-                    &mut journal.created_dirs,
-                )?;
+                let mime_root = roots.get(SafeRoot::Mime);
+                let abs_dest = resolve_contained_file(mime_root, &rel, &mut journal.created_dirs)?;
                 let (sha, backup) =
                     atomic_write_bytes(&abs_dest, &body, false, opts.force_overwrite)?;
                 let meta = serde_json::json!({
@@ -625,6 +761,129 @@ fn apply_actions(
                 })
                 .to_string();
                 journal.record_file("mime", abs_dest, sha, &meta, backup);
+
+                if matches!(opts.target_os, TargetOs::Linux | TargetOs::Any) {
+                    let (handler_rel, handler_body) =
+                        render_mime_handler_desktop(&ext_entry, &resolved_exec);
+                    let menu_root = roots.get(SafeRoot::Menu);
+                    let handler_path = resolve_contained_file(
+                        menu_root,
+                        Path::new(&handler_rel),
+                        &mut journal.created_dirs,
+                    )?;
+                    let (h_sha, h_backup) = atomic_write_bytes(
+                        &handler_path,
+                        &handler_body,
+                        false,
+                        opts.force_overwrite,
+                    )?;
+                    journal.record_file("menu", handler_path, h_sha, &meta, h_backup);
+
+                    if refresh_mime_database(
+                        mime_root,
+                        opts.target_os,
+                        opts.sandboxed,
+                        opts.features.xdg_integration,
+                    ) {
+                        let x_meta = serde_json::to_string(&XdgRefreshRecord {
+                            kind: "mime_db".to_owned(),
+                            path: mime_root.to_string_lossy().into_owned(),
+                        })
+                        .map_err(|e| CoreError::Installer(e.to_string()))?;
+                        journal.record_meta_artifact(
+                            "xdg_refresh",
+                            mime_root.to_string_lossy().into_owned(),
+                            x_meta,
+                        );
+                    }
+                    if refresh_desktop_database(
+                        menu_root,
+                        opts.target_os,
+                        opts.sandboxed,
+                        opts.features.xdg_integration,
+                    ) {
+                        let d_meta = serde_json::to_string(&XdgRefreshRecord {
+                            kind: "desktop_db".to_owned(),
+                            path: menu_root.to_string_lossy().into_owned(),
+                        })
+                        .map_err(|e| CoreError::Installer(e.to_string()))?;
+                        journal.record_meta_artifact(
+                            "xdg_refresh",
+                            menu_root.to_string_lossy().into_owned(),
+                            d_meta,
+                        );
+                    }
+                    let _ = register_xdg_mime_default(
+                        &handler_rel,
+                        mime_type,
+                        opts.target_os,
+                        opts.sandboxed,
+                        opts.features.xdg_integration,
+                    );
+                } else if cfg!(windows) && !opts.sandboxed && opts.target_os == TargetOs::Windows {
+                    let ext_no_dot = norm_ext.strip_prefix('.').unwrap_or(&norm_ext);
+                    let hive = match opts.scope {
+                        InstallScope::User => RegistryHive::Hkcu,
+                        InstallScope::Global => RegistryHive::Hklm,
+                    };
+                    let prog_id = format!("Vaelget.{}.{ext_no_dot}", plan.package_id.as_str());
+                    let desc = description.as_deref().unwrap_or(app_name);
+                    let reg_dir = roots.get(SafeRoot::Registry);
+                    let reg_writes = [
+                        (
+                            format!(r"Software\Classes\.{ext_no_dot}"),
+                            String::new(),
+                            RegistryValueData::String(prog_id.clone()),
+                        ),
+                        (
+                            format!(r"Software\Classes\.{ext_no_dot}"),
+                            "Content Type".to_owned(),
+                            RegistryValueData::String(mime_type.clone()),
+                        ),
+                        (
+                            format!(r"Software\Classes\{prog_id}"),
+                            String::new(),
+                            RegistryValueData::String(desc.to_owned()),
+                        ),
+                        (
+                            format!(r"Software\Classes\{prog_id}\shell\open\command"),
+                            String::new(),
+                            RegistryValueData::String(format!("\"{}\" \"%1\"", resolved_exec)),
+                        ),
+                    ];
+                    for (subkey, val_name, val_data) in reg_writes {
+                        let applied = apply_registry_value(
+                            hive,
+                            &subkey,
+                            &val_name,
+                            &val_data,
+                            opts.force_overwrite,
+                            reg_dir,
+                            true,
+                        )?;
+                        for k in applied.created_keys {
+                            let k_meta = serde_json::to_string(&k)
+                                .map_err(|e| CoreError::Installer(e.to_string()))?;
+                            journal.record_meta_artifact(
+                                "reg_key",
+                                format!("{}\\{}", k.hive.as_str(), k.subkey),
+                                k_meta,
+                            );
+                        }
+                        let v_meta = serde_json::to_string(&applied.value_record)
+                            .map_err(|e| CoreError::Installer(e.to_string()))?;
+                        journal.record_meta_artifact(
+                            "reg_value",
+                            format!(
+                                "{}\\{}\\{}",
+                                applied.value_record.hive.as_str(),
+                                applied.value_record.subkey,
+                                applied.value_record.name
+                            ),
+                            v_meta,
+                        );
+                    }
+                }
             }
             InstallAction::ExtractArchive {
                 src,
@@ -718,12 +977,18 @@ fn apply_actions(
                 }
             }
             InstallAction::InstallService(spec) => {
+                if !opts.features.install_services {
+                    return Err(CoreError::Installer(
+                        "OS service installation is disabled by configuration/CLI flag".to_owned(),
+                    ));
+                }
                 let rendered = install_service(
                     &ServiceInstallRequest {
                         package_id: plan.package_id.as_str(),
                         spec,
                         target_os: opts.target_os,
                         scope: opts.scope,
+                        mode: ServiceMode::Service,
                         roots,
                         sandboxed: opts.sandboxed,
                         force_overwrite: opts.force_overwrite,
@@ -740,6 +1005,58 @@ fn apply_actions(
                     rendered.unit_record.unit_id,
                     unit_meta,
                 );
+            }
+            InstallAction::InstallScheduledTask(spec) => {
+                if !opts.features.install_scheduled_tasks {
+                    return Err(CoreError::Installer(
+                        "scheduled task installation is disabled by configuration/CLI flag"
+                            .to_owned(),
+                    ));
+                }
+                let rendered = install_service(
+                    &ServiceInstallRequest {
+                        package_id: plan.package_id.as_str(),
+                        spec,
+                        target_os: opts.target_os,
+                        scope: opts.scope,
+                        mode: ServiceMode::ScheduledTask,
+                        roots,
+                        sandboxed: opts.sandboxed,
+                        force_overwrite: opts.force_overwrite,
+                    },
+                    &mut journal.created_dirs,
+                )?;
+                for (abs_path, sha, backup) in rendered.files {
+                    journal.record_file("service_file", abs_path, sha, "{}", backup);
+                }
+                let unit_meta = serde_json::to_string(&rendered.unit_record)
+                    .map_err(|e| CoreError::Installer(e.to_string()))?;
+                journal.record_meta_artifact(
+                    "service_unit",
+                    rendered.unit_record.unit_id,
+                    unit_meta,
+                );
+            }
+            InstallAction::KillProcess {
+                name,
+                graceful_timeout_ms,
+                force,
+            } => {
+                if !opts.features.kill_processes {
+                    return Err(CoreError::Installer(
+                        "process termination is disabled by configuration/CLI flag".to_owned(),
+                    ));
+                }
+                let record = kill_matching_processes(
+                    name,
+                    *graceful_timeout_ms,
+                    *force,
+                    opts.target_os,
+                    opts.sandboxed,
+                )?;
+                let meta = serde_json::to_string(&record)
+                    .map_err(|e| CoreError::Installer(e.to_string()))?;
+                journal.record_meta_artifact("process_kill", record.name, meta);
             }
             InstallAction::SetRegistryValue {
                 hive,
@@ -969,7 +1286,13 @@ pub fn verify_package<J: InstallJournal>(
     for art in artifacts {
         if matches!(
             art.kind.as_str(),
-            "dir" | "perm" | "service_unit" | "reg_key" | "reg_value"
+            "dir"
+                | "perm"
+                | "service_unit"
+                | "reg_key"
+                | "reg_value"
+                | "process_kill"
+                | "xdg_refresh"
         ) {
             continue;
         }
@@ -1019,6 +1342,13 @@ pub fn uninstall_package<J: InstallJournal>(
 
 pub(crate) fn revert_artifact(art: &InstalledArtifact) -> Outcome<bool> {
     match art.kind.as_str() {
+        "process_kill" => Ok(true),
+        "xdg_refresh" => {
+            let rec: XdgRefreshRecord = serde_json::from_str(&art.metadata_json)
+                .map_err(|e| CoreError::Installer(format!("invalid xdg_refresh metadata: {e}")))?;
+            replay_xdg_refresh(&rec);
+            Ok(true)
+        }
         "service_unit" => {
             let rec: ServiceUnitRecord = serde_json::from_str(&art.metadata_json)
                 .map_err(|e| CoreError::Installer(format!("invalid service_unit metadata: {e}")))?;

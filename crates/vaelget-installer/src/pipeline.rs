@@ -6,13 +6,13 @@
 //! such as `vaelhearth` without `vget`, SQLite, or registry crates.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use tempfile::tempdir;
-use vaelget_config::PlatformRoots;
+use vaelget_config::{FeatureFlags, PlatformRoots};
 use vaelget_core::{
     Checksum, CoreError, InstallJournal, InstallScope, Outcome, PackageId, TargetTriple,
     sha256_hex, validate_filename, validate_relative_path,
@@ -23,9 +23,11 @@ use vaelget_manifest::{
     validate_action_with_demands,
 };
 #[cfg(feature = "script")]
-use vaelget_script::{ScriptContext, ScriptOptions, run_install_script_with_demands};
+use vaelget_script::{
+    ScriptCapabilities, ScriptContext, ScriptOptions, run_install_script_with_capabilities,
+};
 
-use crate::download::fetch_and_extract_external;
+use crate::download::fetch_and_extract_external_with_hosts;
 use crate::{InstallOptions, InstallReport, execute_plan};
 
 /// Source package input accepted by [`prepare_package`], [`plan_package`],
@@ -97,8 +99,18 @@ pub struct PrepareOptions {
     pub expected_sha256: Option<String>,
     /// Refuse manifests or `.vpkg` archives that declare an install/uninstall script.
     pub deny_scripts: bool,
-    /// Refuse manifests that declare OS background services / scheduled tasks.
+    /// Refuse manifests that declare OS background services.
     pub deny_services: bool,
+    /// Refuse manifests that declare scheduled tasks.
+    pub deny_scheduled_tasks: bool,
+    /// Refuse manifests that declare process termination (`kill_processes`).
+    pub deny_kill_processes: bool,
+    /// Explicit privileged `vael:*` script module grants (empty by default).
+    pub accepted_script_modules: BTreeSet<String>,
+    /// Feature enablement toggles (`config.features` / CLI flags).
+    pub features: FeatureFlags,
+    /// Optional hostname allowlist for external downloads (`config.network.allowed_external_hosts`).
+    pub allowed_external_hosts: Vec<String>,
 }
 
 impl Default for PrepareOptions {
@@ -110,6 +122,11 @@ impl Default for PrepareOptions {
             expected_sha256: None,
             deny_scripts: false,
             deny_services: false,
+            deny_scheduled_tasks: false,
+            deny_kill_processes: false,
+            accepted_script_modules: BTreeSet::new(),
+            features: FeatureFlags::default(),
+            allowed_external_hosts: Vec::new(),
         }
     }
 }
@@ -136,6 +153,16 @@ impl CompiledPackage {
 
     /// Builds [`InstallOptions`] matching this compiled package for [`execute_plan`].
     pub fn install_options(&self, force_overwrite: bool, sandboxed: bool) -> InstallOptions {
+        self.install_options_with_features(force_overwrite, sandboxed, FeatureFlags::default())
+    }
+
+    /// Builds [`InstallOptions`] with explicit [`FeatureFlags`] for [`execute_plan`].
+    pub fn install_options_with_features(
+        &self,
+        force_overwrite: bool,
+        sandboxed: bool,
+        features: FeatureFlags,
+    ) -> InstallOptions {
         InstallOptions {
             scope: self.plan.scope,
             target_os: self.plan.target.os,
@@ -145,6 +172,50 @@ impl CompiledPackage {
             force_overwrite,
             sandboxed,
             demands: self.plan.demands.clone(),
+            features,
+        }
+    }
+}
+
+/// Inspects a [`PackageSource`]'s [`VaelManifest`] without executing scripts or modifying roots.
+pub fn inspect_source_manifest(
+    source: PackageSource<'_>,
+    options: &PrepareOptions,
+) -> Outcome<VaelManifest> {
+    match source {
+        #[cfg(feature = "vpkg")]
+        PackageSource::VpkgFile(vpkg_path) => {
+            if let Some(ref expected) = options.expected_sha256 {
+                Checksum::sha256(expected)?.verify_file(vpkg_path)?;
+            }
+            let info = vaelget_vpkg::inspect(vpkg_path)?;
+            Ok(info.manifest)
+        }
+        #[cfg(feature = "vpkg")]
+        PackageSource::VpkgBytes {
+            bytes,
+            expected_sha256,
+            ..
+        } => {
+            if let Some(expected) = expected_sha256.or(options.expected_sha256.as_deref()) {
+                Checksum::sha256(expected)?.verify_bytes(bytes)?;
+            }
+            Ok(vaelget_vpkg::inspect_bytes(bytes)?.manifest)
+        }
+        PackageSource::ManifestFile(path) => {
+            let raw_bytes = fs::read(path)?;
+            if let Some(ref expected) = options.expected_sha256 {
+                Checksum::sha256(expected)?.verify_bytes(&raw_bytes)?;
+            }
+            let raw_str = std::str::from_utf8(&raw_bytes).map_err(|_| {
+                CoreError::Manifest(format!("manifest {} is not valid UTF-8", path.display()))
+            })?;
+            let format = ManifestFormat::from_path(path)?;
+            VaelManifest::parse(raw_str, format)
+        }
+        PackageSource::Manifest { manifest, .. } => {
+            manifest.validate()?;
+            Ok(*manifest)
         }
     }
 }
@@ -401,8 +472,61 @@ fn enforce_prepare_policy(manifest: &VaelManifest, options: &PrepareOptions) -> 
     if options.deny_services && (manifest.demands.services || !manifest.install.services.is_empty())
     {
         return Err(CoreError::Installer(
-            "manifest declares OS service/scheduler entries, which are blocked by --deny-services"
+            "manifest declares OS service entries, which are blocked by --deny-services".to_owned(),
+        ));
+    }
+    if options.deny_scheduled_tasks
+        && (manifest.demands.scheduled_tasks || !manifest.install.scheduled_tasks.is_empty())
+    {
+        return Err(CoreError::Installer(
+            "manifest declares scheduled tasks, which are blocked by --deny-scheduled-tasks"
                 .to_owned(),
+        ));
+    }
+    if options.deny_kill_processes
+        && (!manifest.demands.kill_processes.is_empty()
+            || !manifest.install.kill_processes.is_empty())
+    {
+        return Err(CoreError::Installer(
+            "manifest declares process termination, which is blocked by --deny-kill-processes"
+                .to_owned(),
+        ));
+    }
+    if !options.features.install_services
+        && (manifest.demands.services || !manifest.install.services.is_empty())
+    {
+        return Err(CoreError::Installer(
+            "OS service installation is disabled in configuration/CLI flags".to_owned(),
+        ));
+    }
+    if !options.features.install_scheduled_tasks
+        && (manifest.demands.scheduled_tasks || !manifest.install.scheduled_tasks.is_empty())
+    {
+        return Err(CoreError::Installer(
+            "scheduled task installation is disabled in configuration/CLI flags".to_owned(),
+        ));
+    }
+    if !options.features.kill_processes
+        && (!manifest.demands.kill_processes.is_empty()
+            || !manifest.install.kill_processes.is_empty())
+    {
+        return Err(CoreError::Installer(
+            "process termination is disabled in configuration/CLI flags".to_owned(),
+        ));
+    }
+    if !options.features.register_file_extensions && !manifest.install.file_extensions.is_empty() {
+        return Err(CoreError::Installer(
+            "file extension registration is disabled in configuration/CLI flags".to_owned(),
+        ));
+    }
+    if !options.features.desktop_shortcuts && !manifest.install.desktop_icons.is_empty() {
+        return Err(CoreError::Installer(
+            "desktop shortcuts are disabled in configuration/CLI flags".to_owned(),
+        ));
+    }
+    if !options.features.menu_entries && !manifest.install.menu_entries.is_empty() {
+        return Err(CoreError::Installer(
+            "menu entries are disabled in configuration/CLI flags".to_owned(),
         ));
     }
     Ok(())
@@ -424,18 +548,24 @@ fn compile_unpacked_vpkg(
         }
         PackageKind::External => {
             let ext_source = unpacked.manifest.resolve_external_source(&options.target)?;
-            fetch_and_extract_external(ext_source, staging_dir, options.allow_file_urls)?;
+            fetch_and_extract_external_with_hosts(
+                ext_source,
+                staging_dir,
+                options.allow_file_urls,
+                &options.allowed_external_hosts,
+            )?;
         }
         PackageKind::Package => {}
     }
 
-    let actions = compile_actions(
+    let actions = compile_actions_with_capabilities(
         &unpacked.manifest,
         unpacked.install_script.as_ref(),
         &unpacked.script_modules,
         &unpacked.staging_files,
         options.scope,
         &options.target,
+        &options.accepted_script_modules,
     )?;
 
     Ok(CompiledPackage {
@@ -471,8 +601,12 @@ fn compile_from_manifest(
         }
         PackageKind::External => {
             let ext = manifest.resolve_external_source(&options.target)?;
-            manifest_sha256 =
-                fetch_and_extract_external(ext, staging_dir, options.allow_file_urls)?;
+            manifest_sha256 = fetch_and_extract_external_with_hosts(
+                ext,
+                staging_dir,
+                options.allow_file_urls,
+                &options.allowed_external_hosts,
+            )?;
         }
         PackageKind::Package => {
             if let Some(bdir) = dirs.bin_dir {
@@ -522,13 +656,14 @@ fn compile_from_manifest(
         None => None,
     };
 
-    let actions = compile_actions(
+    let actions = compile_actions_with_capabilities(
         &manifest,
         script_pair.as_ref(),
         &script_modules,
         &staging_files,
         options.scope,
         &options.target,
+        &options.accepted_script_modules,
     )?;
 
     Ok(CompiledPackage {
@@ -598,6 +733,28 @@ pub fn compile_actions(
     scope: InstallScope,
     target: &TargetTriple,
 ) -> Outcome<Vec<InstallAction>> {
+    compile_actions_with_capabilities(
+        manifest,
+        install_script,
+        script_modules,
+        staging_files,
+        scope,
+        target,
+        &BTreeSet::new(),
+    )
+}
+
+/// Compiles declarative actions and optional install script with explicit privileged script
+/// module grants (`accepted_script_modules`).
+pub fn compile_actions_with_capabilities(
+    manifest: &VaelManifest,
+    install_script: Option<&(String, Vec<u8>)>,
+    script_modules: &BTreeMap<String, Vec<u8>>,
+    staging_files: &[String],
+    scope: InstallScope,
+    target: &TargetTriple,
+    accepted_script_modules: &BTreeSet<String>,
+) -> Outcome<Vec<InstallAction>> {
     let mut vars = BTreeMap::new();
     vars.insert(
         "package_id".to_owned(),
@@ -624,7 +781,10 @@ pub fn compile_actions(
                 staging_files: staging_files.to_vec(),
                 vars,
             };
-            let out = run_install_script_with_demands(
+            let caps = ScriptCapabilities {
+                accepted_modules: accepted_script_modules.clone(),
+            };
+            let out = run_install_script_with_capabilities(
                 script_rel,
                 script_bytes,
                 script_modules,
@@ -632,6 +792,7 @@ pub fn compile_actions(
                 &ScriptOptions::default(),
                 scope,
                 &manifest.demands,
+                &caps,
             )?;
             actions.extend(out.actions);
         }
@@ -643,6 +804,7 @@ pub fn compile_actions(
                 script_modules,
                 staging_files,
                 vars,
+                accepted_script_modules,
             );
             return Err(CoreError::Unsupported(
                 "manifest declares install.script, but `vaelget-installer` was built without the `script` feature",

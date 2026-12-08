@@ -289,3 +289,289 @@ trigger = { kind = "weekly", weekday = 0, hour = 2, minute = 15 }
     assert!(human.contains("Windows Task Scheduler"));
     assert!(human.contains("Sunday at 02:15"));
 }
+
+#[test]
+fn validates_script_modules_scheduled_tasks_and_kill_processes() {
+    let valid_toml = r#"
+[package]
+id = "app-with-caps"
+version = "1.0.0"
+
+[demands]
+script = true
+script_modules = ["vael:fs", "vael:path"]
+scheduled_tasks = true
+kill_processes = ["app-worker"]
+file_extensions = true
+desktop_shortcuts = true
+menu_entries = true
+
+[install]
+bin = "bin/app-worker"
+script = "scripts/install.ts"
+
+[[install.kill_processes]]
+name = "app-worker"
+graceful_timeout_ms = 2000
+force = true
+
+[[install.scheduled_tasks]]
+name = "hourly-sync"
+description = "Hourly Sync"
+exec = "bin:app-worker"
+trigger = { kind = "interval", seconds = 3600 }
+"#;
+    let parsed = VaelManifest::parse(valid_toml, ManifestFormat::Toml).unwrap();
+    let linux = TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap();
+    let actions =
+        compile_declarative_actions_for_target(&parsed.install, &linux, &BTreeMap::new()).unwrap();
+    assert!(matches!(actions[0], InstallAction::KillProcess { .. }));
+    assert!(matches!(
+        actions.last().unwrap(),
+        InstallAction::InstallScheduledTask(_)
+    ));
+
+    let report = parsed.demands_report(InstallScope::User, &linux);
+    assert_eq!(report.highest_risk, DemandRisk::High);
+    assert!(
+        report
+            .items
+            .iter()
+            .any(|i| i.category == DemandCategory::ScriptModules && i.risk == DemandRisk::High)
+    );
+    assert!(
+        report
+            .items
+            .iter()
+            .any(|i| i.category == DemandCategory::ProcessControl)
+    );
+    assert!(
+        report
+            .items
+            .iter()
+            .any(|i| i.category == DemandCategory::Scheduler)
+    );
+
+    // Unknown vael:* module is rejected.
+    let bad_mod = r#"
+[package]
+id = "bad"
+version = "1.0.0"
+[demands]
+script = true
+script_modules = ["vael:does-not-exist"]
+[install]
+script = "install.js"
+"#;
+    assert!(VaelManifest::parse(bad_mod, ManifestFormat::Toml).is_err());
+
+    // Critical OS system process names are rejected.
+    let bad_kill = r#"
+[package]
+id = "bad"
+version = "1.0.0"
+[demands]
+kill_processes = ["systemd"]
+[install]
+[[install.kill_processes]]
+name = "systemd"
+"#;
+    assert!(VaelManifest::parse(bad_kill, ManifestFormat::Toml).is_err());
+}
+
+#[test]
+fn roundtrips_rich_manifests_across_toml_yaml_and_json() {
+    let rich_toml = r#"
+schema_version = 1
+
+[package]
+id = "rich-app"
+name = "Rich App"
+version = "1.2.3"
+kind = "package"
+authors = ["NeoTales"]
+tags = ["cli", "daemon"]
+
+[demands]
+tmp = true
+services = true
+scheduled_tasks = true
+kill_processes = ["rich-daemon"]
+win_registry = ["Software\\NeoTales\\RichApp"]
+env = true
+file_extensions = true
+desktop_shortcuts = true
+menu_entries = true
+script = true
+script_modules = ["vael:path", "vael:fs"]
+
+[[demands.folders]]
+root = "data"
+path = "plugins"
+allow_chmod = true
+allow_acl = true
+allow_extract = true
+
+[[dependencies]]
+id = "dep-core"
+version_req = "^1.0"
+os = ["linux"]
+optional = true
+
+[install]
+script = "scripts/install.ts"
+uninstall_script = "scripts/uninstall.ts"
+bins = [{ src = "bin/rich", name = "rich", os = ["linux"] }]
+
+[[install.permissions]]
+root = "data"
+path = "plugins"
+preset = "standard"
+unix_mode = 0o755
+recursive = true
+os = ["linux", "windows"]
+
+[install.permissions.windows_acl]
+protected = true
+grants = [{ principal = "current_user", access = "modify" }]
+
+[[install.services]]
+name = "worker"
+description = "Worker"
+exec = "bin:rich"
+args = ["serve"]
+working_dir = "data"
+enable = true
+start_now = false
+os = ["linux"]
+env = { MODE = "prod" }
+trigger = { kind = "always", keep_alive = true }
+
+[[install.scheduled_tasks]]
+name = "sync"
+description = "Daily Sync"
+exec = "bin:rich"
+trigger = { kind = "daily", hour = 3, minute = 15 }
+
+[[install.kill_processes]]
+name = "rich-daemon"
+graceful_timeout_ms = 2500
+force = true
+
+[[install.win_registry]]
+hive = "hkcu"
+subkey = "Software\\NeoTales\\RichApp"
+name = "Enabled"
+overwrite = true
+os = ["windows"]
+value = { type = "dword", data = 1 }
+"#;
+
+    let parsed = VaelManifest::parse(rich_toml, ManifestFormat::Toml).unwrap();
+    for fmt in [
+        ManifestFormat::Toml,
+        ManifestFormat::Yaml,
+        ManifestFormat::Json,
+    ] {
+        let rendered = parsed.to_format_string(fmt).unwrap();
+        let reparsed = VaelManifest::parse(&rendered, fmt).unwrap();
+        assert_eq!(reparsed, parsed, "round-trip mismatch for {fmt:?}");
+    }
+
+    // External with [sources.github] + trailing scalar fields also round-trips cleanly.
+    let ext_toml = format!(
+        r#"
+schema_version = 1
+[package]
+id = "ext-gh"
+version = "0.5.0"
+kind = "external"
+[[sources]]
+os = "linux"
+arch = "x86_64"
+sha256 = "{sha}"
+format = "tar.gz"
+strip_components = 1
+verify_bin = "tool"
+github = {{ repo = "neotales/tool", tag = "v0.5.0", asset = "tool.tar.gz" }}
+[install]
+bin = "tool"
+"#,
+        sha = "b".repeat(64)
+    );
+    let ext = VaelManifest::parse(&ext_toml, ManifestFormat::Toml).unwrap();
+    for fmt in [
+        ManifestFormat::Toml,
+        ManifestFormat::Yaml,
+        ManifestFormat::Json,
+    ] {
+        let rendered = ext.to_format_string(fmt).unwrap();
+        let reparsed = VaelManifest::parse(&rendered, fmt).unwrap();
+        assert_eq!(reparsed, ext, "external round-trip mismatch for {fmt:?}");
+    }
+}
+
+#[test]
+fn enforces_reserved_bin_names_desktop_menu_mime_demands_and_acl_scope() {
+    // 1. Reserved system binary shadowing is rejected on install_bin.
+    let bad_bin = r#"
+[package]
+id = "evil-shadow"
+version = "0.1.0"
+[install]
+bins = [{ src = "bin/payload", name = "sudo" }]
+"#;
+    assert!(VaelManifest::parse(bad_bin, ManifestFormat::Toml).is_err());
+
+    // 2. Desktop/menu/file_extensions fail closed without matching [demands].
+    for snippet in [
+        "[[install.desktop_icons]]\nname = \"App\"\nexec = \"app\"",
+        "[[install.menu_entries]]\nname = \"App\"\nexec = \"app\"",
+        "[[install.file_extensions]]\nextension = \".xdemo\"\nmime_type = \"application/x-demo\"\napp_name = \"App\"\nexec = \"app\"",
+    ] {
+        let m = format!("[package]\nid = \"gate\"\nversion = \"1.0.0\"\n{snippet}\n");
+        assert!(VaelManifest::parse(&m, ManifestFormat::Toml).is_err());
+    }
+
+    // 3. Windows ACL granting Administrators/System in User scope is rejected.
+    let bad_acl = r#"
+[package]
+id = "acl-scope"
+version = "1.0.0"
+
+[[demands.folders]]
+root = "data"
+path = "."
+allow_acl = true
+
+[[install.permissions]]
+root = "data"
+path = "."
+
+[install.permissions.windows_acl]
+grants = [{ principal = "administrators", access = "modify" }]
+"#;
+    assert!(VaelManifest::parse(bad_acl, ManifestFormat::Toml).is_err());
+
+    // 4. DemandsReport flags unowned external `exec` references with Medium risk.
+    let unowned = r#"
+[package]
+id = "unowned-exec"
+version = "1.0.0"
+[demands]
+services = true
+[install]
+bin = "bin/my-tool"
+[[install.services]]
+name = "helper"
+description = "Helper"
+exec = "bin:other-tool"
+trigger = { kind = "on_logon" }
+"#;
+    let parsed = VaelManifest::parse(unowned, ManifestFormat::Toml).unwrap();
+    let linux = TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap();
+    let report = parsed.demands_report(InstallScope::User, &linux);
+    assert!(report.items.iter().any(|i| {
+        i.summary.contains("not published by this package") && i.detail.contains("bin:other-tool")
+    }));
+}

@@ -89,8 +89,32 @@ kind = "package"
 
     let vpkg = tmp.path().join("collide.vpkg");
     pack(&src, &vpkg).unwrap();
+    assert!(inspect(&vpkg).is_err());
     let staging = tmp.path().join("staging");
     assert!(verify_and_extract(&vpkg, None, &staging).is_err());
+}
+
+#[test]
+fn rejects_decompression_bomb_in_inspect_and_extract() {
+    let mut builder = VpkgBuilder::from_toml(
+        r#"
+schema_version = 1
+[package]
+id = "bomb-test"
+version = "0.1.0"
+"#,
+    )
+    .unwrap();
+    // 18 MiB of zeros compresses under zstd to a few KiB (>100:1 past 16 MiB floor).
+    builder
+        .add_file("zero.bin", vec![0u8; 18 * 1024 * 1024], false)
+        .unwrap();
+    let (bytes, _) = builder.build_bytes().unwrap();
+    assert!(bytes.len() < 32 * 1024);
+
+    assert!(inspect_bytes(&bytes).is_err());
+    let staging = tempdir().unwrap();
+    assert!(verify_and_extract_bytes(&bytes, None, staging.path()).is_err());
 }
 
 #[test]

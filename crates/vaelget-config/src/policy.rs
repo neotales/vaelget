@@ -1,0 +1,263 @@
+//! Vaelget installation policy, demands auto-accept configuration, and feature flags.
+//!
+//! Loaded optionally from `$XDG_CONFIG_HOME/vaelget/config.toml` (or an explicit `--config` path).
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use vaelget_core::Outcome;
+
+use super::invalid;
+
+const fn default_version() -> u32 {
+    1
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const KNOWN_CATEGORIES: &[&str] = &[
+    "*",
+    "scope",
+    "service",
+    "scheduler",
+    "script",
+    "script_modules",
+    "kill_processes",
+    "network",
+    "win_registry",
+    "folder_permissions",
+    "nested_archive",
+    "tmp",
+    "env",
+    "desktop_integration",
+];
+
+/// Persistent Vaelget CLI & installer configuration (`config.toml`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaelgetConfig {
+    /// Configuration schema version (must be `1`).
+    #[serde(default = "default_version")]
+    pub version: u32,
+    /// User demand acceptance and auto-accept / deny policy.
+    #[serde(default)]
+    pub demands: DemandsPolicy,
+    /// Feature enablement toggles (all enabled by default).
+    #[serde(default)]
+    pub features: FeatureFlags,
+    /// Network download policies for external upstream sources.
+    #[serde(default)]
+    pub network: NetworkPolicy,
+}
+
+impl Default for VaelgetConfig {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            demands: DemandsPolicy::default(),
+            features: FeatureFlags::default(),
+            network: NetworkPolicy::default(),
+        }
+    }
+}
+
+/// Network security policies governing external software downloads.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkPolicy {
+    /// Optional hostname allowlist for `kind = "external"` downloads and redirects
+    /// (matches exact host or subdomains, e.g. `["github.com", "objects.githubusercontent.com"]`).
+    #[serde(default)]
+    pub allowed_external_hosts: Vec<String>,
+}
+
+/// Policy controlling automatic acceptance or denial of package `[demands]`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DemandsPolicy {
+    /// Automatically accept ALL demands (including privileged script modules and machine scope).
+    #[serde(default)]
+    pub auto_accept_all: bool,
+    /// Automatically accept low-risk demands (`user` scope, desktop integration, `tmp`).
+    #[serde(default = "default_true")]
+    pub auto_accept_low_risk: bool,
+    /// Demand category labels automatically accepted without interactive prompt
+    /// (e.g. `["service", "scheduler", "kill_processes", "script", "env"]`).
+    #[serde(default)]
+    pub auto_accept: Vec<String>,
+    /// Privileged `vael:*` script modules automatically accepted without prompt
+    /// (e.g. `["vael:fs", "vael:env"]` or `["*"]`). Empty by default.
+    #[serde(default)]
+    pub auto_accept_script_modules: Vec<String>,
+    /// Demand category labels unconditionally denied before script execution.
+    #[serde(default)]
+    pub deny: Vec<String>,
+    /// Specific `vael:*` script modules unconditionally denied.
+    #[serde(default)]
+    pub deny_script_modules: Vec<String>,
+    /// When `true`, prompt for non-sandbox-elevated demands even under `--root`.
+    #[serde(default)]
+    pub prompt_in_sandbox: bool,
+}
+
+impl Default for DemandsPolicy {
+    fn default() -> Self {
+        Self {
+            auto_accept_all: false,
+            auto_accept_low_risk: true,
+            auto_accept: Vec::new(),
+            auto_accept_script_modules: Vec::new(),
+            deny: Vec::new(),
+            deny_script_modules: Vec::new(),
+            prompt_in_sandbox: false,
+        }
+    }
+}
+
+/// Enablement flags for installer capabilities (all enabled by default).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeatureFlags {
+    /// Allow installing OS services (`install.services`).
+    #[serde(default = "default_true")]
+    pub install_services: bool,
+    /// Allow installing scheduled tasks (`install.scheduled_tasks`).
+    #[serde(default = "default_true")]
+    pub install_scheduled_tasks: bool,
+    /// Allow terminating running processes declared in `demands.kill_processes`.
+    #[serde(default = "default_true")]
+    pub kill_processes: bool,
+    /// Allow registering file extensions & MIME associations.
+    #[serde(default = "default_true")]
+    pub register_file_extensions: bool,
+    /// Enable Freedesktop XDG integration hooks (`update-desktop-database`, `update-mime-database`, `xdg-mime`, `gio`).
+    #[serde(default = "default_true")]
+    pub xdg_integration: bool,
+    /// Allow creating desktop shortcut entries.
+    #[serde(default = "default_true")]
+    pub desktop_shortcuts: bool,
+    /// Allow creating OS application menu entries.
+    #[serde(default = "default_true")]
+    pub menu_entries: bool,
+}
+
+impl Default for FeatureFlags {
+    fn default() -> Self {
+        Self {
+            install_services: true,
+            install_scheduled_tasks: true,
+            kill_processes: true,
+            register_file_extensions: true,
+            xdg_integration: true,
+            desktop_shortcuts: true,
+            menu_entries: true,
+        }
+    }
+}
+
+impl VaelgetConfig {
+    /// Validates configuration version, category names, and script module entries.
+    pub fn validate(&self) -> Outcome<()> {
+        if self.version != 1 {
+            return Err(invalid("vaelget config version must equal 1"));
+        }
+        for cat in self
+            .demands
+            .auto_accept
+            .iter()
+            .chain(self.demands.deny.iter())
+        {
+            if !KNOWN_CATEGORIES.contains(&cat.as_str()) {
+                return Err(invalid("unknown category in demands policy"));
+            }
+        }
+        for module in self
+            .demands
+            .auto_accept_script_modules
+            .iter()
+            .chain(self.demands.deny_script_modules.iter())
+        {
+            if module != "*"
+                && (!module.to_ascii_lowercase().starts_with("vael:")
+                    || module.chars().any(|c| c.is_control() || c.is_whitespace()))
+            {
+                return Err(invalid(
+                    "script module policy entries must be `*` or `vael:<module>`",
+                ));
+            }
+        }
+        for host in &self.network.allowed_external_hosts {
+            if !is_valid_host_pattern(host) {
+                return Err(invalid(
+                    "network.allowed_external_hosts entries must be plain hostnames without schemes, paths, or credentials",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Renders a clean commented TOML template representing default configuration.
+    pub fn to_default_toml() -> String {
+        r#"version = 1
+
+[demands]
+auto_accept_all = false
+auto_accept_low_risk = true
+# auto_accept = ["service", "scheduler", "kill_processes", "script", "env", "win_registry"]
+auto_accept = []
+# auto_accept_script_modules = ["vael:fs", "vael:env"]
+auto_accept_script_modules = []
+deny = []
+deny_script_modules = []
+prompt_in_sandbox = false
+
+[features]
+install_services = true
+install_scheduled_tasks = true
+kill_processes = true
+register_file_extensions = true
+xdg_integration = true
+desktop_shortcuts = true
+menu_entries = true
+
+[network]
+# allowed_external_hosts = ["github.com", "objects.githubusercontent.com"]
+allowed_external_hosts = []
+"#
+        .to_owned()
+    }
+}
+
+fn is_valid_host_pattern(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 253
+        && !trimmed.starts_with('.')
+        && !trimmed.ends_with('.')
+        && !trimmed.contains("..")
+        && !trimmed.contains("://")
+        && !trimmed.contains('/')
+        && !trimmed.contains('@')
+        && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+}
+
+/// Parses and validates a [`VaelgetConfig`] from TOML text.
+pub fn parse_vaelget_config(input: &str) -> Outcome<VaelgetConfig> {
+    let cfg: VaelgetConfig = super::parse(input, super::Format::Toml)?;
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+/// Loads [`VaelgetConfig`] from `path`, returning [`VaelgetConfig::default()`] if `path` does not exist.
+pub fn load_vaelget_config(path: &Path) -> Outcome<VaelgetConfig> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => parse_vaelget_config(&raw),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(VaelgetConfig::default()),
+        Err(e) => Err(vaelget_core::CoreError::Io(e)),
+    }
+}

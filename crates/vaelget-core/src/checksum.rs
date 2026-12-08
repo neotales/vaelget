@@ -111,6 +111,27 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     encode_hex(&digest)
 }
 
+/// Incremental streaming SHA-256 hasher producing lowercase hex digests.
+#[derive(Clone, Debug, Default)]
+pub struct Sha256Hasher(Sha256);
+
+impl Sha256Hasher {
+    /// Creates a new streaming SHA-256 hasher.
+    pub fn new() -> Self {
+        Self(Sha256::new())
+    }
+
+    /// Feeds `data` into the digest state.
+    pub fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    /// Finalizes the digest and returns the 64-character lowercase hex string.
+    pub fn finalize_hex(self) -> String {
+        encode_hex(&self.0.finalize())
+    }
+}
+
 /// Computes lowercase BLAKE3 hex for `bytes`.
 pub fn blake3_hex(bytes: &[u8]) -> String {
     let digest = blake3::hash(bytes);

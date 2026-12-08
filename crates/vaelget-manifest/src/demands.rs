@@ -4,6 +4,7 @@
 //! scripts, environment/PATH, network fetches, and user/machine scope)
 //! before installing.
 
+use std::collections::BTreeSet;
 use std::fmt::Write;
 
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,7 @@ use vaelget_core::{InstallScope, PackageId, TargetOs, TargetTriple};
 use crate::action::{RegistryHive, ServiceTrigger};
 use crate::compiler::matches_target;
 use crate::schema::{PackageKind, VaelManifest};
+use crate::script_modules::{is_privileged_script_module, validate_script_module};
 
 /// Relative privilege/impact level of a manifest demand item.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -48,6 +50,10 @@ pub enum DemandCategory {
     Scheduler,
     /// Constrained JS/TS install or uninstall script (`vaeljs-lite`).
     Script,
+    /// Script module capabilities (`vael:fs`, `vael:exec`, `vael:env`, ...).
+    ScriptModules,
+    /// Terminating running processes before file replacement (`kill_processes`).
+    ProcessControl,
     /// External upstream binary/archive download (`kind = "external"` or `demands.network`).
     Network,
     /// Windows Registry modifications (`HKCU` / `HKLM`).
@@ -72,6 +78,8 @@ impl DemandCategory {
             Self::Service => "service",
             Self::Scheduler => "scheduler",
             Self::Script => "script",
+            Self::ScriptModules => "script_modules",
+            Self::ProcessControl => "kill_processes",
             Self::Network => "network",
             Self::WindowsRegistry => "win_registry",
             Self::FolderPermissions => "folder_permissions",
@@ -217,9 +225,61 @@ impl VaelManifest {
             items.push(DemandItem {
                 category: DemandCategory::Script,
                 risk: DemandRisk::Medium,
-                summary: "runs constrained QuickJS (VirtualFs) installer script".to_owned(),
+                summary: if self.demands.script_modules.is_empty() {
+                    "runs constrained QuickJS (VirtualFs) installer script".to_owned()
+                } else {
+                    "runs QuickJS installer script with declared module demands".to_owned()
+                },
                 detail,
                 declared: self.demands.script,
+            });
+        }
+
+        // 3b. Script module capabilities (`vael:*`)
+        if !self.demands.script_modules.is_empty() {
+            let normalized: Vec<String> = self
+                .demands
+                .script_modules
+                .iter()
+                .map(|m| validate_script_module(m).unwrap_or("invalid").to_owned())
+                .collect();
+            let has_priv = normalized.iter().any(|m| is_privileged_script_module(m));
+            items.push(DemandItem {
+                category: DemandCategory::ScriptModules,
+                risk: if has_priv {
+                    DemandRisk::High
+                } else {
+                    DemandRisk::Low
+                },
+                summary: if has_priv {
+                    "requests host-capable vael:* script modules (requires acceptance)".to_owned()
+                } else {
+                    "requests pure VirtualFs vael:* script modules".to_owned()
+                },
+                detail: normalized.join(", "),
+                declared: true,
+            });
+        }
+
+        // 3c. Process termination (`kill_processes`)
+        let matching_kills: Vec<_> = self
+            .install
+            .kill_processes
+            .iter()
+            .filter(|k| matches_target(k.os.as_deref(), k.arch.as_deref(), target))
+            .collect();
+        if !self.demands.kill_processes.is_empty() || !matching_kills.is_empty() {
+            let names: Vec<String> = if !self.demands.kill_processes.is_empty() {
+                self.demands.kill_processes.clone()
+            } else {
+                matching_kills.iter().map(|k| k.name.clone()).collect()
+            };
+            items.push(DemandItem {
+                category: DemandCategory::ProcessControl,
+                risk: DemandRisk::High,
+                summary: format!("terminates running processes: {}", names.join(", ")),
+                detail: format!("targets={}", matching_kills.len()),
+                declared: !self.demands.kill_processes.is_empty(),
             });
         }
 
@@ -230,57 +290,24 @@ impl VaelManifest {
             .iter()
             .filter(|s| matches_target(s.os.as_deref(), s.arch.as_deref(), target))
             .collect();
+        let matching_tasks: Vec<_> = self
+            .install
+            .scheduled_tasks
+            .iter()
+            .filter(|s| matches_target(s.os.as_deref(), s.arch.as_deref(), target))
+            .collect();
         if self.demands.services || !matching_services.is_empty() {
             if matching_services.is_empty() {
                 items.push(DemandItem {
                     category: DemandCategory::Service,
                     risk: DemandRisk::High,
-                    summary: "grants OS service / scheduled task registration capability"
-                        .to_owned(),
+                    summary: "grants OS service registration capability".to_owned(),
                     detail: format!("backend: {}", scheduler_backend_label(target.os)),
                     declared: true,
                 });
             }
             for svc in matching_services {
-                let (category, risk, schedule_desc) = match svc.trigger {
-                    ServiceTrigger::Always { keep_alive } => (
-                        DemandCategory::Service,
-                        DemandRisk::High,
-                        format!("continuous background service (keep_alive={keep_alive})"),
-                    ),
-                    ServiceTrigger::OnBoot => (
-                        DemandCategory::Service,
-                        DemandRisk::High,
-                        "startup task on system boot".to_owned(),
-                    ),
-                    ServiceTrigger::OnLogon => (
-                        DemandCategory::Service,
-                        DemandRisk::Medium,
-                        "startup task on user login".to_owned(),
-                    ),
-                    ServiceTrigger::Interval { seconds } => (
-                        DemandCategory::Scheduler,
-                        DemandRisk::Medium,
-                        format!("periodic scheduled task every {seconds}s"),
-                    ),
-                    ServiceTrigger::Daily { hour, minute } => (
-                        DemandCategory::Scheduler,
-                        DemandRisk::Medium,
-                        format!("daily scheduled task at {hour:02}:{minute:02}"),
-                    ),
-                    ServiceTrigger::Weekly {
-                        weekday,
-                        hour,
-                        minute,
-                    } => (
-                        DemandCategory::Scheduler,
-                        DemandRisk::Medium,
-                        format!(
-                            "weekly scheduled task on {} at {hour:02}:{minute:02}",
-                            weekday_label(weekday)
-                        ),
-                    ),
-                };
+                let (category, risk, schedule_desc) = describe_trigger(&svc.trigger);
                 items.push(DemandItem {
                     category,
                     risk,
@@ -291,6 +318,31 @@ impl VaelManifest {
                         scheduler_backend_label(target.os)
                     ),
                     declared: self.demands.services,
+                });
+            }
+        }
+        if self.demands.scheduled_tasks || !matching_tasks.is_empty() {
+            if matching_tasks.is_empty() {
+                items.push(DemandItem {
+                    category: DemandCategory::Scheduler,
+                    risk: DemandRisk::Medium,
+                    summary: "grants OS scheduled task registration capability".to_owned(),
+                    detail: format!("backend: {}", scheduler_backend_label(target.os)),
+                    declared: true,
+                });
+            }
+            for task in matching_tasks {
+                let (_, _, schedule_desc) = describe_trigger(&task.trigger);
+                items.push(DemandItem {
+                    category: DemandCategory::Scheduler,
+                    risk: DemandRisk::Medium,
+                    summary: format!("scheduled task {:?} ({})", task.name, schedule_desc),
+                    detail: format!(
+                        "exec={}, backend={}",
+                        task.exec,
+                        scheduler_backend_label(target.os)
+                    ),
+                    declared: self.demands.scheduled_tasks || self.demands.services,
                 });
             }
         }
@@ -385,14 +437,105 @@ impl VaelManifest {
             .filter(|(_, count)| *count > 0)
             .map(|(name, count)| format!("{name}={count}"))
             .collect();
-        if !active_integrations.is_empty() {
+        if !active_integrations.is_empty()
+            || self.demands.desktop_shortcuts
+            || self.demands.menu_entries
+            || self.demands.file_extensions
+        {
             items.push(DemandItem {
                 category: DemandCategory::DesktopIntegration,
                 risk: DemandRisk::Low,
                 summary: "registers OS desktop, shell, or user-facing assets".to_owned(),
-                detail: active_integrations.join(", "),
-                declared: false,
+                detail: if active_integrations.is_empty() {
+                    "declared desktop/menu/file-extension capability".to_owned()
+                } else {
+                    active_integrations.join(", ")
+                },
+                declared: self.demands.desktop_shortcuts
+                    || self.demands.menu_entries
+                    || self.demands.file_extensions,
             });
+        }
+
+        // 10. Warn if declarative launchers or services reference shared `bin:` executables not published by this package.
+        if self.install.script.is_none() {
+            let mut published_bins = BTreeSet::new();
+            for entry in self.install.bin.iter().chain(self.install.bins.iter()) {
+                let spec = entry.to_spec();
+                if matches_target(spec.os.as_deref(), spec.arch.as_deref(), target) {
+                    let bin_name = spec.name.as_deref().unwrap_or_else(|| {
+                        spec.src.rsplit('/').next().unwrap_or(spec.src.as_str())
+                    });
+                    let lower = bin_name.to_ascii_lowercase();
+                    published_bins.insert(lower.clone());
+                    if let Some(stem) = lower.strip_suffix(".exe") {
+                        published_bins.insert(stem.to_owned());
+                    }
+                }
+            }
+            let is_owned_exec = |exec: &str| -> bool {
+                if exec.starts_with("app:") {
+                    return true;
+                }
+                let raw = exec.strip_prefix("bin:").unwrap_or(exec);
+                let lower = raw.to_ascii_lowercase();
+                let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+                published_bins.contains(&lower) || published_bins.contains(stem)
+            };
+
+            let mut unowned_service_refs = BTreeSet::new();
+            for svc in self
+                .install
+                .services
+                .iter()
+                .chain(self.install.scheduled_tasks.iter())
+                .filter(|s| matches_target(s.os.as_deref(), s.arch.as_deref(), target))
+            {
+                if !is_owned_exec(&svc.exec) {
+                    unowned_service_refs.insert(svc.exec.clone());
+                }
+            }
+            let mut unowned_launcher_refs = BTreeSet::new();
+            for icon in &self.install.desktop_icons {
+                if matches_target(icon.os.as_deref(), icon.arch.as_deref(), target)
+                    && !is_owned_exec(&icon.exec)
+                {
+                    unowned_launcher_refs.insert(icon.exec.clone());
+                }
+            }
+            for menu in &self.install.menu_entries {
+                if matches_target(menu.os.as_deref(), menu.arch.as_deref(), target)
+                    && !is_owned_exec(&menu.exec)
+                {
+                    unowned_launcher_refs.insert(menu.exec.clone());
+                }
+            }
+            for ext in &self.install.file_extensions {
+                if matches_target(ext.os.as_deref(), ext.arch.as_deref(), target)
+                    && !is_owned_exec(&ext.exec)
+                {
+                    unowned_launcher_refs.insert(ext.exec.clone());
+                }
+            }
+
+            let mut all_unowned = unowned_service_refs.clone();
+            all_unowned.extend(unowned_launcher_refs);
+            if !all_unowned.is_empty() {
+                let category = if !unowned_service_refs.is_empty() {
+                    DemandCategory::Service
+                } else {
+                    DemandCategory::DesktopIntegration
+                };
+                items.push(DemandItem {
+                    category,
+                    risk: DemandRisk::Medium,
+                    summary:
+                        "references executable(s) not published by this package's [install] bins"
+                            .to_owned(),
+                    detail: all_unowned.into_iter().collect::<Vec<_>>().join(", "),
+                    declared: false,
+                });
+            }
         }
 
         let highest_risk = items
@@ -409,6 +552,48 @@ impl VaelManifest {
             items,
             highest_risk,
         }
+    }
+}
+
+fn describe_trigger(trigger: &ServiceTrigger) -> (DemandCategory, DemandRisk, String) {
+    match *trigger {
+        ServiceTrigger::Always { keep_alive } => (
+            DemandCategory::Service,
+            DemandRisk::High,
+            format!("continuous background service (keep_alive={keep_alive})"),
+        ),
+        ServiceTrigger::OnBoot => (
+            DemandCategory::Service,
+            DemandRisk::High,
+            "startup task on system boot".to_owned(),
+        ),
+        ServiceTrigger::OnLogon => (
+            DemandCategory::Service,
+            DemandRisk::Medium,
+            "startup task on user login".to_owned(),
+        ),
+        ServiceTrigger::Interval { seconds } => (
+            DemandCategory::Scheduler,
+            DemandRisk::Medium,
+            format!("periodic scheduled task every {seconds}s"),
+        ),
+        ServiceTrigger::Daily { hour, minute } => (
+            DemandCategory::Scheduler,
+            DemandRisk::Medium,
+            format!("daily scheduled task at {hour:02}:{minute:02}"),
+        ),
+        ServiceTrigger::Weekly {
+            weekday,
+            hour,
+            minute,
+        } => (
+            DemandCategory::Scheduler,
+            DemandRisk::Medium,
+            format!(
+                "weekly scheduled task on {} at {hour:02}:{minute:02}",
+                weekday_label(weekday)
+            ),
+        ),
     }
 }
 

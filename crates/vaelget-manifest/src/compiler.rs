@@ -26,6 +26,16 @@ pub fn compile_declarative_actions_for_target(
 ) -> Outcome<Vec<InstallAction>> {
     let mut actions = Vec::new();
 
+    for kp in &spec.kill_processes {
+        if !matches_target(kp.os.as_deref(), kp.arch.as_deref(), target) {
+            continue;
+        }
+        actions.push(InstallAction::KillProcess {
+            name: kp.name.clone(),
+            graceful_timeout_ms: kp.graceful_timeout_ms,
+            force: kp.force,
+        });
+    }
     for d in &spec.dirs {
         if !matches_target(d.os.as_deref(), d.arch.as_deref(), target) {
             continue;
@@ -215,6 +225,12 @@ pub fn compile_declarative_actions_for_target(
             continue;
         }
         actions.push(InstallAction::InstallService(svc.clone()));
+    }
+    for task in &spec.scheduled_tasks {
+        if !matches_target(task.os.as_deref(), task.arch.as_deref(), target) {
+            continue;
+        }
+        actions.push(InstallAction::InstallScheduledTask(task.clone()));
     }
     for reg in &spec.win_registry {
         if !matches_target(reg.os.as_deref(), reg.arch.as_deref(), target) {

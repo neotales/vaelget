@@ -11,13 +11,18 @@ use vaelget_core::{CoreError, Outcome, ProviderId};
 
 mod diagnostic;
 mod neoenv;
+mod policy;
 mod roots;
 
 pub use diagnostic::{ParseDiagnostic, parse_diagnostic};
 pub use neoenv::*;
+pub use policy::{
+    DemandsPolicy, FeatureFlags, NetworkPolicy, VaelgetConfig, load_vaelget_config,
+    parse_vaelget_config,
+};
 pub use roots::{
     BinDirectories, BinRootOverrides, BinRootPlatform, PlatformEnvBases, PlatformRoots,
-    ResolvedBinRoot, resolve_bin_root,
+    ResolvedBinRoot, XdgPaths, parse_xdg_user_dirs_desktop, resolve_bin_root,
 };
 
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
