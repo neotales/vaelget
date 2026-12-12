@@ -20,7 +20,6 @@ neotales-exec = "0.0.0-alpha.3"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rustix = { version = "1.1", default-features = false, features = ["fs"] }
 sha2 = "0.11"
 tar = "0.4"
 tempfile = "3"
@@ -36,6 +35,9 @@ zstd = "0.14"
 
 [dev-dependencies]
 vaelget-state = { path = "../vaelget-state" }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
