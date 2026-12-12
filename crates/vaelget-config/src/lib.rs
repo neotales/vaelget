@@ -36,9 +36,19 @@ pub fn project_storage_key(project_root: &Path) -> Outcome<String> {
     if !project_root.is_absolute() {
         return Err(invalid("project root must be an absolute path"));
     }
-    if project_root.as_os_str().is_empty()
-        || project_root.to_string_lossy().chars().any(char::is_control)
-    {
+    #[cfg(unix)]
+    let has_control = {
+        use std::os::unix::ffi::OsStrExt;
+        project_root
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .any(|byte| *byte < 0x20 || *byte == 0x7f)
+            || project_root.to_string_lossy().chars().any(char::is_control)
+    };
+    #[cfg(not(unix))]
+    let has_control = project_root.to_string_lossy().chars().any(char::is_control);
+    if project_root.as_os_str().is_empty() || has_control {
         return Err(invalid("invalid project root path"));
     }
     let path = match std::fs::canonicalize(project_root) {
@@ -48,22 +58,36 @@ pub fn project_storage_key(project_root: &Path) -> Outcome<String> {
         }
         Err(error) => return Err(CoreError::Io(error)),
     };
-    let mut normalized = path.to_string_lossy().into_owned();
-    #[cfg(windows)]
+    #[cfg(unix)]
     {
-        if let Some(rest) = normalized.strip_prefix(r"\\?\UNC\") {
-            normalized = format!(r"\\{rest}");
-        } else if let Some(rest) = normalized.strip_prefix(r"\\?\") {
-            normalized = rest.to_owned();
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        let mut end = bytes.len();
+        while end > 1 && bytes[end - 1] == b'/' {
+            end -= 1;
         }
+        Ok(sha256_hex(&bytes[..end])[..16].to_owned())
     }
-    normalized = normalized.replace('\\', "/");
-    while normalized.len() > 1 && normalized.ends_with('/') && !is_windows_root(&normalized) {
-        normalized.pop();
+    #[cfg(not(unix))]
+    {
+        let mut normalized = path.to_string_lossy().into_owned();
+        #[cfg(windows)]
+        {
+            if let Some(rest) = normalized.strip_prefix(r"\\?\UNC\") {
+                normalized = format!(r"\\{rest}");
+            } else if let Some(rest) = normalized.strip_prefix(r"\\?\") {
+                normalized = rest.to_owned();
+            }
+        }
+        normalized = normalized.replace('\\', "/");
+        while normalized.len() > 1 && normalized.ends_with('/') && !is_windows_root(&normalized) {
+            normalized.pop();
+        }
+        Ok(sha256_hex(normalized.as_bytes())[..16].to_owned())
     }
-    Ok(sha256_hex(normalized.as_bytes())[..16].to_owned())
 }
 
+#[cfg(not(unix))]
 fn is_windows_root(path: &str) -> bool {
     if !cfg!(windows) {
         return false;

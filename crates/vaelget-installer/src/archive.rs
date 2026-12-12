@@ -87,6 +87,8 @@ pub struct PersistentRootSink<'a> {
     pub overwrite: bool,
     /// Reuse identical pre-existing regular files without taking ownership.
     pub allow_identical: bool,
+    /// Slot whose files must not be changed while another owner holds it.
+    pub protected_slot: Option<&'a Path>,
     /// Newly created directories (forwarded to `PendingJournal`).
     pub created_dirs: &'a mut Vec<PathBuf>,
     /// Extracted file records (forwarded to `PendingJournal`).
@@ -108,6 +110,7 @@ impl ExtractionSink for PersistentRootSink<'_> {
             executable,
             self.overwrite,
             self.allow_identical,
+            self.protected_slot,
         )?;
         self.extracted_files.push(ExtractedFileRecord {
             abs_path: abs,

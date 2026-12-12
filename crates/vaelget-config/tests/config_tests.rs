@@ -177,6 +177,32 @@ fn project_storage_keys_are_absolute_and_stable_across_creation() {
     assert!(vaelget_config::project_storage_key(Path::new("relative/project")).is_err());
 }
 
+#[cfg(unix)]
+#[test]
+fn project_storage_keys_preserve_non_utf8_and_backslash_bytes() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let temp = tempdir().unwrap();
+    let first = temp
+        .path()
+        .join(std::ffi::OsString::from_vec(vec![b'p', 0x80]));
+    let second = temp
+        .path()
+        .join(std::ffi::OsString::from_vec(vec![b'p', 0x81]));
+    let backslash = temp.path().join(r"a\b");
+    let slash = temp.path().join("a/b");
+    assert_ne!(
+        vaelget_config::project_storage_key(&first).unwrap(),
+        vaelget_config::project_storage_key(&second).unwrap()
+    );
+    assert_ne!(
+        vaelget_config::project_storage_key(&backslash).unwrap(),
+        vaelget_config::project_storage_key(&slash).unwrap()
+    );
+    assert!(vaelget_config::project_storage_key(&temp.path().join("bad\nname")).is_err());
+    assert!(vaelget_config::project_storage_key(&temp.path().join("bad\u{85}name")).is_err());
+}
+
 #[test]
 fn vael_data_home_precedence_and_platform_fallbacks() {
     let temp = tempdir().unwrap();

@@ -17,7 +17,9 @@ pub mod xdg;
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -52,8 +54,27 @@ pub use crate::side_by_side::{
 };
 
 /// Returns the stable ownership identity used to reference-count a shared install slot.
-/// Project identities are derived from the project root; other scopes have one owner each.
+/// Project identities use the canonical or normalized absolute project root; `None` uses
+/// a default project identity. Other scopes have one owner each. The same identity must
+/// be supplied when installing, upgrading, and uninstalling a slot.
+///
 /// Slot lifecycle operations serialize ownership changes with a cross-process slot lock.
+///
+/// ```no_run
+/// use vaelget_core::InstallScope;
+/// use vaelget_installer::{slot_owner_key, register_slot_owner, deregister_slot_owner};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let project = std::env::current_dir()?;
+/// let slot = project.join("store").join("tool").join("1.0");
+/// let owner = slot_owner_key(InstallScope::Project, Some(&project))?;
+/// register_slot_owner(&slot, &owner)?;
+/// // Only remove the slot's contents when this returns true.
+/// let last_owner = deregister_slot_owner(&slot, &owner)?;
+/// # let _ = last_owner;
+/// # Ok(())
+/// # }
+/// ```
 pub fn slot_owner_key(scope: InstallScope, project_root: Option<&Path>) -> Outcome<String> {
     match scope {
         InstallScope::User => Ok("user".to_owned()),
@@ -111,33 +132,39 @@ impl SlotLockGuard {
         let name = slot
             .file_name()
             .ok_or_else(|| CoreError::Installer("shared slot has no name".into()))?;
-        verify_no_symlink_ancestors(parent)?;
-        fs::create_dir_all(parent)?;
-        verify_no_symlink_ancestors(parent)?;
         let mut lock_name = std::ffi::OsString::from(".");
         lock_name.push(name);
         lock_name.push(".vaelget.lock");
-        let path = parent.join(lock_name);
-        verify_no_symlinks_path(Some(parent), &path)?;
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true);
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            options.custom_flags(0x0020_0000);
-        }
-        let file = options.open(&path).map_err(|error| {
+        let file = safety::open_lock_file_nofollow(parent, &lock_name)?;
+        #[cfg(not(unix))]
+        let file = {
+            verify_no_symlink_ancestors(parent)?;
+            safety::ensure_root_dir(parent, &mut Vec::new())?;
+            verify_no_symlink_ancestors(parent)?;
+            let path = parent.join(lock_name);
+            verify_no_symlinks_path(Some(parent), &path)?;
+            let mut options = OpenOptions::new();
+            options.read(true).write(true).create(true);
             #[cfg(unix)]
-            if error.raw_os_error() == Some(libc::ELOOP) {
-                return CoreError::Installer("refusing symlink".into());
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
             }
-            CoreError::Io(error)
-        })?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                options.custom_flags(0x0020_0000);
+            }
+            let file = options.open(&path).map_err(|error| {
+                #[cfg(unix)]
+                if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+                    return CoreError::Installer("refusing symlink".into());
+                }
+                CoreError::Io(error)
+            })?;
+            file
+        };
         let meta = file.metadata()?;
         #[cfg(windows)]
         {
@@ -156,6 +183,7 @@ impl SlotLockGuard {
     }
 }
 
+#[cfg(not(unix))]
 fn verify_no_symlink_ancestors(path: &Path) -> Outcome<()> {
     let mut current = PathBuf::new();
     for component in path.components() {
@@ -211,7 +239,16 @@ fn read_slot_owners(slot_dir: &Path) -> Outcome<BTreeSet<String>> {
 }
 
 /// Registers an owner in the shared slot and returns whether it was newly added.
+///
+/// This function acquires the cross-process slot lock itself and is idempotent.
+/// The owner must be the same stable identifier used for later deregistration.
+/// A caller coordinating a larger transaction must not acquire this lock separately.
 pub fn register_slot_owner(slot_dir: &Path, owner: &str) -> Outcome<bool> {
+    let _lock = SlotLockGuard::acquire(slot_dir)?;
+    register_slot_owner_locked(slot_dir, owner)
+}
+
+pub(crate) fn register_slot_owner_locked(slot_dir: &Path, owner: &str) -> Outcome<bool> {
     if let Some(parent) = slot_dir.parent() {
         verify_no_symlinks_path(None, parent)?;
     }
@@ -230,7 +267,17 @@ pub fn register_slot_owner(slot_dir: &Path, owner: &str) -> Outcome<bool> {
 }
 
 /// Removes an owner and returns true when the slot has no remaining owners.
+///
+/// This function acquires the cross-process slot lock itself. A missing owner is
+/// harmless; `true` also covers an already-empty slot. The lock is released before
+/// returning, so callers must not use this result for unprotected concurrent cleanup;
+/// use the installer lifecycle operations for atomic deregistration and cleanup.
 pub fn deregister_slot_owner(slot_dir: &Path, owner: &str) -> Outcome<bool> {
+    let _lock = SlotLockGuard::acquire(slot_dir)?;
+    deregister_slot_owner_locked(slot_dir, owner)
+}
+
+pub(crate) fn deregister_slot_owner_locked(slot_dir: &Path, owner: &str) -> Outcome<bool> {
     let path = slot_owners_path(slot_dir);
     verify_no_symlinks_path(Some(slot_dir), &path)?;
     match fs::symlink_metadata(&path) {
@@ -287,9 +334,10 @@ pub(crate) fn write_install_bytes(
     executable: bool,
     overwrite: bool,
     allow_identical: bool,
+    protected_slot: Option<&Path>,
 ) -> Outcome<(String, Option<OverwrittenFileBackup>, bool)> {
-    if allow_identical
-        && !overwrite
+    let protected = protected_slot.is_some_and(|slot| path.starts_with(slot));
+    if (protected || (allow_identical && !overwrite))
         && let Some(mut file) = open_regular_nofollow(Some(root), path)?
     {
         let mut current = Vec::new();
@@ -326,6 +374,11 @@ fn mark_shared_metadata(metadata: &str, shared: bool) -> String {
 }
 
 /// Options controlling package installation.
+///
+/// For a shared slot, set both shared fields and use the same stable owner across
+/// lifecycle operations. The installer holds the slot lock through writes, owner
+/// registration and journal commit. Existing bytes in a slot with another owner
+/// cannot be replaced with different bytes, even with `force_overwrite`.
 #[derive(Clone, Debug)]
 pub struct InstallOptions {
     /// Target installation scope.
@@ -357,7 +410,11 @@ pub struct InstallOptions {
     pub shared_slot_owner: Option<String>,
 }
 
-/// Policy and execution context for uninstall scripts.
+/// Policy and execution context for uninstall scripts and shared-slot ownership.
+///
+/// Set `shared_slot_owner` to the same identifier used for installation. Uninstall
+/// locates the slot from recorded artifacts and holds its lock through owner removal,
+/// artifact cleanup and journal update. Other owners retain their shared slot.
 #[derive(Clone, Debug)]
 pub struct UninstallOptions {
     /// Optional roots for applying script actions.
@@ -609,7 +666,7 @@ pub fn upgrade_package_with_metadata<J: InstallJournal>(
     if let (Some(old_slot), Some(owner)) = (old_slot, opts.shared_slot_owner.as_deref())
         && opts.shared_slot_dir.as_ref() != Some(&old_slot)
     {
-        let _ = deregister_slot_owner(&old_slot, owner)?;
+        let _ = deregister_slot_owner_locked(&old_slot, owner)?;
     }
     for art in &integrations {
         if revert_artifact(art).map_err(|e| {
@@ -875,7 +932,7 @@ where
     }
 
     let newly_registered = match (&opts.shared_slot_dir, &opts.shared_slot_owner) {
-        (Some(slot_dir), Some(owner)) => match register_slot_owner(slot_dir, owner) {
+        (Some(slot_dir), Some(owner)) => match register_slot_owner_locked(slot_dir, owner) {
             Ok(added) => added,
             Err(err) => {
                 journal.rollback();
@@ -888,7 +945,7 @@ where
         if newly_registered
             && let (Some(slot_dir), Some(owner)) = (&opts.shared_slot_dir, &opts.shared_slot_owner)
         {
-            let _ = deregister_slot_owner(slot_dir, owner);
+            let _ = deregister_slot_owner_locked(slot_dir, owner);
         }
         journal.rollback();
         return Err(err);
@@ -912,6 +969,12 @@ fn apply_actions(
     let mut extract_budget = ExtractionBudget::default();
     let mut env_lines: Vec<String> = Vec::new();
     let mut env_metadata = Vec::new();
+    let protected_slot = match (&opts.shared_slot_dir, &opts.shared_slot_owner) {
+        (Some(slot), Some(owner)) if read_slot_owners(slot)?.iter().any(|other| other != owner) => {
+            Some(slot.as_path())
+        }
+        _ => None,
+    };
 
     for action in &plan.actions {
         match action {
@@ -957,6 +1020,7 @@ fn apply_actions(
                         *executable,
                         *overwrite || opts.force_overwrite,
                         opts.allow_identical_existing,
+                        protected_slot,
                     )?;
                     journal.record_file(
                         "file",
@@ -1003,6 +1067,7 @@ fn apply_actions(
                             executable,
                             *overwrite || opts.force_overwrite,
                             opts.allow_identical_existing,
+                            protected_slot,
                         )?;
                         journal.record_file(
                             "file",
@@ -1045,6 +1110,7 @@ fn apply_actions(
                         *executable,
                         *overwrite || opts.force_overwrite,
                         opts.allow_identical_existing,
+                        protected_slot,
                     )?;
                     journal.record_file(
                         "file",
@@ -1092,6 +1158,7 @@ fn apply_actions(
                     true,
                     opts.force_overwrite,
                     opts.allow_identical_existing,
+                    protected_slot,
                 )?;
                 journal.record_file(
                     "bin",
@@ -1111,17 +1178,20 @@ fn apply_actions(
                         &mut journal.created_dirs,
                     )?;
                     let shim_body = format!("@echo off\r\n\"%~dp0\\{bin_name}\" %*\r\n");
-                    let (shim_sha, shim_backup) = atomic_write_bytes(
+                    let (shim_sha, shim_backup, shim_reused) = write_install_bytes(
                         &shim_path,
+                        roots.get(SafeRoot::Bin),
                         shim_body.as_bytes(),
                         false,
                         opts.force_overwrite,
+                        opts.allow_identical_existing,
+                        protected_slot,
                     )?;
                     journal.record_file(
                         "bin",
                         shim_path,
                         shim_sha,
-                        r#"{"shim":true}"#,
+                        &mark_shared_metadata(r#"{"shim":true}"#, shim_reused),
                         shim_backup,
                     );
                 }
@@ -1155,6 +1225,7 @@ fn apply_actions(
                     false,
                     opts.force_overwrite,
                     opts.allow_identical_existing,
+                    protected_slot,
                 )?;
                 journal.record_file(
                     "font",
@@ -1197,6 +1268,7 @@ fn apply_actions(
                     false,
                     opts.force_overwrite,
                     opts.allow_identical_existing,
+                    protected_slot,
                 )?;
                 journal.record_file(
                     "icon",
@@ -1265,6 +1337,7 @@ fn apply_actions(
                         executable,
                         opts.force_overwrite,
                         opts.allow_identical_existing,
+                        protected_slot,
                     )?;
                     if abs_dest
                         .extension()
@@ -1348,6 +1421,7 @@ fn apply_actions(
                         executable,
                         opts.force_overwrite,
                         opts.allow_identical_existing,
+                        protected_slot,
                     )?;
                     if opts.target_os == TargetOs::Macos {
                         let _ = register_macos_launch_services(&abs_dest, opts.sandboxed);
@@ -1436,6 +1510,7 @@ fn apply_actions(
                     false,
                     opts.force_overwrite,
                     opts.allow_identical_existing,
+                    protected_slot,
                 )?;
                 journal.record_file(
                     "mime",
@@ -1461,6 +1536,7 @@ fn apply_actions(
                         false,
                         opts.force_overwrite,
                         opts.allow_identical_existing,
+                        protected_slot,
                     )?;
                     journal.record_file(
                         "menu",
@@ -1624,6 +1700,7 @@ fn apply_actions(
                             dest_prefix: &dest_prefix,
                             overwrite: *overwrite || opts.force_overwrite,
                             allow_identical: opts.allow_identical_existing,
+                            protected_slot,
                             created_dirs: &mut journal.created_dirs,
                             extracted_files: &mut extracted,
                         };
@@ -1830,6 +1907,7 @@ fn apply_actions(
                     false,
                     opts.force_overwrite,
                     opts.allow_identical_existing,
+                    protected_slot,
                 )?;
                 journal.record_file(
                     "completion",
@@ -1875,6 +1953,7 @@ fn apply_actions(
                     false,
                     opts.force_overwrite,
                     opts.allow_identical_existing,
+                    protected_slot,
                 )?;
                 journal.record_file(
                     "man",
@@ -1951,6 +2030,7 @@ fn apply_actions(
             false,
             opts.force_overwrite,
             opts.allow_identical_existing,
+            protected_slot,
         )?;
         journal.record_file(
             "env",
@@ -1973,6 +2053,7 @@ fn apply_actions(
             false,
             opts.force_overwrite,
             opts.allow_identical_existing,
+            protected_slot,
         )?;
         journal.record_file(
             "env",
@@ -2228,7 +2309,7 @@ pub fn uninstall_package_with_options<J: InstallJournal>(
         .map(SlotLockGuard::acquire)
         .transpose()?;
     let last_owner = match (&slot_dir, opts.shared_slot_owner.as_deref()) {
-        (Some(slot), Some(owner)) => deregister_slot_owner(slot, owner)?,
+        (Some(slot), Some(owner)) => deregister_slot_owner_locked(slot, owner)?,
         _ => true,
     };
     let mut removed = 0usize;
@@ -2264,7 +2345,7 @@ pub fn uninstall_package_with_options<J: InstallJournal>(
     })();
     if let Err(error) = result {
         if let (Some(slot), Some(owner)) = (&slot_dir, opts.shared_slot_owner.as_deref()) {
-            register_slot_owner(slot, owner)?;
+            register_slot_owner_locked(slot, owner)?;
         }
         return Err(error);
     }
