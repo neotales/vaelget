@@ -11,7 +11,7 @@ use vaelget_config::{
 use vaelget_core::{InstallScope, PackageId, SafeRoot, TargetOs};
 
 #[test]
-fn project_discovery_and_roots_stay_under_project_vget() {
+fn project_discovery_and_shared_roots_stay_under_vael_data_home() {
     let temp = tempdir().unwrap();
     let project = temp.path().join("repo");
     let nested = project.join("src");
@@ -41,7 +41,10 @@ fn project_discovery_and_roots_stay_under_project_vget() {
     let roots = PlatformRoots::resolve_with_project(
         InstallScope::Project,
         TargetOs::Linux,
-        &PlatformEnvBases::default(),
+        &PlatformEnvBases {
+            home: Some(project.clone()),
+            ..Default::default()
+        },
         &package,
         None,
         Some(&project),
@@ -65,18 +68,25 @@ fn project_discovery_and_roots_stay_under_project_vget() {
         SafeRoot::Services,
         SafeRoot::Registry,
     ] {
-        assert!(roots.get(root).starts_with(project.join(".vael/vget")));
+        assert!(
+            roots
+                .get(root)
+                .starts_with(project.join(".local/share/vael"))
+        );
     }
     assert!(
         PlatformRoots::vaelget_state_db_path_with_project(
             InstallScope::Project,
             TargetOs::Linux,
-            &PlatformEnvBases::default(),
+            &PlatformEnvBases {
+                home: Some(project.clone()),
+                ..Default::default()
+            },
             None,
             Some(&project)
         )
         .unwrap()
-        .starts_with(project.join(".vael/vget"))
+        .starts_with(project.join(".local/share/vael"))
     );
     assert!(
         PlatformRoots::vaelget_config_path_with_project(
@@ -89,27 +99,124 @@ fn project_discovery_and_roots_stay_under_project_vget() {
         .unwrap()
         .starts_with(project.join(".vael/vget"))
     );
-    assert!(
+    let data_home = temp.path().join("data-home");
+    let bases = PlatformEnvBases {
+        vael_data_home: Some(data_home.clone()),
+        ..Default::default()
+    };
+    for scope in [InstallScope::User, InstallScope::Project] {
+        assert_eq!(
+            PlatformRoots::installs_root_with_project(
+                scope,
+                TargetOs::Linux,
+                &bases,
+                None,
+                Some(&project)
+            )
+            .unwrap(),
+            data_home.join("installs/vpkg")
+        );
+    }
+    assert_eq!(
         PlatformRoots::installs_root_with_project(
             InstallScope::Project,
             TargetOs::Linux,
-            &PlatformEnvBases::default(),
+            &bases,
+            Some(&temp.path().join("sandbox")),
+            Some(&project)
+        )
+        .unwrap(),
+        temp.path().join("sandbox/vael/installs/vpkg")
+    );
+    assert_eq!(
+        PlatformRoots::shims_dir_with_project(
+            InstallScope::User,
+            TargetOs::Linux,
+            &PlatformEnvBases {
+                home: Some(project.clone()),
+                ..bases.clone()
+            },
             None,
             Some(&project)
         )
-        .unwrap()
-        .starts_with(project.join(".vael/vget"))
+        .unwrap(),
+        project.join(".local/bin")
     );
-    assert!(
+    assert_eq!(
+        PlatformRoots::shims_dir_with_project(
+            InstallScope::Global,
+            TargetOs::Linux,
+            &bases,
+            None,
+            Some(&project)
+        )
+        .unwrap(),
+        Path::new("/usr/local/bin")
+    );
+    assert_eq!(
         PlatformRoots::shims_dir_with_project(
             InstallScope::Project,
             TargetOs::Linux,
-            &PlatformEnvBases::default(),
+            &bases,
             None,
             Some(&project)
         )
-        .unwrap()
-        .starts_with(project.join(".vael/vget"))
+        .unwrap(),
+        data_home.join("shims")
+    );
+}
+
+#[test]
+fn vael_data_home_precedence_and_platform_fallbacks() {
+    let temp = tempdir().unwrap();
+    let home = temp.path().join("home");
+    let xdg = temp.path().join("xdg");
+    let explicit = temp.path().join("explicit");
+    let bases = PlatformEnvBases {
+        home: Some(home.clone()),
+        xdg_data_home: Some(xdg.clone()),
+        vael_data_home: Some(explicit.clone()),
+        user_profile: Some(home.clone()),
+        local_app_data: Some(temp.path().join("local")),
+        ..Default::default()
+    };
+    assert_eq!(
+        PlatformRoots::vael_data_home(TargetOs::Linux, &bases, None).unwrap(),
+        explicit
+    );
+    let bases = PlatformEnvBases {
+        home: Some(home.clone()),
+        xdg_data_home: Some(xdg.clone()),
+        ..Default::default()
+    };
+    assert_eq!(
+        PlatformRoots::vael_data_home(TargetOs::Linux, &bases, None).unwrap(),
+        xdg.join("vael")
+    );
+    let bases = PlatformEnvBases {
+        home: Some(home.clone()),
+        ..Default::default()
+    };
+    assert_eq!(
+        PlatformRoots::vael_data_home(TargetOs::Linux, &bases, None).unwrap(),
+        home.join(".local/share/vael")
+    );
+    let bases = PlatformEnvBases {
+        user_profile: Some(home.clone()),
+        ..Default::default()
+    };
+    assert_eq!(
+        PlatformRoots::vael_data_home(TargetOs::Windows, &bases, None).unwrap(),
+        home.join(".local/share/vael")
+    );
+    let local = temp.path().join("local");
+    let bases = PlatformEnvBases {
+        local_app_data: Some(local.clone()),
+        ..Default::default()
+    };
+    assert_eq!(
+        PlatformRoots::vael_data_home(TargetOs::Windows, &bases, None).unwrap(),
+        local.join("vael")
     );
 }
 
@@ -296,11 +403,11 @@ fn resolves_versioned_side_by_side_and_extended_roots() {
     .unwrap();
     assert_eq!(
         sbs_v1.get(SafeRoot::Bin),
-        Path::new("/tmp/sbs/user/installs/ripgrep/14.1.0/bin")
+        Path::new("/tmp/sbs/vael/installs/vpkg/ripgrep/14.1.0/bin")
     );
     assert_eq!(
         sbs_v1.get(SafeRoot::Data),
-        Path::new("/tmp/sbs/user/installs/ripgrep/14.1.0/data")
+        Path::new("/tmp/sbs/vael/installs/vpkg/ripgrep/14.1.0/data")
     );
     assert_eq!(sbs_v1.get(SafeRoot::Env), Path::new("/tmp/sbs/user/env.d"));
 

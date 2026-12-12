@@ -7,7 +7,8 @@
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
-use vaelget_core::{CoreError, Outcome, ProviderId};
+use std::path::Path;
+use vaelget_core::{CoreError, Outcome, ProviderId, sha256_hex};
 
 mod diagnostic;
 mod neoenv;
@@ -25,6 +26,29 @@ pub use roots::{
     ResolvedBinRoot, XdgPaths, discover_project_root, parse_xdg_user_dirs_desktop,
     resolve_bin_root,
 };
+
+/// Creates a stable key for project-scoped state without exposing the project path.
+pub fn project_storage_key(project_root: &Path) -> Outcome<String> {
+    if project_root.as_os_str().is_empty()
+        || project_root.to_string_lossy().chars().any(char::is_control)
+    {
+        return Err(invalid("invalid project root path"));
+    }
+    let path = if project_root.is_dir() {
+        std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf())
+    } else {
+        project_root.to_path_buf()
+    };
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    Ok(sha256_hex(normalized.as_bytes())[..16].to_owned())
+}
+
+fn validate_root(path: &Path, _label: &str) -> Outcome<()> {
+    if path.as_os_str().is_empty() || path.to_string_lossy().chars().any(char::is_control) {
+        return Err(invalid("invalid root path"));
+    }
+    Ok(())
+}
 
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 const MAX_ENTRIES: usize = 1024;

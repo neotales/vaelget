@@ -49,6 +49,21 @@ pub use crate::side_by_side::{
     strip_dir_from_path, uninstall_version, uninstall_version_with_project,
 };
 
+/// Returns the stable ownership identity used to reference-count a shared install slot.
+pub fn slot_owner_key(scope: InstallScope, project_root: Option<&Path>) -> Outcome<String> {
+    match scope {
+        InstallScope::User => Ok("user".to_owned()),
+        InstallScope::Global => Ok("global".to_owned()),
+        InstallScope::Project => match project_root {
+            Some(path) => Ok(format!(
+                "project:{}",
+                vaelget_config::project_storage_key(path)?
+            )),
+            None => Ok("project:default".to_owned()),
+        },
+    }
+}
+
 use crate::archive::{
     EphemeralDirSink, ExtractedFileRecord, ExtractionBudget, PersistentRootSink,
     extract_archive_file,
@@ -78,6 +93,152 @@ use crate::xdg::{
     refresh_icon_cache, refresh_mime_database, register_xdg_mime_default, replay_xdg_refresh,
 };
 
+const OWNERS_FILE: &str = ".vaelget-owners.json";
+
+#[derive(Serialize, Deserialize)]
+struct SlotOwners {
+    owners: BTreeSet<String>,
+}
+
+fn slot_owners_path(slot_dir: &Path) -> PathBuf {
+    slot_dir.join(OWNERS_FILE)
+}
+
+fn read_slot_owners(slot_dir: &Path) -> Outcome<BTreeSet<String>> {
+    let path = slot_owners_path(slot_dir);
+    verify_no_symlinks_path(Some(slot_dir), &path)?;
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<SlotOwners>(&bytes)
+            .map(|record| record.owners)
+            .map_err(|error| CoreError::Installer(format!("invalid shared slot owners: {error}"))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Registers an owner in the shared slot and returns whether it was newly added.
+pub fn register_slot_owner(slot_dir: &Path, owner: &str) -> Outcome<bool> {
+    if let Some(parent) = slot_dir.parent() {
+        verify_no_symlinks_path(None, parent)?;
+    }
+    fs::create_dir_all(slot_dir)?;
+    if let Some(parent) = slot_dir.parent() {
+        verify_no_symlinks_path(Some(parent), slot_dir)?;
+    }
+    let mut owners = read_slot_owners(slot_dir)?;
+    let inserted = owners.insert(owner.to_owned());
+    if inserted {
+        let bytes = serde_json::to_vec(&SlotOwners { owners })
+            .map_err(|error| CoreError::Installer(error.to_string()))?;
+        atomic_write_bytes(&slot_owners_path(slot_dir), &bytes, false, true)?;
+    }
+    Ok(inserted)
+}
+
+/// Removes an owner and returns true when the slot has no remaining owners.
+pub fn deregister_slot_owner(slot_dir: &Path, owner: &str) -> Outcome<bool> {
+    let path = slot_owners_path(slot_dir);
+    verify_no_symlinks_path(Some(slot_dir), &path)?;
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error.into()),
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return Err(CoreError::Installer(
+                "shared slot owners file is not a regular file".to_owned(),
+            ));
+        }
+        Ok(_) => {}
+    }
+    let mut owners = read_slot_owners(slot_dir)?;
+    owners.remove(owner);
+    if owners.is_empty() {
+        fs::remove_file(&path)?;
+        Ok(true)
+    } else {
+        let bytes = serde_json::to_vec(&SlotOwners { owners })
+            .map_err(|error| CoreError::Installer(error.to_string()))?;
+        atomic_write_bytes(&path, &bytes, false, true)?;
+        Ok(false)
+    }
+}
+
+/// Finds a likely shared slot by bounded ancestor search over non-metadata artifacts.
+pub fn find_slot_dir_from_artifacts(artifacts: &[InstalledArtifact]) -> Option<PathBuf> {
+    for artifact in artifacts
+        .iter()
+        .filter(|artifact| artifact.sha256.is_some())
+    {
+        let mut ancestor = Path::new(&artifact.path).parent();
+        for _ in 0..16 {
+            let Some(path) = ancestor else {
+                break;
+            };
+            let owners_path = slot_owners_path(path);
+            if verify_no_symlinks_path(Some(path), &owners_path).is_ok()
+                && fs::symlink_metadata(&owners_path)
+                    .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+            {
+                return Some(path.to_path_buf());
+            }
+            ancestor = path.parent();
+        }
+    }
+    None
+}
+
+pub(crate) fn write_install_bytes(
+    path: &Path,
+    root: &Path,
+    bytes: &[u8],
+    executable: bool,
+    overwrite: bool,
+    allow_identical: bool,
+) -> Outcome<(String, Option<OverwrittenFileBackup>, bool)> {
+    if allow_identical && !overwrite {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                verify_no_symlinks_path(Some(root), path)?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(CoreError::Installer(
+                        "refusing to reuse non-regular install destination".into(),
+                    ));
+                }
+                let current = fs::read(path)?;
+                let sha = vaelget_core::sha256_hex(bytes);
+                if vaelget_core::sha256_hex(&current) != sha {
+                    return Err(CoreError::Installer(
+                        "refusing different content in shared install slot".into(),
+                    ));
+                }
+                #[cfg(unix)]
+                if executable {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut permissions = meta.permissions();
+                    permissions.set_mode(permissions.mode() | 0o111);
+                    fs::set_permissions(path, permissions)?;
+                }
+                return Ok((sha, None, true));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let (sha, backup) = atomic_write_bytes(path, bytes, executable, overwrite)?;
+    Ok((sha, backup, false))
+}
+
+fn mark_shared_metadata(metadata: &str, shared: bool) -> String {
+    if !shared {
+        return metadata.to_owned();
+    }
+    let mut value = serde_json::from_str::<serde_json::Value>(metadata)
+        .unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(object) = value.as_object_mut() {
+        object.insert("shared".to_owned(), serde_json::Value::Bool(true));
+    }
+    value.to_string()
+}
+
 /// Options controlling package installation.
 #[derive(Clone, Debug)]
 pub struct InstallOptions {
@@ -99,6 +260,12 @@ pub struct InstallOptions {
     pub demands: ManifestDemands,
     /// Feature enablement toggles (`config.features` / CLI flags).
     pub features: FeatureFlags,
+    /// Reuse byte-identical unmanaged files in a shared version slot.
+    pub allow_identical_existing: bool,
+    /// Shared version directory whose owners are tracked.
+    pub shared_slot_dir: Option<PathBuf>,
+    /// Owner identifier registered in the shared version directory.
+    pub shared_slot_owner: Option<String>,
 }
 
 /// Policy and execution context for uninstall scripts.
@@ -118,6 +285,8 @@ pub struct UninstallOptions {
     pub target_os: TargetOs,
     /// Execution target architecture.
     pub target_arch: TargetArch,
+    /// Owner identifier to deregister from a shared version slot.
+    pub shared_slot_owner: Option<String>,
 }
 
 impl Default for UninstallOptions {
@@ -130,6 +299,7 @@ impl Default for UninstallOptions {
             sandboxed: false,
             target_os: TargetOs::current(),
             target_arch: TargetArch::current(),
+            shared_slot_owner: None,
         }
     }
 }
@@ -193,6 +363,13 @@ pub fn upgrade_package_with_metadata<J: InstallJournal>(
         .get_installed(id, opts.scope)?
         .ok_or_else(|| CoreError::Installer(format!("package {id} is not installed")))?;
     let artifacts = store.get_artifacts(id, opts.scope)?;
+    let old_slot = find_slot_dir_from_artifacts(&artifacts);
+    let preserve_old_slot = match old_slot.as_ref() {
+        Some(slot) if opts.shared_slot_dir.as_ref() != Some(slot) => read_slot_owners(slot)?
+            .iter()
+            .any(|owner| Some(owner.as_str()) != opts.shared_slot_owner.as_deref()),
+        _ => false,
+    };
     let manifest_toml = compiled.manifest.to_toml_string()?;
     let mut backups = Vec::new();
     let mut dirs = Vec::new();
@@ -248,6 +425,14 @@ pub fn upgrade_package_with_metadata<J: InstallJournal>(
                 .collect();
             let mut merged = new_artifacts.to_vec();
             for art in &artifacts {
+                if preserve_old_slot
+                    && old_slot
+                        .as_ref()
+                        .is_some_and(|slot| Path::new(&art.path).starts_with(slot))
+                {
+                    merged.push(art.clone());
+                    continue;
+                }
                 if art.kind == "dir"
                     && new_artifacts
                         .iter()
@@ -261,6 +446,13 @@ pub fn upgrade_package_with_metadata<J: InstallJournal>(
                 art.seq = index as i64 + 1;
             }
             for art in artifacts.iter().rev() {
+                if preserve_old_slot
+                    && old_slot
+                        .as_ref()
+                        .is_some_and(|slot| Path::new(&art.path).starts_with(slot))
+                {
+                    continue;
+                }
                 if paths.contains(&(art.kind.as_str(), art.path.as_str()))
                     || (art.kind == "dir"
                         && new_artifacts
@@ -323,6 +515,11 @@ pub fn upgrade_package_with_metadata<J: InstallJournal>(
             return Err(err);
         }
     };
+    if let (Some(old_slot), Some(owner)) = (old_slot, opts.shared_slot_owner.as_deref())
+        && opts.shared_slot_dir.as_ref() != Some(&old_slot)
+    {
+        let _ = deregister_slot_owner(&old_slot, owner)?;
+    }
     for art in &integrations {
         if revert_artifact(art).map_err(|e| {
             CoreError::Installer(format!(
@@ -405,7 +602,13 @@ impl PendingJournal {
         backup: Option<OverwrittenFileBackup>,
     ) {
         self.flush_new_dirs();
-        self.owned_paths.insert(path.clone());
+        let shared = serde_json::from_str::<serde_json::Value>(meta)
+            .ok()
+            .and_then(|metadata| metadata.get("shared").and_then(|value| value.as_bool()))
+            .unwrap_or(false);
+        if !shared {
+            self.owned_paths.insert(path.clone());
+        }
         if let Some(b) = backup {
             self.backups.push(b);
         }
@@ -560,7 +763,22 @@ where
         return Err(err);
     }
 
+    let newly_registered = match (&opts.shared_slot_dir, &opts.shared_slot_owner) {
+        (Some(slot_dir), Some(owner)) => match register_slot_owner(slot_dir, owner) {
+            Ok(added) => added,
+            Err(err) => {
+                journal.rollback();
+                return Err(err);
+            }
+        },
+        _ => false,
+    };
     if let Err(err) = commit(&journal.artifacts) {
+        if newly_registered
+            && let (Some(slot_dir), Some(owner)) = (&opts.shared_slot_dir, &opts.shared_slot_owner)
+        {
+            let _ = deregister_slot_owner(slot_dir, owner);
+        }
         journal.rollback();
         return Err(err);
     }
@@ -621,13 +839,21 @@ fn apply_actions(
                         &rel_dest,
                         &mut journal.created_dirs,
                     )?;
-                    let (sha, backup) = atomic_write_bytes(
+                    let (sha, backup, reused) = write_install_bytes(
                         &abs_dest,
+                        roots.get(*root),
                         &bytes,
                         *executable,
                         *overwrite || opts.force_overwrite,
+                        opts.allow_identical_existing,
                     )?;
-                    journal.record_file("file", abs_dest, sha, "{}", backup);
+                    journal.record_file(
+                        "file",
+                        abs_dest,
+                        sha,
+                        if reused { r#"{"shared":true}"# } else { "{}" },
+                        backup,
+                    );
                 }
             }
             InstallAction::CopyDir {
@@ -659,13 +885,21 @@ fn apply_actions(
                             &combined,
                             &mut journal.created_dirs,
                         )?;
-                        let (sha, backup) = atomic_write_bytes(
+                        let (sha, backup, reused) = write_install_bytes(
                             &abs_dest,
+                            roots.get(*root),
                             &bytes,
                             executable,
                             *overwrite || opts.force_overwrite,
+                            opts.allow_identical_existing,
                         )?;
-                        journal.record_file("file", abs_dest, sha, "{}", backup);
+                        journal.record_file(
+                            "file",
+                            abs_dest,
+                            sha,
+                            if reused { r#"{"shared":true}"# } else { "{}" },
+                            backup,
+                        );
                     }
                 }
             }
@@ -693,13 +927,21 @@ fn apply_actions(
                         &rel_dest,
                         &mut journal.created_dirs,
                     )?;
-                    let (sha, backup) = atomic_write_bytes(
+                    let (sha, backup, reused) = write_install_bytes(
                         &abs_dest,
+                        roots.get(*root),
                         content.as_bytes(),
                         *executable,
                         *overwrite || opts.force_overwrite,
+                        opts.allow_identical_existing,
                     )?;
-                    journal.record_file("file", abs_dest, sha, "{}", backup);
+                    journal.record_file(
+                        "file",
+                        abs_dest,
+                        sha,
+                        if reused { r#"{"shared":true}"# } else { "{}" },
+                        backup,
+                    );
                 }
             }
             InstallAction::InstallBin { src, name } => {
@@ -732,9 +974,21 @@ fn apply_actions(
                     Path::new(&bin_name),
                     &mut journal.created_dirs,
                 )?;
-                let (sha, backup) =
-                    atomic_write_bytes(&abs_dest, &bytes, true, opts.force_overwrite)?;
-                journal.record_file("bin", abs_dest.clone(), sha, "{}", backup);
+                let (sha, backup, reused) = write_install_bytes(
+                    &abs_dest,
+                    roots.get(SafeRoot::Bin),
+                    &bytes,
+                    true,
+                    opts.force_overwrite,
+                    opts.allow_identical_existing,
+                )?;
+                journal.record_file(
+                    "bin",
+                    abs_dest.clone(),
+                    sha,
+                    if reused { r#"{"shared":true}"# } else { "{}" },
+                    backup,
+                );
 
                 if opts.target_os == TargetOs::Windows
                     && !bin_name.to_ascii_lowercase().ends_with(".exe")
@@ -783,9 +1037,21 @@ fn apply_actions(
                     Path::new(&font_name),
                     &mut journal.created_dirs,
                 )?;
-                let (sha, backup) =
-                    atomic_write_bytes(&abs_dest, &bytes, false, opts.force_overwrite)?;
-                journal.record_file("font", abs_dest, sha, "{}", backup);
+                let (sha, backup, reused) = write_install_bytes(
+                    &abs_dest,
+                    fonts_root,
+                    &bytes,
+                    false,
+                    opts.force_overwrite,
+                    opts.allow_identical_existing,
+                )?;
+                journal.record_file(
+                    "font",
+                    abs_dest,
+                    sha,
+                    &mark_shared_metadata("{}", reused),
+                    backup,
+                );
                 if refresh_font_cache(
                     fonts_root,
                     opts.target_os,
@@ -813,9 +1079,21 @@ fn apply_actions(
                 };
                 let icons_root = roots.get(SafeRoot::Icons);
                 let abs_dest = resolve_contained_file(icons_root, &rel, &mut journal.created_dirs)?;
-                let (sha, backup) =
-                    atomic_write_bytes(&abs_dest, &bytes, false, opts.force_overwrite)?;
-                journal.record_file("icon", abs_dest, sha, "{}", backup);
+                let (sha, backup, reused) = write_install_bytes(
+                    &abs_dest,
+                    icons_root,
+                    &bytes,
+                    false,
+                    opts.force_overwrite,
+                    opts.allow_identical_existing,
+                )?;
+                journal.record_file(
+                    "icon",
+                    abs_dest,
+                    sha,
+                    &mark_shared_metadata("{}", reused),
+                    backup,
+                );
                 if refresh_icon_cache(
                     icons_root,
                     opts.target_os,
@@ -869,8 +1147,14 @@ fn apply_actions(
                     let rel = validate_relative_path(&rel_name)?;
                     let abs_dest =
                         resolve_contained_file(desktop_root, &rel, &mut journal.created_dirs)?;
-                    let (sha, backup) =
-                        atomic_write_bytes(&abs_dest, &body, executable, opts.force_overwrite)?;
+                    let (sha, backup, reused) = write_install_bytes(
+                        &abs_dest,
+                        desktop_root,
+                        &body,
+                        executable,
+                        opts.force_overwrite,
+                        opts.allow_identical_existing,
+                    )?;
                     if abs_dest
                         .extension()
                         .and_then(|s| s.to_str())
@@ -886,7 +1170,13 @@ fn apply_actions(
                     if opts.target_os == TargetOs::Macos {
                         let _ = register_macos_launch_services(&abs_dest, opts.sandboxed);
                     }
-                    journal.record_file("desktop", abs_dest, sha, "{}", backup);
+                    journal.record_file(
+                        "desktop",
+                        abs_dest,
+                        sha,
+                        &mark_shared_metadata("{}", reused),
+                        backup,
+                    );
                 }
                 if opts.target_os == TargetOs::Windows
                     && let Some(lnk_path) = create_windows_lnk_shortcut(
@@ -940,12 +1230,24 @@ fn apply_actions(
                     let rel = validate_relative_path(&rel_name)?;
                     let abs_dest =
                         resolve_contained_file(menu_root, &rel, &mut journal.created_dirs)?;
-                    let (sha, backup) =
-                        atomic_write_bytes(&abs_dest, &body, executable, opts.force_overwrite)?;
+                    let (sha, backup, reused) = write_install_bytes(
+                        &abs_dest,
+                        menu_root,
+                        &body,
+                        executable,
+                        opts.force_overwrite,
+                        opts.allow_identical_existing,
+                    )?;
                     if opts.target_os == TargetOs::Macos {
                         let _ = register_macos_launch_services(&abs_dest, opts.sandboxed);
                     }
-                    journal.record_file("menu", abs_dest, sha, "{}", backup);
+                    journal.record_file(
+                        "menu",
+                        abs_dest,
+                        sha,
+                        &mark_shared_metadata("{}", reused),
+                        backup,
+                    );
                 }
                 if opts.target_os == TargetOs::Windows
                     && let Some(lnk_path) = create_windows_lnk_shortcut(
@@ -1011,14 +1313,26 @@ fn apply_actions(
                 let rel = validate_relative_path(&rel_name)?;
                 let mime_root = roots.get(SafeRoot::Mime);
                 let abs_dest = resolve_contained_file(mime_root, &rel, &mut journal.created_dirs)?;
-                let (sha, backup) =
-                    atomic_write_bytes(&abs_dest, &body, false, opts.force_overwrite)?;
                 let meta = serde_json::json!({
                     "extension": norm_ext,
                     "mime_type": mime_type,
                 })
                 .to_string();
-                journal.record_file("mime", abs_dest, sha, &meta, backup);
+                let (sha, backup, reused) = write_install_bytes(
+                    &abs_dest,
+                    mime_root,
+                    &body,
+                    false,
+                    opts.force_overwrite,
+                    opts.allow_identical_existing,
+                )?;
+                journal.record_file(
+                    "mime",
+                    abs_dest,
+                    sha,
+                    &mark_shared_metadata(&meta, reused),
+                    backup,
+                );
 
                 if matches!(opts.target_os, TargetOs::Linux | TargetOs::Any) {
                     let (handler_rel, handler_body) =
@@ -1029,13 +1343,21 @@ fn apply_actions(
                         Path::new(&handler_rel),
                         &mut journal.created_dirs,
                     )?;
-                    let (h_sha, h_backup) = atomic_write_bytes(
+                    let (h_sha, h_backup, h_reused) = write_install_bytes(
                         &handler_path,
+                        menu_root,
                         &handler_body,
                         false,
                         opts.force_overwrite,
+                        opts.allow_identical_existing,
                     )?;
-                    journal.record_file("menu", handler_path, h_sha, &meta, h_backup);
+                    journal.record_file(
+                        "menu",
+                        handler_path,
+                        h_sha,
+                        &mark_shared_metadata(&meta, h_reused),
+                        h_backup,
+                    );
 
                     if refresh_mime_database(
                         mime_root,
@@ -1190,6 +1512,7 @@ fn apply_actions(
                             root: roots.get(*root),
                             dest_prefix: &dest_prefix,
                             overwrite: *overwrite || opts.force_overwrite,
+                            allow_identical: opts.allow_identical_existing,
                             created_dirs: &mut journal.created_dirs,
                             extracted_files: &mut extracted,
                         };
@@ -1204,7 +1527,13 @@ fn apply_actions(
                     }
                     journal.flush_new_dirs();
                     for rec in extracted {
-                        journal.record_file("file", rec.abs_path, rec.sha256, "{}", rec.backup);
+                        journal.record_file(
+                            "file",
+                            rec.abs_path,
+                            rec.sha256,
+                            &mark_shared_metadata("{}", rec.shared),
+                            rec.backup,
+                        );
                     }
                 }
             }
@@ -1381,10 +1710,23 @@ fn apply_actions(
                     &rel,
                     &mut journal.created_dirs,
                 )?;
-                let (sha, backup) =
-                    atomic_write_bytes(&abs_dest, &bytes, false, opts.force_overwrite)?;
                 let meta = serde_json::json!({ "shell": shell.as_str() }).to_string();
-                journal.record_file("completion", abs_dest, sha, &meta, backup);
+                let completion_root = roots.get(SafeRoot::Completions);
+                let (sha, backup, reused) = write_install_bytes(
+                    &abs_dest,
+                    completion_root,
+                    &bytes,
+                    false,
+                    opts.force_overwrite,
+                    opts.allow_identical_existing,
+                )?;
+                journal.record_file(
+                    "completion",
+                    abs_dest,
+                    sha,
+                    &mark_shared_metadata(&meta, reused),
+                    backup,
+                );
             }
             InstallAction::InstallManPage { src, section, name } => {
                 if opts.target_os == TargetOs::Windows {
@@ -1413,10 +1755,23 @@ fn apply_actions(
                     &rel,
                     &mut journal.created_dirs,
                 )?;
-                let (sha, backup) =
-                    atomic_write_bytes(&abs_dest, &bytes, false, opts.force_overwrite)?;
                 let meta = serde_json::json!({ "section": section }).to_string();
-                journal.record_file("man", abs_dest, sha, &meta, backup);
+                let man_root = roots.get(SafeRoot::Man);
+                let (sha, backup, reused) = write_install_bytes(
+                    &abs_dest,
+                    man_root,
+                    &bytes,
+                    false,
+                    opts.force_overwrite,
+                    opts.allow_identical_existing,
+                )?;
+                journal.record_file(
+                    "man",
+                    abs_dest,
+                    sha,
+                    &mark_shared_metadata(&meta, reused),
+                    backup,
+                );
             }
             InstallAction::SetEnv { key, value } => {
                 validate_env_key(key)?;
@@ -1477,9 +1832,22 @@ fn apply_actions(
             Path::new(&filename),
             &mut journal.created_dirs,
         )?;
-        let (sha, backup) =
-            atomic_write_bytes(&env_path, body.as_bytes(), false, opts.force_overwrite)?;
-        journal.record_file("env", env_path, sha, "{}", backup);
+        let env_root = roots.get(SafeRoot::Env);
+        let (sha, backup, reused) = write_install_bytes(
+            &env_path,
+            env_root,
+            body.as_bytes(),
+            false,
+            opts.force_overwrite,
+            opts.allow_identical_existing,
+        )?;
+        journal.record_file(
+            "env",
+            env_path,
+            sha,
+            &mark_shared_metadata("{}", reused),
+            backup,
+        );
         let metadata_path = resolve_contained_file(
             roots.get(SafeRoot::Env),
             Path::new(&format!("vaelget-{}.json", plan.package_id.as_str())),
@@ -1487,9 +1855,21 @@ fn apply_actions(
         )?;
         let metadata =
             serde_json::to_vec(&env_metadata).map_err(|e| CoreError::Installer(e.to_string()))?;
-        let (sha, backup) =
-            atomic_write_bytes(&metadata_path, &metadata, false, opts.force_overwrite)?;
-        journal.record_file("env", metadata_path, sha, "{}", backup);
+        let (sha, backup, reused) = write_install_bytes(
+            &metadata_path,
+            env_root,
+            &metadata,
+            false,
+            opts.force_overwrite,
+            opts.allow_identical_existing,
+        )?;
+        journal.record_file(
+            "env",
+            metadata_path,
+            sha,
+            &mark_shared_metadata("{}", reused),
+            backup,
+        );
     }
 
     Ok(())
@@ -1716,14 +2096,87 @@ pub fn uninstall_package_with_options<J: InstallJournal>(
         }
     }
     let artifacts = store.get_artifacts(id, scope)?;
+    let slot_dir_to_cleanup = if let Some(owner) = opts.shared_slot_owner.as_deref() {
+        let slot_dir = find_slot_dir_from_artifacts(&artifacts).or_else(|| {
+            opts.roots
+                .as_ref()
+                .and_then(|roots| roots.get(SafeRoot::Bin).parent().map(Path::to_path_buf))
+                .filter(|path| {
+                    let owners = slot_owners_path(path);
+                    verify_no_symlinks_path(Some(path), &owners).is_ok()
+                        && fs::symlink_metadata(owners).is_ok_and(|metadata| {
+                            metadata.is_file() && !metadata.file_type().is_symlink()
+                        })
+                })
+        });
+        if let Some(slot_dir) = slot_dir {
+            if !deregister_slot_owner(&slot_dir, owner)? {
+                store.remove_installed(id, scope)?;
+                return Ok(0);
+            }
+            Some(slot_dir)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let mut removed = 0usize;
     for art in artifacts.iter().rev() {
-        if revert_artifact(art)? {
+        let mut final_owner_artifact = art.clone();
+        if serde_json::from_str::<serde_json::Value>(&art.metadata_json)
+            .ok()
+            .and_then(|metadata| metadata.get("shared").and_then(|value| value.as_bool()))
+            .unwrap_or(false)
+        {
+            final_owner_artifact.metadata_json = "{}".to_owned();
+        }
+        if revert_artifact(&final_owner_artifact)? {
             removed += 1;
+        }
+    }
+    if let Some(slot_dir) = slot_dir_to_cleanup {
+        remove_empty_directory_tree(&slot_dir, 0)?;
+        if let Some(package_dir) = slot_dir.parent() {
+            remove_empty_directory_tree(package_dir, 0)?;
         }
     }
     store.remove_installed(id, scope)?;
     Ok(removed)
+}
+
+pub(crate) fn remove_empty_directory_tree(path: &Path, depth: usize) -> Outcome<()> {
+    if depth > 64 {
+        return Ok(());
+    }
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let child = entry.path();
+        let child_metadata = fs::symlink_metadata(&child)?;
+        if child_metadata.is_dir() && !child_metadata.file_type().is_symlink() {
+            remove_empty_directory_tree(&child, depth + 1)?;
+        }
+    }
+    match fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub(crate) fn revert_artifact(art: &InstalledArtifact) -> Outcome<bool> {

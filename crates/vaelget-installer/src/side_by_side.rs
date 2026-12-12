@@ -27,7 +27,10 @@ use crate::safety::{
     atomic_write_bytes, ensure_removable_permissions, resolve_contained_file,
     verify_no_symlinks_path,
 };
-use crate::{InstallReport, execute_plan_with_commit, revert_artifact};
+use crate::{
+    InstallReport, deregister_slot_owner, execute_plan_with_commit, remove_empty_directory_tree,
+    revert_artifact, slot_owner_key,
+};
 
 /// Result returned by [`install_side_by_side`] and [`install_binary_side_by_side`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -167,25 +170,31 @@ pub fn commit_compiled_side_by_side_with_project<J: InstallJournal>(
     let version = &compiled.manifest.package.version;
     let scope = compiled.plan.scope;
     let os = compiled.plan.target.os;
-    let version_dir =
-        PlatformRoots::installs_root_with_project(scope, os, bases, sandbox_root, project_root)?
-            .join(id.as_str())
-            .join(validate_filename(version)?);
-    let versioned_roots =
-        PlatformRoots::resolve_with_project(scope, os, bases, id, sandbox_root, project_root)?;
-    let versioned_roots = [
-        (SafeRoot::Bin, "bin"),
-        (SafeRoot::App, "app"),
-        (SafeRoot::Data, "data"),
-        (SafeRoot::Config, "config"),
-        (SafeRoot::Cache, "cache"),
-    ]
-    .into_iter()
-    .fold(versioned_roots, |roots, (root, dir)| {
-        roots.with_override(root, version_dir.join(dir))
-    });
+    let version_dir = PlatformRoots::version_dir_with_project(
+        scope,
+        os,
+        bases,
+        id,
+        version,
+        sandbox_root,
+        project_root,
+    )?;
+    let versioned_roots = PlatformRoots::resolve_versioned_with_project(
+        scope,
+        os,
+        bases,
+        id,
+        version,
+        sandbox_root,
+        project_root,
+    )?;
 
-    let install_opts = compiled.install_options(force_overwrite, sandbox_root.is_some());
+    let mut install_opts = compiled.install_options(force_overwrite, sandbox_root.is_some());
+    if scope == InstallScope::Project {
+        install_opts.allow_identical_existing = true;
+        install_opts.shared_slot_dir = Some(version_dir.clone());
+        install_opts.shared_slot_owner = Some(slot_owner_key(scope, project_root)?.to_owned());
+    }
     let plan = compiled.plan.clone();
 
     let existing = if force_overwrite {
@@ -305,6 +314,13 @@ pub fn activate_version_with_project<J: InstallJournal>(
         ))
     })?;
 
+    if scope == InstallScope::Project {
+        journal.set_active_version(id, version, scope)?;
+        return journal
+            .get_version(id, version, scope)?
+            .ok_or_else(|| CoreError::Installer("activated version record vanished".to_owned()));
+    }
+
     let all_versions = journal.list_versions(Some(id), Some(scope))?;
     let shim_dir =
         PlatformRoots::shims_dir_with_project(scope, target_os, bases, sandbox_root, project_root)?;
@@ -386,31 +402,57 @@ pub fn uninstall_version_with_project<J: InstallJournal>(
     })?;
 
     let artifacts = journal.get_version_artifacts(id, version, scope)?;
+    if scope == InstallScope::Project {
+        let slot = PathBuf::from(&target.install_dir);
+        let owner = slot_owner_key(scope, project_root)?;
+        let last_owner = deregister_slot_owner(&slot, &owner)?;
+        if !last_owner {
+            journal.remove_version(id, version, scope)?;
+            return Ok(0);
+        }
+    }
     let mut removed = 0usize;
     for art in artifacts.iter().rev() {
-        if revert_artifact(art)? {
+        let mut final_owner_artifact = art.clone();
+        if serde_json::from_str::<serde_json::Value>(&art.metadata_json)
+            .ok()
+            .and_then(|metadata| metadata.get("shared").and_then(|value| value.as_bool()))
+            .unwrap_or(false)
+        {
+            final_owner_artifact.metadata_json = "{}".to_owned();
+        }
+        if revert_artifact(&final_owner_artifact)? {
             removed += 1;
         }
     }
 
     // Remove the empty version root directory (<installs>/<id>/<version>) if leftover.
     let ver_dir = Path::new(&target.install_dir);
-    if ver_dir.exists() {
+    if scope == InstallScope::Project {
+        remove_empty_directory_tree(ver_dir, 0)?;
+    } else if ver_dir.exists() {
         let _ = fs::remove_dir(ver_dir);
+    }
+    if scope == InstallScope::Project
+        && let Some(package_dir) = ver_dir.parent()
+    {
+        remove_empty_directory_tree(package_dir, 0)?;
     }
 
     journal.remove_version(id, version, scope)?;
 
     if target.active {
-        let shim_dir = PlatformRoots::shims_dir_with_project(
-            scope,
-            target_os,
-            bases,
-            sandbox_root,
-            project_root,
-        )?;
-        for bin_name in &target.bins {
-            remove_shim_file(&shim_dir, bin_name, target_os)?;
+        if scope != InstallScope::Project {
+            let shim_dir = PlatformRoots::shims_dir_with_project(
+                scope,
+                target_os,
+                bases,
+                sandbox_root,
+                project_root,
+            )?;
+            for bin_name in &target.bins {
+                remove_shim_file(&shim_dir, bin_name, target_os)?;
+            }
         }
 
         let mut remaining = journal.list_versions(Some(id), Some(scope))?;

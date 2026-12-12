@@ -86,7 +86,12 @@ pub fn resolve_bin_root(
         path.to_owned()
     } else {
         match (scope, platform) {
-            (InstallScope::Project, _) => cwd.join(".vael/vget/bin"),
+            (InstallScope::Project, BinRootPlatform::Unix { home }) => {
+                required_base(home)?.join(".local/share/vael/bin")
+            }
+            (InstallScope::Project, BinRootPlatform::Windows { local_app_data, .. }) => {
+                required_base(local_app_data)?.join("vael/bin")
+            }
             (InstallScope::User, BinRootPlatform::Unix { home }) => {
                 required_base(home)?.join(".local/bin")
             }
@@ -156,6 +161,8 @@ fn required_base(base: Option<&Path>) -> Outcome<&Path> {
 /// Injected OS environment directories used to compute safe installation roots.
 #[derive(Clone, Debug, Default)]
 pub struct PlatformEnvBases {
+    /// Explicit Vael shared data directory (`VAEL_DATA_HOME`).
+    pub vael_data_home: Option<PathBuf>,
     /// `HOME` (Unix / macOS).
     pub home: Option<PathBuf>,
     /// `XDG_DATA_HOME` (Linux).
@@ -288,6 +295,7 @@ impl PlatformEnvBases {
             parse_xdg_user_dirs_desktop(&user_dirs, h)
         });
         Self {
+            vael_data_home: abs_env_path("VAEL_DATA_HOME"),
             home,
             xdg_data_home,
             xdg_config_home,
@@ -383,24 +391,15 @@ impl PlatformRoots {
         let mut roots = BTreeMap::new();
 
         if scope == InstallScope::Project {
-            let base = if let Some(sandbox) = sandbox_root {
-                if sandbox.as_os_str().is_empty()
-                    || sandbox.to_string_lossy().chars().any(char::is_control)
-                {
-                    return Err(invalid("invalid sandbox root path"));
-                }
-                sandbox.join("project")
-            } else {
-                let root = project_root.ok_or_else(|| {
-                    invalid("project scope requires a project root or sandbox root")
-                })?;
-                if root.as_os_str().is_empty()
-                    || root.to_string_lossy().chars().any(char::is_control)
-                {
-                    return Err(invalid("invalid project root path"));
-                }
-                root.join(".vael/vget")
-            };
+            if sandbox_root.is_none() && project_root.is_none() {
+                return Err(invalid(
+                    "project scope requires a project root or sandbox root",
+                ));
+            }
+            if let Some(root) = project_root {
+                super::validate_root(root, "project")?;
+            }
+            let base = Self::vael_data_home(os, bases, sandbox_root)?;
             for (key, path) in [
                 (SafeRoot::Bin, base.join("bin")),
                 (SafeRoot::App, base.join("app").join(pkg)),
@@ -682,46 +681,84 @@ impl PlatformRoots {
         project_root: Option<&Path>,
     ) -> Outcome<PathBuf> {
         if scope == InstallScope::Project {
-            let base = if let Some(root) = sandbox_root {
-                root.join("project")
-            } else {
-                project_root
-                    .ok_or_else(|| {
-                        invalid("project scope requires a project root or sandbox root")
-                    })?
-                    .join(".vael/vget")
-            };
-            return Ok(base.join("installs"));
+            if let Some(root) = project_root {
+                super::validate_root(root, "project")?;
+            }
+            return Ok(Self::vael_data_home(os, bases, sandbox_root)?.join("installs/vpkg"));
         }
         if let Some(root) = sandbox_root {
             if root.as_os_str().is_empty() || root.to_string_lossy().chars().any(char::is_control) {
                 return Err(invalid("invalid sandbox root path"));
             }
-            return Ok(root.join(scope.as_str()).join("installs"));
+            return Ok(if scope == InstallScope::Global {
+                root.join("global/installs")
+            } else {
+                root.join("vael/installs/vpkg")
+            });
         }
         match (os, scope) {
             (_, InstallScope::Project) => unreachable!("handled above"),
             (TargetOs::Linux | TargetOs::Any, InstallScope::User) => {
-                let xdg = bases.xdg_paths()?;
-                Ok(xdg.data_home.join("vaelget/installs"))
+                Ok(Self::vael_data_home(os, bases, sandbox_root)?.join("installs/vpkg"))
             }
             (TargetOs::Linux | TargetOs::Any, InstallScope::Global) => {
                 Ok(PathBuf::from("/opt/vaelget/installs"))
             }
             (TargetOs::Macos, InstallScope::User) => {
-                let home = required_base(bases.home.as_deref())?;
-                Ok(home.join("Library/Application Support/vaelget/installs"))
+                Ok(Self::vael_data_home(os, bases, sandbox_root)?.join("installs/vpkg"))
             }
             (TargetOs::Macos, InstallScope::Global) => Ok(PathBuf::from(
                 "/Library/Application Support/vaelget/installs",
             )),
             (TargetOs::Windows, InstallScope::User) => {
-                let local = required_base(bases.local_app_data.as_deref())?;
-                Ok(local.join("Vaelget/installs"))
+                Ok(Self::vael_data_home(os, bases, sandbox_root)?.join("installs/vpkg"))
             }
             (TargetOs::Windows, InstallScope::Global) => {
                 let prog = required_base(bases.program_data.as_deref())?;
                 Ok(prog.join("Vaelget/installs"))
+            }
+        }
+    }
+
+    /// Resolves the shared Vael data home, or its isolated sandbox equivalent.
+    pub fn vael_data_home(
+        os: TargetOs,
+        bases: &PlatformEnvBases,
+        sandbox_root: Option<&Path>,
+    ) -> Outcome<PathBuf> {
+        if let Some(root) = sandbox_root {
+            super::validate_root(root, "sandbox")?;
+            return Ok(root.join("vael"));
+        }
+        if let Some(path) = abs_path_opt(&bases.vael_data_home) {
+            return Ok(path);
+        }
+        if let Some(path) = abs_path_opt(&bases.xdg_data_home) {
+            return Ok(path.join("vael"));
+        }
+        match os {
+            TargetOs::Linux | TargetOs::Any | TargetOs::Macos => {
+                Ok(required_base(bases.home.as_deref())?.join(".local/share/vael"))
+            }
+            TargetOs::Windows => {
+                if let Some(home) = bases
+                    .user_profile
+                    .as_deref()
+                    .or(bases.home.as_deref())
+                    .filter(|p| !p.as_os_str().is_empty())
+                {
+                    Ok(home.join(".local/share/vael"))
+                } else if let Some(local) = bases
+                    .local_app_data
+                    .as_deref()
+                    .filter(|p| !p.as_os_str().is_empty())
+                {
+                    Ok(local.join("vael"))
+                } else {
+                    Err(invalid(
+                        "bin root requires a platform base or explicit override",
+                    ))
+                }
             }
         }
     }
@@ -735,22 +772,80 @@ impl PlatformRoots {
         project_root: Option<&Path>,
     ) -> Outcome<PathBuf> {
         if scope == InstallScope::Project {
-            let base = if let Some(root) = sandbox_root {
-                root.join("project")
-            } else {
-                project_root
-                    .ok_or_else(|| {
-                        invalid("project scope requires a project root or sandbox root")
-                    })?
-                    .join(".vael/vget")
-            };
-            return Ok(base.join("shims"));
+            if let Some(root) = project_root {
+                super::validate_root(root, "project")?;
+            }
+            return Ok(Self::vael_data_home(os, bases, sandbox_root)?.join("shims"));
         }
         Ok(
             Self::resolve(scope, os, bases, &PackageId::new("vaelget")?, sandbox_root)?
                 .get(SafeRoot::Bin)
                 .to_path_buf(),
         )
+    }
+
+    /// Resolves an isolated version directory, optionally identifying project ownership.
+    pub fn version_dir_with_project(
+        scope: InstallScope,
+        os: TargetOs,
+        bases: &PlatformEnvBases,
+        package_id: &PackageId,
+        version: &str,
+        sandbox_root: Option<&Path>,
+        project_root: Option<&Path>,
+    ) -> Outcome<PathBuf> {
+        if let Some(root) = project_root {
+            super::validate_root(root, "project")?;
+        }
+        Ok(
+            Self::installs_root_with_project(scope, os, bases, sandbox_root, project_root)?
+                .join(package_id.as_str())
+                .join(validate_filename(version)?),
+        )
+    }
+
+    /// Resolves roots for a version-isolated installation.
+    pub fn resolve_versioned_with_project(
+        scope: InstallScope,
+        os: TargetOs,
+        bases: &PlatformEnvBases,
+        package_id: &PackageId,
+        version: &str,
+        sandbox_root: Option<&Path>,
+        project_root: Option<&Path>,
+    ) -> Outcome<Self> {
+        let mut roots =
+            Self::resolve_with_project(scope, os, bases, package_id, sandbox_root, project_root)?;
+        let dir = Self::version_dir_with_project(
+            scope,
+            os,
+            bases,
+            package_id,
+            version,
+            sandbox_root,
+            project_root,
+        )?;
+        for (root, child) in [
+            (SafeRoot::Bin, "bin"),
+            (SafeRoot::App, "app"),
+            (SafeRoot::Data, "data"),
+            (SafeRoot::Config, "config"),
+            (SafeRoot::Cache, "cache"),
+        ] {
+            roots.roots.insert(root, dir.join(child));
+        }
+        if scope == InstallScope::Project {
+            for (root, child) in [
+                (SafeRoot::Fonts, "fonts"),
+                (SafeRoot::Icons, "icons"),
+                (SafeRoot::Completions, "completions"),
+                (SafeRoot::Man, "man"),
+                (SafeRoot::Env, "env"),
+            ] {
+                roots.roots.insert(root, dir.join(child));
+            }
+        }
+        Ok(roots)
     }
 
     /// Returns the isolated side-by-side directory for `(package_id, version)` (`<installs>/<id>/<version>`).
@@ -762,10 +857,7 @@ impl PlatformRoots {
         version: &str,
         sandbox_root: Option<&Path>,
     ) -> Outcome<PathBuf> {
-        let safe_ver = validate_filename(version)?;
-        Ok(Self::installs_root(scope, os, bases, sandbox_root)?
-            .join(package_id.as_str())
-            .join(safe_ver))
+        Self::version_dir_with_project(scope, os, bases, package_id, version, sandbox_root, None)
     }
 
     /// Resolves version-isolated roots so multiple versions of `package_id` can be installed
@@ -779,14 +871,15 @@ impl PlatformRoots {
         version: &str,
         sandbox_root: Option<&Path>,
     ) -> Outcome<Self> {
-        let mut base = Self::resolve(scope, os, bases, package_id, sandbox_root)?;
-        let ver_dir = Self::version_dir(scope, os, bases, package_id, version, sandbox_root)?;
-        base.roots.insert(SafeRoot::Bin, ver_dir.join("bin"));
-        base.roots.insert(SafeRoot::App, ver_dir.join("app"));
-        base.roots.insert(SafeRoot::Data, ver_dir.join("data"));
-        base.roots.insert(SafeRoot::Config, ver_dir.join("config"));
-        base.roots.insert(SafeRoot::Cache, ver_dir.join("cache"));
-        Ok(base)
+        Self::resolve_versioned_with_project(
+            scope,
+            os,
+            bases,
+            package_id,
+            version,
+            sandbox_root,
+            None,
+        )
     }
 
     /// Resolves the XDG / platform-appropriate path for Vaelget's own `config.toml`.
@@ -873,16 +966,20 @@ impl PlatformRoots {
         project_root: Option<&Path>,
     ) -> Outcome<PathBuf> {
         if scope == InstallScope::Project {
-            let base = if let Some(root) = sandbox_root {
-                root.join("project")
-            } else {
-                project_root
-                    .ok_or_else(|| {
-                        invalid("project scope requires a project root or sandbox root")
-                    })?
-                    .join(".vael/vget")
-            };
-            return Ok(base.join("state.sqlite"));
+            if let Some(p) = project_root {
+                super::validate_root(p, "project")?;
+                return Ok(Self::vael_data_home(os, bases, sandbox_root)?
+                    .join("projects")
+                    .join(super::project_storage_key(p)?)
+                    .join("state.sqlite"));
+            }
+            if let Some(root) = sandbox_root {
+                super::validate_root(root, "sandbox")?;
+                return Ok(root.join("vael/projects/default/state.sqlite"));
+            }
+            return Err(invalid(
+                "project scope requires a project root or sandbox root",
+            ));
         }
         if let Some(root) = sandbox_root {
             return Ok(root.join(scope.as_str()).join("state.sqlite"));
