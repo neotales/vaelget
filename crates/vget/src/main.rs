@@ -15,7 +15,8 @@ use vaelget_config::{
     load_vaelget_config,
 };
 use vaelget_core::{
-    CoreError, InstallScope, Outcome, PackageId, TargetOs, TargetTriple, validate_filename,
+    CoreError, InstallScope, Outcome, PackageId, TargetOs, TargetTriple, sha256_hex,
+    validate_filename, validate_relative_path,
 };
 use vaelget_installer::download::{
     download_to_path_with_hosts, fetch_and_extract_external_with_hosts,
@@ -35,8 +36,8 @@ use vaelget_registry::{
     publish_vpkg,
 };
 use vaelget_script::{
-    CONFIG_TYPES_DTS, ScriptOptions, eval_config_file, find_config_script_in_dir,
-    is_config_script_path,
+    BundlePackageEntry, CONFIG_TYPES_DTS, ConfigOutputKind, ScriptOptions, eval_config_file,
+    eval_config_output_file, find_config_script_in_dir, is_config_script_path,
 };
 use vaelget_state::StateStore;
 use vaelget_vpkg::{VpkgBuilder, VpkgMetadata, inspect, pack, pack_binary};
@@ -63,6 +64,10 @@ struct Cli {
     /// Override target architecture (`x86_64`, `aarch64`, ...).
     #[arg(long, global = true)]
     arch: Option<String>,
+
+    /// Override target ABI (`gnu`, `musl`, `msvc`).
+    #[arg(long, global = true)]
+    abi: Option<String>,
 
     /// Registry path or HTTPS base URL.
     #[arg(long, global = true)]
@@ -175,7 +180,7 @@ enum Commands {
         #[arg(long)]
         no_types: bool,
     },
-    /// Evaluate `vpkg.ts` / `vpkg.vts` (`defineConfig`) and transform it into TOML, YAML, or JSON.
+    /// Evaluate `vpkg.ts` / `vpkg.vts` (`defineConfig`, `defineBundle`, `defineTargetMatrix`) and transform it into TOML, YAML, or JSON.
     #[command(visible_alias = "gen", alias = "generate")]
     Render {
         /// Config file path or directory containing `vpkg.vts` / `vpkg.ts` (defaults to `.`).
@@ -183,16 +188,19 @@ enum Commands {
         /// Output format (`toml`, `yaml`, or `json`; inferred from `--output` when omitted).
         #[arg(long)]
         format: Option<RenderFormatArg>,
-        /// Output file path (prints to stdout when omitted unless `--write` is passed).
+        /// Output file path for a single manifest (prints to stdout when omitted unless `--write` or `--out-dir` is passed).
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Write sibling `vpkg.<ext>` next to the config script.
+        /// Output directory (writes `<id>-<version>.<ext>` files; required when rendering multi-package bundles to disk).
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Write sibling manifest(s) (`vpkg.<ext>` for single manifests, `<id>-<version>.<ext>` for bundles) next to the config script.
         #[arg(short, long)]
         write: bool,
-        /// Verify an existing output file matches rendered output (non-zero exit on drift).
+        /// Verify an existing output file (or files in `--out-dir`/`--write`) matches rendered output (non-zero exit on drift).
         #[arg(long)]
         check: bool,
-        /// Variable passed to `(ctx) => defineConfig(...)` as `ctx.vars` (`--var KEY=VALUE`).
+        /// Variable passed to factory configs as `ctx.vars` (`--var KEY=VALUE`).
         #[arg(long = "var", value_name = "KEY=VALUE")]
         vars: Vec<String>,
     },
@@ -202,13 +210,19 @@ enum Commands {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
-    /// Pack a source directory (`vpkg.toml` or `vpkg.ts`/`vpkg.vts`, `bin/`, `files/`, `scripts/`) into a `.vpkg` archive.
+    /// Pack a source directory (`vpkg.toml` or `vpkg.ts`/`vpkg.vts`) or config script into `.vpkg` archive(s).
     Pack {
-        /// Source package directory.
+        /// Source package directory or `vpkg.ts`/`vpkg.vts` config file.
         source: PathBuf,
-        /// Output `.vpkg` file path (defaults to `<id>-<version>.vpkg` in cwd).
+        /// Output `.vpkg` file path for a single package (defaults to `<id>-<version>.vpkg` in cwd).
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Output directory for packed `.vpkg` archive(s) and optional `meta` `.toml` (required when writing bundles into a directory).
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Variable passed to factory configs as `ctx.vars` (`--var KEY=VALUE`).
+        #[arg(long = "var", value_name = "KEY=VALUE")]
+        vars: Vec<String>,
     },
     /// Pack a single standalone executable into a `.vpkg` without writing a manifest file.
     PackBin {
@@ -257,9 +271,9 @@ enum Commands {
         /// Path to `.vpkg` file.
         file: PathBuf,
     },
-    /// Validate a standalone Vaelget manifest (`.toml`, `.yaml`, `.yml`, `.json`).
+    /// Validate a standalone manifest (`.toml`, `.yaml`, `.yml`, `.json`) or `vpkg.ts`/`vpkg.vts` config.
     Validate {
-        /// Manifest file path.
+        /// Manifest or config file path (or directory containing `vpkg.vts`/`vpkg.ts`).
         manifest: PathBuf,
     },
     /// Compile and preview the installation plan for a `.vpkg`, manifest, or registry package.
@@ -379,15 +393,18 @@ enum RegistryCmd {
         #[arg(long)]
         base_url: Option<String>,
     },
-    /// Publish a `.vpkg` archive or `meta`/`external` manifest into a local registry.
+    /// Publish a `.vpkg` archive, manifest, or `vpkg.ts`/`vpkg.vts` package/bundle into a local registry.
     Publish {
         /// Local registry directory.
         dir: PathBuf,
-        /// Path to `.vpkg` archive or manifest file.
+        /// Path to `.vpkg` archive, manifest file, `vpkg.ts`/`vpkg.vts`, or package directory.
         artifact: PathBuf,
         /// Allow overwriting an existing published version.
         #[arg(long)]
         force: bool,
+        /// Variable passed to factory configs as `ctx.vars` (`--var KEY=VALUE`).
+        #[arg(long = "var", value_name = "KEY=VALUE")]
+        vars: Vec<String>,
     },
     /// Search packages in `--registry`.
     Search {
@@ -423,7 +440,7 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Outcome<()> {
     let scope: InstallScope = cli.scope.into();
-    let target = resolve_target(cli.os.as_deref(), cli.arch.as_deref())?;
+    let target = resolve_target(cli.os.as_deref(), cli.arch.as_deref(), cli.abi.as_deref())?;
 
     match &cli.command {
         Commands::Init {
@@ -497,106 +514,20 @@ fn run(cli: Cli) -> Outcome<()> {
             source,
             format,
             output,
+            out_dir,
             write,
             check,
             vars,
-        } => {
-            if output.is_some() && *write {
-                return Err(CoreError::Manifest(
-                    "pass either `--output <path>` or `--write`, not both".to_owned(),
-                ));
-            }
-            let cfg_path = resolve_config_entry(source.as_deref())?;
-            let var_map = parse_var_pairs(vars)?;
-            let eval = eval_config_file(&cfg_path, var_map, &ScriptOptions::default())?;
-            let out_fmt = match format {
-                Some(explicit) => (*explicit).into(),
-                None => match output {
-                    Some(out) => ManifestFormat::from_path(out)?,
-                    None => ManifestFormat::Toml,
-                },
-            };
-            let rendered = eval.manifest.to_format_string(out_fmt)?;
-            let dest_path = if let Some(out) = output {
-                Some(out.clone())
-            } else if *write || *check {
-                let ext = match out_fmt {
-                    ManifestFormat::Toml => "toml",
-                    ManifestFormat::Yaml => "yaml",
-                    ManifestFormat::Json => "json",
-                };
-                Some(
-                    cfg_path
-                        .parent()
-                        .unwrap_or_else(|| Path::new("."))
-                        .join(format!("vpkg.{ext}")),
-                )
-            } else {
-                None
-            };
-
-            if *check {
-                let path = dest_path.as_ref().expect("check sets dest_path");
-                let existing = fs::read_to_string(path).map_err(|e| {
-                    CoreError::Manifest(format!(
-                        "cannot check {} (run `vget render --write` first): {e}",
-                        path.display()
-                    ))
-                })?;
-                if existing != rendered {
-                    return Err(CoreError::Manifest(format!(
-                        "{} is out of date with {} (re-run `vget render --write`)",
-                        path.display(),
-                        cfg_path.display()
-                    )));
-                }
-                if cli.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "status": "up_to_date",
-                            "source": cfg_path.to_string_lossy(),
-                            "target": path.to_string_lossy(),
-                        })
-                    );
-                } else {
-                    println!("up-to-date: {}", path.display());
-                }
-                return Ok(());
-            }
-
-            if let Some(path) = dest_path {
-                if let Some(parent) = path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::write(&path, rendered.as_bytes())?;
-                if cli.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "source": cfg_path.to_string_lossy(),
-                            "output": path.to_string_lossy(),
-                            "package_id": eval.manifest.package.id.as_str(),
-                            "version": eval.manifest.package.version,
-                        })
-                    );
-                } else {
-                    println!(
-                        "rendered {} {} -> {}",
-                        eval.manifest.package.id,
-                        eval.manifest.package.version,
-                        path.display()
-                    );
-                }
-            } else if cli.json {
-                println!("{}", eval.manifest.to_json_string()?);
-            } else {
-                print!("{rendered}");
-            }
-            Ok(())
-        }
+        } => handle_render(
+            source.as_deref(),
+            *format,
+            output.as_deref(),
+            out_dir.as_deref(),
+            *write,
+            *check,
+            vars,
+            cli.json,
+        ),
         Commands::Types { output } => {
             if let Some(path) = output {
                 if path.exists() && !cli.force {
@@ -621,25 +552,18 @@ fn run(cli: Cli) -> Outcome<()> {
             }
             Ok(())
         }
-        Commands::Pack { source, output } => {
-            let (id, version, out_path, meta) = pack_from_source(source, output.as_deref())?;
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&meta)
-                        .map_err(|e| CoreError::Archive(e.to_string()))?
-                );
-            } else {
-                println!(
-                    "packed {} {} -> {} (sha256: {})",
-                    id,
-                    version,
-                    out_path.display(),
-                    meta.sha256
-                );
-            }
-            Ok(())
-        }
+        Commands::Pack {
+            source,
+            output,
+            out_dir,
+            vars,
+        } => handle_pack(
+            source,
+            output.as_deref(),
+            out_dir.as_deref(),
+            vars,
+            cli.json,
+        ),
         Commands::PackBin {
             binary,
             id,
@@ -833,24 +757,7 @@ fn run(cli: Cli) -> Outcome<()> {
             }
             Ok(())
         }
-        Commands::Validate { manifest } => {
-            let parsed = load_manifest_from_path(manifest)?;
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&parsed)
-                        .map_err(|e| CoreError::Manifest(e.to_string()))?
-                );
-            } else {
-                println!(
-                    "valid {} manifest: {} {}",
-                    parsed.package.kind.as_str(),
-                    parsed.package.id,
-                    parsed.package.version
-                );
-            }
-            Ok(())
-        }
+        Commands::Validate { manifest } => handle_validate(manifest, cli.json),
         Commands::Plan { target: tgt } => {
             let staging = tempdir()?;
             let compiled = prepare_target(
@@ -1352,35 +1259,8 @@ fn run(cli: Cli) -> Outcome<()> {
                 dir,
                 artifact,
                 force,
-            } => {
-                let overwrite = cli.force || *force;
-                let is_vpkg = artifact
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("vpkg"));
-                let pub_ver = if is_vpkg {
-                    publish_vpkg(dir, artifact, overwrite)?
-                } else if is_config_script_path(artifact) {
-                    let eval =
-                        eval_config_file(artifact, BTreeMap::new(), &ScriptOptions::default())?;
-                    publish_manifest_value(dir, &eval.manifest, overwrite)?
-                } else {
-                    publish_manifest(dir, artifact, overwrite)?
-                };
-                if cli.json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&pub_ver)
-                            .map_err(|e| CoreError::Registry(e.to_string()))?
-                    );
-                } else {
-                    println!(
-                        "published {} ({:?}, sha256: {})",
-                        pub_ver.artifact, pub_ver.kind, pub_ver.sha256
-                    );
-                }
-                Ok(())
-            }
+                vars,
+            } => handle_registry_publish(dir, artifact, cli.force || *force, vars, cli.json),
             RegistryCmd::Search { query } => {
                 let reg_loc = cli.registry.as_deref().ok_or_else(|| {
                     CoreError::Registry("--registry <path|url> is required".to_owned())
@@ -1815,13 +1695,24 @@ fn prepare_target(
     }
 }
 
-fn resolve_target(os: Option<&str>, arch: Option<&str>) -> Outcome<TargetTriple> {
+fn resolve_target(
+    os: Option<&str>,
+    arch: Option<&str>,
+    abi: Option<&str>,
+) -> Outcome<TargetTriple> {
     let mut triple = TargetTriple::current();
     if let Some(o) = os {
-        triple.os = o.parse()?;
+        let parsed_os: TargetOs = o.parse()?;
+        if parsed_os != TargetOs::current() {
+            triple.abi = None;
+        }
+        triple.os = parsed_os;
     }
     if let Some(a) = arch {
         triple.arch = a.parse()?;
+    }
+    if let Some(raw_abi) = abi {
+        triple = TargetTriple::new(triple.os, triple.arch, Some(raw_abi.to_owned()))?;
     }
     Ok(triple)
 }
@@ -1840,6 +1731,805 @@ fn load_manifest_from_path(path: &Path) -> Outcome<VaelManifest> {
     } else {
         VaelManifest::from_file(path)
     }
+}
+
+fn format_ext(fmt: ManifestFormat) -> &'static str {
+    match fmt {
+        ManifestFormat::Toml => "toml",
+        ManifestFormat::Yaml => "yaml",
+        ManifestFormat::Json => "json",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_render(
+    source: Option<&Path>,
+    format: Option<RenderFormatArg>,
+    output: Option<&Path>,
+    out_dir: Option<&Path>,
+    write: bool,
+    check: bool,
+    vars: &[String],
+    json_mode: bool,
+) -> Outcome<()> {
+    if output.is_some() && (write || out_dir.is_some()) {
+        return Err(CoreError::Manifest(
+            "`--output` cannot be combined with `--write` or `--out-dir`".to_owned(),
+        ));
+    }
+    if write && out_dir.is_some() {
+        return Err(CoreError::Manifest(
+            "pass either `--write` or `--out-dir <dir>`, not both".to_owned(),
+        ));
+    }
+    let cfg_path = resolve_config_entry(source)?;
+    let var_map = parse_var_pairs(vars)?;
+    let eval = eval_config_output_file(&cfg_path, var_map, &ScriptOptions::default())?;
+
+    let out_fmt = match format {
+        Some(explicit) => explicit.into(),
+        None => match output {
+            Some(out) => ManifestFormat::from_path(out)?,
+            None => ManifestFormat::Toml,
+        },
+    };
+    let ext = format_ext(out_fmt);
+    let base_dir = cfg_path.parent().unwrap_or_else(|| Path::new("."));
+
+    match eval.kind {
+        ConfigOutputKind::Single(manifest) => {
+            let rendered = manifest.to_format_string(out_fmt)?;
+            let dest_path = if let Some(out) = output {
+                Some(out.to_path_buf())
+            } else if let Some(dir) = out_dir {
+                Some(dir.join(format!(
+                    "{}-{}.{ext}",
+                    manifest.package.id, manifest.package.version
+                )))
+            } else if write || check {
+                Some(base_dir.join(format!("vpkg.{ext}")))
+            } else {
+                None
+            };
+
+            if check {
+                let path = dest_path.as_ref().expect("check sets dest_path");
+                check_rendered_file(path, &rendered, &cfg_path)?;
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "up_to_date",
+                            "source": cfg_path.to_string_lossy(),
+                            "target": path.to_string_lossy(),
+                        })
+                    );
+                } else {
+                    println!("up-to-date: {}", path.display());
+                }
+                return Ok(());
+            }
+
+            if let Some(path) = dest_path {
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&path, rendered.as_bytes())?;
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "source": cfg_path.to_string_lossy(),
+                            "output": path.to_string_lossy(),
+                            "package_id": manifest.package.id.as_str(),
+                            "version": manifest.package.version,
+                        })
+                    );
+                } else {
+                    println!(
+                        "rendered {} {} -> {}",
+                        manifest.package.id,
+                        manifest.package.version,
+                        path.display()
+                    );
+                }
+            } else if json_mode {
+                println!("{}", manifest.to_json_string()?);
+            } else {
+                print!("{rendered}");
+            }
+            Ok(())
+        }
+        ConfigOutputKind::Bundle(bundle) => {
+            if output.is_some() {
+                return Err(CoreError::Manifest(
+                    "`--output <file>` cannot be used for a multi-package bundle; use `--out-dir <dir>` or `--write`"
+                        .to_owned(),
+                ));
+            }
+            let target_dir = if let Some(dir) = out_dir {
+                Some(dir)
+            } else if write || check {
+                Some(base_dir)
+            } else {
+                None
+            };
+
+            let mut entries: Vec<(String, &VaelManifest)> =
+                Vec::with_capacity(bundle.packages.len() + 1);
+            for pkg in &bundle.packages {
+                entries.push((
+                    format!(
+                        "{}-{}.{ext}",
+                        pkg.manifest.package.id, pkg.manifest.package.version
+                    ),
+                    &pkg.manifest,
+                ));
+            }
+            if let Some(ref meta) = bundle.meta {
+                entries.push((
+                    format!("{}-{}.{ext}", meta.package.id, meta.package.version),
+                    meta,
+                ));
+            }
+
+            if check {
+                let dir = target_dir.expect("check sets target_dir");
+                let mut checked_paths = Vec::with_capacity(entries.len());
+                for (filename, manifest) in &entries {
+                    let path = dir.join(filename);
+                    let rendered = manifest.to_format_string(out_fmt)?;
+                    check_rendered_file(&path, &rendered, &cfg_path)?;
+                    checked_paths.push(path.to_string_lossy().into_owned());
+                }
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "up_to_date",
+                            "source": cfg_path.to_string_lossy(),
+                            "targets": checked_paths,
+                        })
+                    );
+                } else {
+                    println!("up-to-date: {} manifest(s)", checked_paths.len());
+                }
+                return Ok(());
+            }
+
+            if let Some(dir) = target_dir {
+                fs::create_dir_all(dir)?;
+                let mut written = Vec::with_capacity(entries.len());
+                for (filename, manifest) in &entries {
+                    let path = dir.join(filename);
+                    let rendered = manifest.to_format_string(out_fmt)?;
+                    fs::write(&path, rendered.as_bytes())?;
+                    written.push((manifest, path));
+                }
+                if json_mode {
+                    let json_items: Vec<_> = written
+                        .iter()
+                        .map(|(m, p)| {
+                            serde_json::json!({
+                                "package_id": m.package.id.as_str(),
+                                "version": m.package.version,
+                                "kind": m.package.kind.as_str(),
+                                "output": p.to_string_lossy(),
+                            })
+                        })
+                        .collect();
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "source": cfg_path.to_string_lossy(),
+                            "outputs": json_items,
+                        }))
+                        .map_err(|e| CoreError::Manifest(e.to_string()))?
+                    );
+                } else {
+                    for (manifest, path) in &written {
+                        println!(
+                            "rendered {} {} ({}) -> {}",
+                            manifest.package.id,
+                            manifest.package.version,
+                            manifest.package.kind.as_str(),
+                            path.display()
+                        );
+                    }
+                }
+            } else if json_mode {
+                let pkg_vals: Vec<_> = bundle
+                    .packages
+                    .iter()
+                    .map(|p| serde_json::to_value(&p.manifest))
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| CoreError::Manifest(e.to_string()))?;
+                let meta_val = bundle
+                    .meta
+                    .as_ref()
+                    .map(serde_json::to_value)
+                    .transpose()
+                    .map_err(|e| CoreError::Manifest(e.to_string()))?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "packages": pkg_vals,
+                        "meta": meta_val,
+                    }))
+                    .map_err(|e| CoreError::Manifest(e.to_string()))?
+                );
+            } else {
+                for (idx, (filename, manifest)) in entries.iter().enumerate() {
+                    if idx > 0 {
+                        println!();
+                    }
+                    println!("# --- {filename} ---");
+                    print!("{}", manifest.to_format_string(out_fmt)?);
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn check_rendered_file(path: &Path, expected: &str, cfg_path: &Path) -> Outcome<()> {
+    let existing = fs::read_to_string(path).map_err(|e| {
+        CoreError::Manifest(format!(
+            "cannot check {} (run `vget render --write` or `--out-dir` first): {e}",
+            path.display()
+        ))
+    })?;
+    if existing != expected {
+        return Err(CoreError::Manifest(format!(
+            "{} is out of date with {} (re-run `vget render`)",
+            path.display(),
+            cfg_path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn handle_validate(target_path: &Path, json_mode: bool) -> Outcome<()> {
+    let config_script = if target_path.is_dir() {
+        let toml_path = target_path.join("vpkg.toml");
+        if toml_path.is_file() {
+            None
+        } else {
+            find_config_script_in_dir(target_path)
+        }
+    } else if is_config_script_path(target_path) {
+        Some(target_path.to_path_buf())
+    } else {
+        None
+    };
+
+    if let Some(cfg_path) = config_script {
+        let eval = eval_config_output_file(&cfg_path, BTreeMap::new(), &ScriptOptions::default())?;
+        match eval.kind {
+            ConfigOutputKind::Single(parsed) => {
+                print_valid_single(&parsed, json_mode)?;
+            }
+            ConfigOutputKind::Bundle(bundle) => {
+                if json_mode {
+                    let pkg_vals: Vec<_> = bundle
+                        .packages
+                        .iter()
+                        .map(|p| serde_json::to_value(&p.manifest))
+                        .collect::<Result<_, _>>()
+                        .map_err(|e| CoreError::Manifest(e.to_string()))?;
+                    let meta_val = bundle
+                        .meta
+                        .as_ref()
+                        .map(serde_json::to_value)
+                        .transpose()
+                        .map_err(|e| CoreError::Manifest(e.to_string()))?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "kind": "bundle",
+                            "packages": pkg_vals,
+                            "meta": meta_val,
+                        }))
+                        .map_err(|e| CoreError::Manifest(e.to_string()))?
+                    );
+                } else {
+                    let ids: Vec<&str> = bundle
+                        .packages
+                        .iter()
+                        .map(|p| p.manifest.package.id.as_str())
+                        .collect();
+                    if let Some(ref meta) = bundle.meta {
+                        println!(
+                            "valid bundle: {} package(s) ({}), meta {} {}",
+                            bundle.packages.len(),
+                            ids.join(", "),
+                            meta.package.id,
+                            meta.package.version
+                        );
+                    } else {
+                        println!(
+                            "valid bundle: {} package(s) ({})",
+                            bundle.packages.len(),
+                            ids.join(", ")
+                        );
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let manifest_path = if target_path.is_dir() {
+        target_path.join("vpkg.toml")
+    } else {
+        target_path.to_path_buf()
+    };
+    let parsed = load_manifest_from_path(&manifest_path)?;
+    print_valid_single(&parsed, json_mode)
+}
+
+fn print_valid_single(parsed: &VaelManifest, json_mode: bool) -> Outcome<()> {
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(parsed).map_err(|e| CoreError::Manifest(e.to_string()))?
+        );
+    } else {
+        println!(
+            "valid {} manifest: {} {}",
+            parsed.package.kind.as_str(),
+            parsed.package.id,
+            parsed.package.version
+        );
+    }
+    Ok(())
+}
+
+fn handle_pack(
+    source: &Path,
+    output: Option<&Path>,
+    out_dir: Option<&Path>,
+    vars: &[String],
+    json_mode: bool,
+) -> Outcome<()> {
+    if output.is_some() && out_dir.is_some() {
+        return Err(CoreError::Archive(
+            "pass either `--output <path>` or `--out-dir <dir>`, not both".to_owned(),
+        ));
+    }
+    let var_map = parse_var_pairs(vars)?;
+
+    if source.is_file() {
+        if !is_config_script_path(source) {
+            return Err(CoreError::Archive(format!(
+                "pack expects a package directory or vpkg.ts/vpkg.vts config file (got {})",
+                source.display()
+            )));
+        }
+        let base_dir = source.parent().unwrap_or_else(|| Path::new("."));
+        return pack_from_config_script(source, base_dir, output, out_dir, var_map, json_mode);
+    }
+
+    if !source.is_dir() {
+        return Err(CoreError::Archive(format!(
+            "package source does not exist: {}",
+            source.display()
+        )));
+    }
+
+    let toml_path = source.join("vpkg.toml");
+    if toml_path.is_file() {
+        let manifest = VaelManifest::from_file(&toml_path)?;
+        let out_path = resolve_single_pack_output(
+            manifest.package.id.as_str(),
+            &manifest.package.version,
+            output,
+            out_dir,
+        )?;
+        let meta = pack(source, &out_path)?;
+        print_single_pack_result(&out_path, &meta, json_mode)?;
+        return Ok(());
+    }
+
+    if let Some(cfg_path) = find_config_script_in_dir(source) {
+        return pack_from_config_script(&cfg_path, source, output, out_dir, var_map, json_mode);
+    }
+
+    Err(CoreError::Archive(format!(
+        "missing vpkg.toml or vpkg.ts/vpkg.vts in {}",
+        source.display()
+    )))
+}
+
+fn resolve_single_pack_output(
+    id: &str,
+    version: &str,
+    output: Option<&Path>,
+    out_dir: Option<&Path>,
+) -> Outcome<PathBuf> {
+    if let Some(out) = output {
+        return Ok(out.to_path_buf());
+    }
+    let filename = format!("{id}-{version}.vpkg");
+    match out_dir {
+        Some(dir) => {
+            fs::create_dir_all(dir)?;
+            Ok(dir.join(filename))
+        }
+        None => Ok(PathBuf::from(filename)),
+    }
+}
+
+fn print_single_pack_result(out_path: &Path, meta: &VpkgMetadata, json_mode: bool) -> Outcome<()> {
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(meta).map_err(|e| CoreError::Archive(e.to_string()))?
+        );
+    } else {
+        println!(
+            "packed {} {} -> {} (sha256: {})",
+            meta.id,
+            meta.version,
+            out_path.display(),
+            meta.sha256
+        );
+    }
+    Ok(())
+}
+
+fn pack_from_config_script(
+    config_path: &Path,
+    base_dir: &Path,
+    output: Option<&Path>,
+    out_dir: Option<&Path>,
+    vars: BTreeMap<String, String>,
+    json_mode: bool,
+) -> Outcome<()> {
+    let eval = eval_config_output_file(config_path, vars, &ScriptOptions::default())?;
+    match eval.kind {
+        ConfigOutputKind::Single(manifest) => {
+            let mut builder = VpkgBuilder::from_toml(manifest.to_toml_string()?)?;
+            attach_default_dirs(&mut builder, base_dir)?;
+            let out_path = resolve_single_pack_output(
+                manifest.package.id.as_str(),
+                &manifest.package.version,
+                output,
+                out_dir,
+            )?;
+            let meta = builder.write_file(&out_path)?;
+            print_single_pack_result(&out_path, &meta, json_mode)
+        }
+        ConfigOutputKind::Bundle(bundle) => {
+            if output.is_some() {
+                return Err(CoreError::Archive(
+                    "`--output <file>` cannot be used with a multi-package bundle; use `--out-dir <dir>`"
+                        .to_owned(),
+                ));
+            }
+            let dir = out_dir.unwrap_or_else(|| Path::new("."));
+            fs::create_dir_all(dir)?;
+
+            let mut packed_records = Vec::with_capacity(bundle.packages.len());
+            for entry in &bundle.packages {
+                let filename = format!(
+                    "{}-{}.vpkg",
+                    entry.manifest.package.id, entry.manifest.package.version
+                );
+                let out_path = dir.join(&filename);
+                let vpkg_meta = build_bundle_vpkg(base_dir, entry, &out_path)?;
+                packed_records.push((out_path, vpkg_meta));
+            }
+
+            let meta_record = if let Some(ref meta_manifest) = bundle.meta {
+                let rendered = meta_manifest.to_toml_string()?;
+                let sha = sha256_hex(rendered.as_bytes());
+                let meta_path = dir.join(format!(
+                    "{}-{}.toml",
+                    meta_manifest.package.id, meta_manifest.package.version
+                ));
+                fs::write(&meta_path, rendered.as_bytes())?;
+                Some((meta_manifest, meta_path, sha))
+            } else {
+                None
+            };
+
+            if json_mode {
+                let pkgs_json: Vec<_> = packed_records
+                    .iter()
+                    .map(|(path, meta)| {
+                        serde_json::json!({
+                            "id": meta.id,
+                            "version": meta.version,
+                            "path": path.to_string_lossy(),
+                            "sha256": meta.sha256,
+                            "archive_bytes": meta.archive_bytes,
+                            "file_count": meta.file_count,
+                        })
+                    })
+                    .collect();
+                let meta_json = meta_record.as_ref().map(|(m, p, sha)| {
+                    serde_json::json!({
+                        "id": m.package.id,
+                        "version": m.package.version,
+                        "path": p.to_string_lossy(),
+                        "sha256": sha,
+                    })
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "packages": pkgs_json,
+                        "meta": meta_json,
+                    }))
+                    .map_err(|e| CoreError::Archive(e.to_string()))?
+                );
+            } else {
+                for (path, meta) in &packed_records {
+                    println!(
+                        "packed {} {} -> {} (sha256: {})",
+                        meta.id,
+                        meta.version,
+                        path.display(),
+                        meta.sha256
+                    );
+                }
+                if let Some((m, p, sha)) = meta_record {
+                    println!(
+                        "wrote meta {} {} -> {} (sha256: {})",
+                        m.package.id,
+                        m.package.version,
+                        p.display(),
+                        sha
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn attach_default_dirs(builder: &mut VpkgBuilder, base_dir: &Path) -> Outcome<()> {
+    let bin_dir = base_dir.join("bin");
+    if bin_dir.exists() {
+        builder.add_bins_dir(&bin_dir)?;
+    }
+    let files_dir = base_dir.join("files");
+    if files_dir.exists() {
+        builder.add_dir(&files_dir)?;
+    }
+    let scripts_dir = base_dir.join("scripts");
+    if scripts_dir.exists() {
+        builder.add_scripts_dir(&scripts_dir)?;
+    }
+    Ok(())
+}
+
+fn resolve_safe_bundle_path(base_dir: &Path, rel: &str, expect_dir: bool) -> Outcome<PathBuf> {
+    let safe_rel = validate_relative_path(rel)?;
+    let mut cur = base_dir.to_path_buf();
+    for component in safe_rel.components() {
+        cur.push(component);
+        let meta = fs::symlink_metadata(&cur).map_err(|e| {
+            CoreError::Archive(format!(
+                "bundle path {} cannot be accessed: {e}",
+                cur.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::Archive(format!(
+                "refusing symlink in bundle path: {}",
+                cur.display()
+            )));
+        }
+    }
+    let leaf_meta = fs::symlink_metadata(&cur)?;
+    if expect_dir && !leaf_meta.is_dir() {
+        return Err(CoreError::Archive(format!(
+            "expected directory for bundle path {}",
+            cur.display()
+        )));
+    }
+    if !expect_dir && !leaf_meta.is_file() {
+        return Err(CoreError::Archive(format!(
+            "expected regular file for bundle path {}",
+            cur.display()
+        )));
+    }
+    Ok(cur)
+}
+
+fn build_bundle_vpkg(
+    base_dir: &Path,
+    entry: &BundlePackageEntry,
+    out_path: &Path,
+) -> Outcome<VpkgMetadata> {
+    let mut builder = VpkgBuilder::from_toml(entry.manifest.to_toml_string()?)?;
+
+    if let Some(ref dir_rel) = entry.bin_dir {
+        let resolved = resolve_safe_bundle_path(base_dir, dir_rel, true)?;
+        builder.add_bins_dir(&resolved)?;
+    }
+    if let Some(ref dir_rel) = entry.files_dir {
+        let resolved = resolve_safe_bundle_path(base_dir, dir_rel, true)?;
+        builder.add_dir(&resolved)?;
+    }
+    if let Some(ref dir_rel) = entry.scripts_dir {
+        let resolved = resolve_safe_bundle_path(base_dir, dir_rel, true)?;
+        builder.add_scripts_dir(&resolved)?;
+    }
+
+    for mapping in &entry.bins {
+        let src_path = resolve_safe_bundle_path(base_dir, &mapping.src, false)?;
+        let dest_rel = match &mapping.dest {
+            Some(d) => d.clone(),
+            None => Path::new(&mapping.src)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| {
+                    CoreError::Archive(format!("invalid binary filename {:?}", mapping.src))
+                })?
+                .to_owned(),
+        };
+        builder.add_bin(&dest_rel, fs::read(&src_path)?)?;
+    }
+
+    for mapping in &entry.files {
+        let src_path = resolve_safe_bundle_path(base_dir, &mapping.src, false)?;
+        let dest_rel = match &mapping.dest {
+            Some(d) => d.clone(),
+            None => mapping
+                .src
+                .strip_prefix("files/")
+                .unwrap_or(&mapping.src)
+                .to_owned(),
+        };
+        builder.add_file(&dest_rel, fs::read(&src_path)?, mapping.executable)?;
+    }
+
+    for mapping in &entry.scripts {
+        let src_path = resolve_safe_bundle_path(base_dir, &mapping.src, false)?;
+        let dest_rel = match &mapping.dest {
+            Some(d) => d.clone(),
+            None => Path::new(&mapping.src)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| {
+                    CoreError::Archive(format!("invalid script filename {:?}", mapping.src))
+                })?
+                .to_owned(),
+        };
+        builder.add_script(&dest_rel, fs::read(&src_path)?)?;
+    }
+
+    builder.write_file(out_path)
+}
+
+fn handle_registry_publish(
+    reg_dir: &Path,
+    artifact: &Path,
+    overwrite: bool,
+    vars: &[String],
+    json_mode: bool,
+) -> Outcome<()> {
+    let is_vpkg = artifact
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("vpkg"));
+
+    if is_vpkg {
+        let pub_ver = publish_vpkg(reg_dir, artifact, overwrite)?;
+        return print_published_single(&pub_ver, json_mode);
+    }
+
+    let config_script = if artifact.is_dir() {
+        let toml_path = artifact.join("vpkg.toml");
+        if toml_path.is_file() {
+            None
+        } else {
+            Some(resolve_config_entry(Some(artifact))?)
+        }
+    } else if is_config_script_path(artifact) {
+        Some(artifact.to_path_buf())
+    } else {
+        None
+    };
+
+    if let Some(cfg_path) = config_script {
+        let var_map = parse_var_pairs(vars)?;
+        let base_dir = cfg_path.parent().unwrap_or_else(|| Path::new("."));
+        let eval = eval_config_output_file(&cfg_path, var_map, &ScriptOptions::default())?;
+        match eval.kind {
+            ConfigOutputKind::Single(manifest) => {
+                let pub_ver = if manifest.package.kind == PackageKind::Package {
+                    let stage = tempdir()?;
+                    let mut builder = VpkgBuilder::from_toml(manifest.to_toml_string()?)?;
+                    attach_default_dirs(&mut builder, base_dir)?;
+                    let vpkg_path = stage.path().join(format!(
+                        "{}-{}.vpkg",
+                        manifest.package.id, manifest.package.version
+                    ));
+                    builder.write_file(&vpkg_path)?;
+                    publish_vpkg(reg_dir, &vpkg_path, overwrite)?
+                } else {
+                    publish_manifest_value(reg_dir, &manifest, overwrite)?
+                };
+                return print_published_single(&pub_ver, json_mode);
+            }
+            ConfigOutputKind::Bundle(bundle) => {
+                let stage = tempdir()?;
+                let mut published = Vec::with_capacity(bundle.packages.len() + 1);
+                for entry in &bundle.packages {
+                    let vpkg_path = stage.path().join(format!(
+                        "{}-{}.vpkg",
+                        entry.manifest.package.id, entry.manifest.package.version
+                    ));
+                    build_bundle_vpkg(base_dir, entry, &vpkg_path)?;
+                    published.push(publish_vpkg(reg_dir, &vpkg_path, overwrite)?);
+                }
+                if let Some(ref meta) = bundle.meta {
+                    published.push(publish_manifest_value(reg_dir, meta, overwrite)?);
+                }
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&published)
+                            .map_err(|e| CoreError::Registry(e.to_string()))?
+                    );
+                } else {
+                    for pub_ver in &published {
+                        println!(
+                            "published {} ({:?}, sha256: {})",
+                            pub_ver.artifact, pub_ver.kind, pub_ver.sha256
+                        );
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    let manifest_path = if artifact.is_dir() {
+        let toml_path = artifact.join("vpkg.toml");
+        let manifest = VaelManifest::from_file(&toml_path)?;
+        if manifest.package.kind == PackageKind::Package {
+            let stage = tempdir()?;
+            let vpkg_path = stage.path().join(format!(
+                "{}-{}.vpkg",
+                manifest.package.id, manifest.package.version
+            ));
+            pack(artifact, &vpkg_path)?;
+            let pub_ver = publish_vpkg(reg_dir, &vpkg_path, overwrite)?;
+            return print_published_single(&pub_ver, json_mode);
+        }
+        toml_path
+    } else {
+        artifact.to_path_buf()
+    };
+
+    let pub_ver = publish_manifest(reg_dir, &manifest_path, overwrite)?;
+    print_published_single(&pub_ver, json_mode)
+}
+
+fn print_published_single(
+    pub_ver: &vaelget_registry::PublishedVersion,
+    json_mode: bool,
+) -> Outcome<()> {
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(pub_ver)
+                .map_err(|e| CoreError::Registry(e.to_string()))?
+        );
+    } else {
+        println!(
+            "published {} ({:?}, sha256: {})",
+            pub_ver.artifact, pub_ver.kind, pub_ver.sha256
+        );
+    }
+    Ok(())
 }
 
 fn resolve_config_entry(source: Option<&Path>) -> Outcome<PathBuf> {
@@ -1885,87 +2575,6 @@ fn parse_var_pairs(raw_vars: &[String]) -> Outcome<BTreeMap<String, String>> {
         map.insert(key.to_owned(), v.to_owned());
     }
     Ok(map)
-}
-
-fn pack_from_source(
-    source: &Path,
-    output: Option<&Path>,
-) -> Outcome<(String, String, PathBuf, VpkgMetadata)> {
-    if source.is_file() {
-        if !is_config_script_path(source) {
-            return Err(CoreError::Archive(format!(
-                "pack expects a package directory or vpkg.ts/vpkg.vts config file (got {})",
-                source.display()
-            )));
-        }
-        let base_dir = source.parent().unwrap_or_else(|| Path::new("."));
-        return pack_from_config_script(source, base_dir, output);
-    }
-
-    if !source.is_dir() {
-        return Err(CoreError::Archive(format!(
-            "package source does not exist: {}",
-            source.display()
-        )));
-    }
-
-    let toml_path = source.join("vpkg.toml");
-    if toml_path.is_file() {
-        let manifest = VaelManifest::from_file(&toml_path)?;
-        let out_path = output.map(Path::to_path_buf).unwrap_or_else(|| {
-            PathBuf::from(format!(
-                "{}-{}.vpkg",
-                manifest.package.id, manifest.package.version
-            ))
-        });
-        let meta = pack(source, &out_path)?;
-        return Ok((
-            manifest.package.id.as_str().to_owned(),
-            manifest.package.version,
-            out_path,
-            meta,
-        ));
-    }
-
-    if let Some(cfg_path) = find_config_script_in_dir(source) {
-        return pack_from_config_script(&cfg_path, source, output);
-    }
-
-    Err(CoreError::Archive(format!(
-        "missing vpkg.toml or vpkg.ts/vpkg.vts in {}",
-        source.display()
-    )))
-}
-
-fn pack_from_config_script(
-    config_path: &Path,
-    base_dir: &Path,
-    output: Option<&Path>,
-) -> Outcome<(String, String, PathBuf, VpkgMetadata)> {
-    let eval = eval_config_file(config_path, BTreeMap::new(), &ScriptOptions::default())?;
-    let manifest_toml = eval.manifest.to_toml_string()?;
-    let mut builder = VpkgBuilder::from_toml(manifest_toml)?;
-
-    let bin_dir = base_dir.join("bin");
-    if bin_dir.exists() {
-        builder.add_bins_dir(&bin_dir)?;
-    }
-    let files_dir = base_dir.join("files");
-    if files_dir.exists() {
-        builder.add_dir(&files_dir)?;
-    }
-    let scripts_dir = base_dir.join("scripts");
-    if scripts_dir.exists() {
-        builder.add_scripts_dir(&scripts_dir)?;
-    }
-
-    let id = eval.manifest.package.id.as_str().to_owned();
-    let version = eval.manifest.package.version.clone();
-    let out_path = output
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from(format!("{id}-{version}.vpkg")));
-    let meta = builder.write_file(&out_path)?;
-    Ok((id, version, out_path, meta))
 }
 
 fn derive_dir_package_id(dir: &Path) -> Outcome<String> {

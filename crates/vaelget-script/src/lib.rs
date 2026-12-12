@@ -26,8 +26,10 @@ use vaeljs_lite_core::{HostError, HostModule, HostValue, Runtime, RuntimeOptions
 pub mod config;
 
 pub use config::{
-    CONFIG_FILENAMES, CONFIG_TYPES_DTS, ConfigEvalContext, EvaluatedConfig, eval_config_file,
-    eval_config_source, find_config_script_in_dir, is_config_script_path,
+    BundleFileMapping, BundlePackageEntry, CONFIG_FILENAMES, CONFIG_TYPES_DTS, ConfigEvalContext,
+    ConfigOutputKind, EvaluatedBundle, EvaluatedConfig, EvaluatedConfigOutput, eval_config_file,
+    eval_config_output_file, eval_config_output_source, eval_config_source,
+    find_config_script_in_dir, is_config_script_path,
 };
 
 const SDK_JS: &str = include_str!("sdk.js");

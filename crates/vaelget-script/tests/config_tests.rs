@@ -7,8 +7,9 @@ use tempfile::tempdir;
 use vaelget_core::{TargetArch, TargetOs, TargetTriple};
 use vaelget_manifest::PackageKind;
 use vaelget_script::{
-    ConfigEvalContext, ScriptOptions, eval_config_file, eval_config_source,
-    find_config_script_in_dir, is_config_script_path,
+    ConfigEvalContext, ConfigOutputKind, ScriptOptions, eval_config_file, eval_config_output_file,
+    eval_config_output_source, eval_config_source, find_config_script_in_dir,
+    is_config_script_path,
 };
 
 #[test]
@@ -225,4 +226,189 @@ export default defineConfig({
         },
     );
     assert!(res.is_err(), "infinite loop in config must abort");
+}
+
+#[test]
+fn evaluates_define_target_matrix_and_define_bundle_and_rejects_invalid_bundles() {
+    // 1. defineTargetMatrix (factory + ctx.vars + ABI + per-target install + extraMetaTargets)
+    let matrix_src = br#"
+import { ARCH, OS, defineTargetMatrix } from "vaelget:config";
+
+export default defineTargetMatrix((ctx) => ({
+  package: {
+    id: "demo-tool",
+    name: "Demo Tool",
+    version: ctx.vars.version ?? "1.0.0",
+    license: "MIT",
+  },
+  filesDir: "files",
+  install: (t) => ({
+    bins: [t.os === OS.WINDOWS ? "bin/demo-tool.exe" : "bin/demo-tool"],
+  }),
+  targets: [
+    { os: OS.LINUX, arch: ARCH.X86_64, binDir: "dist/linux-x86_64/bin" },
+    { os: OS.LINUX, arch: ARCH.X86_64, abi: "musl", binDir: "dist/linux-x86_64-musl/bin" },
+    { os: OS.WINDOWS, arch: ARCH.X86_64, binDir: "dist/windows-x86_64/bin" },
+  ],
+  extraMetaTargets: [
+    {
+      os: OS.WINDOWS,
+      arch: ARCH.AARCH64,
+      ospm: { provider: "winget", package: "Acme.DemoTool" },
+    },
+  ],
+}));
+"#;
+
+    let mut vars = BTreeMap::new();
+    vars.insert("version".to_owned(), "2.3.0".to_owned());
+    let ctx = ConfigEvalContext {
+        vars: vars.clone(),
+        dir_files: Vec::new(),
+    };
+    let out = eval_config_output_source(
+        "vpkg.ts",
+        matrix_src,
+        &BTreeMap::new(),
+        &ctx,
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+
+    // Calling single-manifest `eval_config_source` on a bundle must fail with a clear hint.
+    let single_err = eval_config_source(
+        "vpkg.ts",
+        matrix_src,
+        &BTreeMap::new(),
+        &ctx,
+        &ScriptOptions::default(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        single_err.contains("bundle"),
+        "unexpected error: {single_err}"
+    );
+
+    let ConfigOutputKind::Bundle(bundle) = out.kind else {
+        panic!("expected bundle output");
+    };
+    assert_eq!(bundle.packages.len(), 3);
+    assert_eq!(
+        bundle.packages[0].manifest.package.id.as_str(),
+        "demo-tool-linux-x86_64"
+    );
+    assert_eq!(bundle.packages[0].manifest.package.version, "2.3.0");
+    assert_eq!(
+        bundle.packages[0].bin_dir.as_deref(),
+        Some("dist/linux-x86_64/bin")
+    );
+    assert_eq!(bundle.packages[0].files_dir.as_deref(), Some("files"));
+    assert_eq!(
+        bundle.packages[1].manifest.package.id.as_str(),
+        "demo-tool-linux-x86_64-musl"
+    );
+    assert_eq!(
+        bundle.packages[2].manifest.package.id.as_str(),
+        "demo-tool-windows-x86_64"
+    );
+
+    let meta = bundle.meta.expect("expected generated meta manifest");
+    assert_eq!(meta.package.id.as_str(), "demo-tool");
+    assert_eq!(meta.package.kind, PackageKind::Meta);
+    assert_eq!(meta.targets.len(), 4);
+    let linux_musl =
+        TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, Some("musl".to_owned())).unwrap();
+    assert_eq!(
+        meta.resolve_meta_target(&linux_musl)
+            .unwrap()
+            .package
+            .as_ref()
+            .unwrap()
+            .as_str(),
+        "demo-tool-linux-x86_64-musl"
+    );
+
+    // 2. Manual for-loop with `defineBundle` + explicit `bins` mappings and dist dir_files discovery
+    let dir = tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("dist")).unwrap();
+    fs::write(dir.path().join("dist/app-linux-x86_64"), b"#!/bin/sh\n").unwrap();
+    let bundle_ts = dir.path().join("vpkg.ts");
+    fs::write(
+        &bundle_ts,
+        br#"
+import { KIND, defineBundle } from "vaelget:vpkg";
+
+export default defineBundle((ctx) => {
+  const packages = [];
+  for (const rel of ctx.dirFiles.filter((p) => p.startsWith("dist/"))) {
+    packages.push({
+      bins: [{ src: rel, dest: "app" }],
+      manifest: {
+        package: { id: "app-linux-x86_64", version: "0.9.0", kind: KIND.PACKAGE },
+        install: { bins: ["bin/app"] },
+      },
+    });
+  }
+  return { packages };
+});
+"#,
+    )
+    .unwrap();
+    let dir_out =
+        eval_config_output_file(&bundle_ts, BTreeMap::new(), &ScriptOptions::default()).unwrap();
+    let ConfigOutputKind::Bundle(dir_bundle) = dir_out.kind else {
+        panic!("expected bundle");
+    };
+    assert_eq!(dir_bundle.packages.len(), 1);
+    assert_eq!(dir_bundle.packages[0].bins.len(), 1);
+    assert_eq!(dir_bundle.packages[0].bins[0].src, "dist/app-linux-x86_64");
+    assert!(dir_bundle.meta.is_none());
+
+    // 3. Reject invalid bundles: path traversal, duplicate IDs, wrong kinds, empty packages
+    let invalid_cases: &[(&str, &str)] = &[
+        (
+            "path traversal in binDir",
+            r#"export default defineBundle({ packages: [{ binDir: "../escape", manifest: { package: { id: "a", version: "1.0.0" } } }] });"#,
+        ),
+        (
+            "path traversal in bins.src",
+            r#"export default defineBundle({ packages: [{ bins: [{ src: "../secret" }], manifest: { package: { id: "a", version: "1.0.0" } } }] });"#,
+        ),
+        (
+            "duplicate package id+version",
+            r#"export default defineBundle({ packages: [
+                { manifest: { package: { id: "dup", version: "1.0.0" } } },
+                { manifest: { package: { id: "dup", version: "1.0.0" } } }
+            ] });"#,
+        ),
+        (
+            "meta manifest inside packages[]",
+            r#"export default defineBundle({ packages: [
+                { manifest: { package: { id: "m", version: "1.0.0", kind: "meta" }, targets: [{ os: "linux", arch: "x86_64", package: "x" }] } }
+            ] });"#,
+        ),
+        (
+            "package manifest inside bundle.meta",
+            r#"export default defineBundle({
+                packages: [{ manifest: { package: { id: "p", version: "1.0.0" } } }],
+                meta: { package: { id: "m", version: "1.0.0", kind: "package" } }
+            });"#,
+        ),
+        (
+            "empty packages array",
+            r#"export default defineBundle({ packages: [] });"#,
+        ),
+    ];
+
+    for (label, code) in invalid_cases {
+        let err = eval_config_output_source(
+            "vpkg.ts",
+            code.as_bytes(),
+            &BTreeMap::new(),
+            &ConfigEvalContext::default(),
+            &ScriptOptions::default(),
+        );
+        assert!(err.is_err(), "case `{label}` must be rejected");
+    }
 }
