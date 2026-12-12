@@ -424,6 +424,13 @@ pub enum CoreError {
         /// Underlying database error.
         source: Box<dyn Error + Send + Sync>,
     },
+    /// Uninstall failed and restoring shared-slot ownership also failed.
+    CompensationFailed {
+        /// The operation that first failed.
+        source: Box<dyn Error + Send + Sync>,
+        /// The failed compensation.
+        compensation: Box<dyn Error + Send + Sync>,
+    },
     /// Provider execution or adapter failure.
     ProviderFailure {
         /// Machine-readable error code.
@@ -478,6 +485,15 @@ impl fmt::Display for CoreError {
             Self::Installer(msg) => write!(f, "installer error: {msg}"),
             Self::Registry(msg) => write!(f, "registry error: {msg}"),
             Self::StateStore { code, message, .. } => write!(f, "{code}: {message}"),
+            Self::CompensationFailed {
+                source,
+                compensation,
+            } => {
+                write!(
+                    f,
+                    "{source} (shared-slot compensation failed: {compensation})"
+                )
+            }
             Self::ProviderFailure { code, message, .. } => write!(f, "{code}: {message}"),
             Self::Unsupported(op) => write!(f, "unsupported operation: {op}"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
@@ -489,6 +505,7 @@ impl Error for CoreError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::StateStore { source, .. } => Some(source.as_ref()),
+            Self::CompensationFailed { source, .. } => Some(source.as_ref()),
             Self::ProviderFailure {
                 source: Some(source),
                 ..
@@ -507,3 +524,29 @@ impl From<std::io::Error> for CoreError {
 
 /// Result alias returned by Vaelget core and library operations.
 pub type Outcome<T> = Result<T, CoreError>;
+
+#[cfg(test)]
+mod error_tests {
+    use super::CoreError;
+    use std::error::Error;
+
+    #[test]
+    fn compensation_failure_preserves_both_error_sources() {
+        let error = CoreError::CompensationFailed {
+            source: Box::new(std::io::Error::other("cleanup failed")),
+            compensation: Box::new(std::io::Error::other("restore failed")),
+        };
+
+        assert!(error.to_string().contains("cleanup failed"));
+        assert!(error.to_string().contains("restore failed"));
+        assert_eq!(
+            error.source().map(ToString::to_string),
+            Some("cleanup failed".to_owned())
+        );
+        assert!(matches!(
+            &error,
+            CoreError::CompensationFailed { compensation, .. }
+                if compensation.to_string() == "restore failed"
+        ));
+    }
+}

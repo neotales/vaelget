@@ -415,7 +415,7 @@ pub fn uninstall_version_with_project<J: InstallJournal>(
         None
     };
     let last_owner = if let Some(owner) = owner.as_deref() {
-        deregister_slot_owner_locked(ver_dir, owner)?
+        deregister_slot_owner_locked(ver_dir, owner, _lock.as_ref().expect("shared lock"))?
     } else {
         true
     };
@@ -456,7 +456,11 @@ pub fn uninstall_version_with_project<J: InstallJournal>(
     })();
     if let Err(error) = cleanup {
         if let Some(owner) = owner.as_deref() {
-            crate::register_slot_owner_locked(ver_dir, owner)?;
+            crate::register_slot_owner_locked(
+                ver_dir,
+                owner,
+                _lock.as_ref().expect("shared lock"),
+            )?;
         }
         return Err(error);
     }
