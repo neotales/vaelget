@@ -135,10 +135,11 @@ pub fn download_to_path_with_hosts(
     #[cfg(feature = "network")]
     {
         let mut current = url.to_owned();
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(60))
-            .redirects(0)
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(60)))
+            .max_redirects(0)
             .build();
+        let agent = ureq::Agent::new_with_config(config);
 
         for hop in 0..=MAX_HTTPS_REDIRECTS {
             validate_https_host(&current, allowed_hosts)?;
@@ -146,23 +147,26 @@ pub fn download_to_path_with_hosts(
                 CoreError::Installer(format!("HTTPS download failed for {current}: {e}"))
             })?;
 
-            let status = resp.status();
-            if (300..400).contains(&status) {
+            if resp.status().is_redirection() {
                 if hop == MAX_HTTPS_REDIRECTS {
                     return Err(CoreError::Installer(
                         "too many HTTPS redirects while downloading artifact".to_owned(),
                     ));
                 }
-                let location = resp.header("Location").ok_or_else(|| {
-                    CoreError::Installer("redirect response missing Location header".to_owned())
-                })?;
+                let location = resp
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| {
+                        CoreError::Installer("redirect response missing Location header".to_owned())
+                    })?;
                 validate_https_host(location, allowed_hosts)?;
                 current = location.to_owned();
                 continue;
             }
 
             let mut out_file = File::create(dest_path)?;
-            let mut reader = resp.into_reader().take(MAX_DOWNLOAD_BYTES + 1);
+            let mut reader = resp.into_body().into_reader().take(MAX_DOWNLOAD_BYTES + 1);
             let copied = io::copy(&mut reader, &mut out_file)?;
             if copied > MAX_DOWNLOAD_BYTES {
                 let _ = fs::remove_file(dest_path);
