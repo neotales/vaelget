@@ -375,3 +375,71 @@ fn pack_validates_platform_filtered_bins_and_windows_fallback() {
     fs::remove_file(src.join("bin/tool")).unwrap();
     assert!(pack(&src, &tmp.path().join("none.vpkg")).is_err());
 }
+
+#[test]
+fn pack_validates_filtered_payloads_across_categories() {
+    let tmp = tempdir().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(src.join("bin")).unwrap();
+    fs::create_dir_all(src.join("files/windows-data")).unwrap();
+    fs::write(src.join("bin/tool"), b"linux").unwrap();
+    fs::write(src.join("files/windows-data/data"), b"windows").unwrap();
+    fs::write(
+        src.join("vpkg.toml"),
+        r#"
+[package]
+id = "filtered-cross-category"
+version = "1.0.0"
+[[install.bins]]
+src = "tool"
+os = ["linux"]
+[[install.copy_dirs]]
+src = "windows-data"
+root = "data"
+dest = "windows-data"
+os = ["windows"]
+"#,
+    )
+    .unwrap();
+    pack(&src, &tmp.path().join("cross-category.vpkg")).unwrap();
+}
+
+#[test]
+fn pack_requires_unfiltered_copy_dirs_and_a_matching_filtered_payload() {
+    let tmp = tempdir().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("vpkg.toml"),
+        r#"
+[package]
+id = "missing-copy-dir"
+version = "1.0.0"
+[[install.copy_dirs]]
+src = "missing"
+root = "data"
+dest = "missing"
+"#,
+    )
+    .unwrap();
+    assert!(pack(&src, &tmp.path().join("missing-copy-dir.vpkg")).is_err());
+
+    fs::write(
+        src.join("vpkg.toml"),
+        r#"
+[package]
+id = "filtered-missing"
+version = "1.0.0"
+[[install.bins]]
+src = "missing-bin"
+os = ["linux"]
+[[install.copy_dirs]]
+src = "missing-dir"
+root = "data"
+dest = "missing-dir"
+os = ["windows"]
+"#,
+    )
+    .unwrap();
+    assert!(pack(&src, &tmp.path().join("filtered-missing.vpkg")).is_err());
+}
