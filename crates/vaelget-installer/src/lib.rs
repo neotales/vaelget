@@ -133,6 +133,7 @@ struct SlotLockGuard {
     _parent: std::os::fd::OwnedFd,
     slot_name: std::ffi::OsString,
     slot_dir: PathBuf,
+    lock_name: std::ffi::OsString,
 }
 
 impl SlotLockGuard {
@@ -151,7 +152,7 @@ impl SlotLockGuard {
             safety::open_directory_nofollow(&safety::normalize_unix_system_root(parent), true)?
                 .ok_or_else(|| CoreError::Installer("missing lock directory".into()))?;
         #[cfg(unix)]
-        let file = safety::open_lock_file_at(&parent_fd, &lock_name)?;
+        let file = safety::open_slot_lock(&parent_fd, &lock_name)?;
         #[cfg(not(unix))]
         let file = {
             verify_no_symlink_ancestors(parent)?;
@@ -182,18 +183,59 @@ impl SlotLockGuard {
             ));
         }
         file.lock()?;
-        Ok(Self {
+        let guard = Self {
             _file: file,
             #[cfg(unix)]
             _parent: parent_fd,
             slot_name: name.to_owned(),
             slot_dir: slot.to_path_buf(),
-        })
+            lock_name,
+        };
+        #[cfg(unix)]
+        guard.verify_anchored()?;
+        Ok(guard)
+    }
+
+    #[cfg(unix)]
+    fn verify_anchored(&self) -> Outcome<()> {
+        use rustix::fs::{AtFlags, FileType, fstat, statat};
+        use std::os::unix::fs::MetadataExt;
+
+        let parent = self
+            .slot_dir
+            .parent()
+            .ok_or_else(|| CoreError::Installer("shared slot has no parent".into()))?;
+        let live_parent =
+            safety::open_directory_nofollow(&safety::normalize_unix_system_root(parent), false)?
+                .ok_or_else(|| CoreError::Installer("shared slot parent was replaced".into()))?;
+        let anchored_parent_identity = fstat(&self._parent).map_err(std::io::Error::from)?;
+        let live_parent_identity = fstat(&live_parent).map_err(std::io::Error::from)?;
+        if anchored_parent_identity.st_dev != live_parent_identity.st_dev
+            || anchored_parent_identity.st_ino != live_parent_identity.st_ino
+        {
+            return Err(CoreError::Installer(
+                "shared slot parent was replaced while locked".into(),
+            ));
+        }
+
+        let entry = statat(&self._parent, &self.lock_name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(std::io::Error::from)?;
+        let opened = self._file.metadata()?;
+        if !FileType::from_raw_mode(entry.st_mode).is_file()
+            || entry.st_dev != opened.dev()
+            || entry.st_ino != opened.ino()
+        {
+            return Err(CoreError::Installer(
+                "shared slot lock entry was replaced".into(),
+            ));
+        }
+        Ok(())
     }
 
     #[cfg(unix)]
     fn read_owners(&self) -> Outcome<BTreeSet<String>> {
         use rustix::fs::{Mode, OFlags, openat};
+        self.verify_anchored()?;
         let dir = match self.open_slot_dir(false) {
             Ok(dir) => dir,
             Err(CoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -228,6 +270,7 @@ impl SlotLockGuard {
     fn write_owners(&self, owners: &BTreeSet<String>) -> Outcome<()> {
         use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
         use std::io::Write;
+        self.verify_anchored()?;
         let dir = self.open_slot_dir(true)?;
         let bytes = serde_json::to_vec(&SlotOwners {
             owners: owners.clone(),
@@ -256,6 +299,7 @@ impl SlotLockGuard {
     #[cfg(unix)]
     fn remove_owners(&self) -> Outcome<()> {
         use rustix::fs::{AtFlags, unlinkat};
+        self.verify_anchored()?;
         let dir = self.open_slot_dir(false)?;
         match unlinkat(&dir, OWNERS_FILE, AtFlags::empty()) {
             Ok(()) => Ok(()),
@@ -2651,7 +2695,7 @@ pub(crate) fn remove_empty_directory_tree(path: &Path, depth: usize) -> Outcome<
 
 #[cfg(all(test, unix))]
 mod slot_lock_anchor_tests {
-    use super::{SlotLockGuard, register_slot_owner_locked};
+    use super::{CoreError, SlotLockGuard, register_slot_owner_locked};
     use std::fs;
 
     #[test]
@@ -2668,9 +2712,34 @@ mod slot_lock_anchor_tests {
         fs::create_dir(&parent).unwrap();
         fs::create_dir(parent.join("slot")).unwrap();
 
-        assert!(register_slot_owner_locked(&slot, "anchored-owner", &lock).unwrap());
-        assert!(moved_parent.join("slot").join(super::OWNERS_FILE).is_file());
+        assert!(matches!(
+            lock.verify_anchored(),
+            Err(CoreError::Installer(message)) if message.contains("parent was replaced")
+        ));
+        assert!(register_slot_owner_locked(&slot, "anchored-owner", &lock).is_err());
+        assert!(!moved_parent.join("slot").join(super::OWNERS_FILE).exists());
         assert!(!parent.join("slot").join(super::OWNERS_FILE).exists());
+    }
+
+    #[test]
+    fn lock_entry_replacement_fails_anchored_verification_and_owner_update() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("parent");
+        fs::create_dir(&parent).unwrap();
+        let slot = parent.join("slot");
+        fs::create_dir(&slot).unwrap();
+        let lock = SlotLockGuard::acquire(&slot).unwrap();
+
+        let lock_path = parent.join(".slot.vaelget.lock");
+        fs::remove_file(&lock_path).unwrap();
+        fs::write(&lock_path, b"replacement").unwrap();
+
+        assert!(matches!(
+            lock.verify_anchored(),
+            Err(CoreError::Installer(message)) if message.contains("lock entry was replaced")
+        ));
+        assert!(register_slot_owner_locked(&slot, "owner", &lock).is_err());
+        assert!(!slot.join(super::OWNERS_FILE).exists());
     }
 }
 

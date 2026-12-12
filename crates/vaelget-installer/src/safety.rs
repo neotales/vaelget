@@ -102,12 +102,16 @@ pub(crate) fn open_lock_file_nofollow(
 }
 
 #[cfg(unix)]
-pub(crate) fn open_lock_file_at(
-    dir: &std::os::fd::OwnedFd,
-    name: &std::ffi::OsStr,
-) -> Outcome<File> {
+/// Opens a lock relative to the already-pinned parent descriptor, never by path.
+pub(crate) fn open_slot_lock(dir: &std::os::fd::OwnedFd, name: &std::ffi::OsStr) -> Outcome<File> {
     use rustix::fs::{Mode, OFlags, openat};
 
+    if !matches!(
+        Path::new(name).components().collect::<Vec<_>>().as_slice(),
+        [Component::Normal(_)]
+    ) {
+        return Err(CoreError::Installer("unsafe lock name".into()));
+    }
     let file = openat(
         dir,
         name,
