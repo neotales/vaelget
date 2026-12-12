@@ -422,6 +422,9 @@ pub fn uninstall_version_with_project<J: InstallJournal>(
     let mut removed = 0usize;
     let cleanup = (|| -> Outcome<()> {
         for art in artifacts.iter().rev() {
+            if let Some(lock) = &_lock {
+                lock.verify_anchored()?;
+            }
             if !last_owner && Path::new(&art.path).starts_with(ver_dir) {
                 continue;
             }
@@ -439,6 +442,9 @@ pub fn uninstall_version_with_project<J: InstallJournal>(
         }
 
         // Remove the empty version root directory (<installs>/<id>/<version>) if leftover.
+        if let Some(lock) = &_lock {
+            lock.verify_anchored()?;
+        }
         if last_owner && scope == InstallScope::Project {
             remove_empty_directory_tree(ver_dir, 0)?;
         } else if last_owner && ver_dir.exists() {

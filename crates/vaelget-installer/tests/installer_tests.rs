@@ -742,6 +742,182 @@ mod dsc_tests {
     }
 }
 
+struct FailingRemoveJournal {
+    inner: MemoryJournal,
+    slot: std::path::PathBuf,
+}
+
+impl InstallJournal for FailingRemoveJournal {
+    fn get_installed(
+        &self,
+        id: &PackageId,
+        scope: InstallScope,
+    ) -> vaelget_core::Outcome<Option<vaelget_core::InstalledPackage>> {
+        self.inner.get_installed(id, scope)
+    }
+    fn get_artifacts(
+        &self,
+        id: &PackageId,
+        scope: InstallScope,
+    ) -> vaelget_core::Outcome<Vec<vaelget_core::InstalledArtifact>> {
+        self.inner.get_artifacts(id, scope)
+    }
+    fn record_install(
+        &mut self,
+        package: &vaelget_core::InstalledPackage,
+        artifacts: &[vaelget_core::InstalledArtifact],
+    ) -> vaelget_core::Outcome<()> {
+        self.inner.record_install(package, artifacts)
+    }
+    fn remove_installed(&mut self, _: &PackageId, _: InstallScope) -> vaelget_core::Outcome<()> {
+        let owners = self.slot.join(".vaelget-owners.json");
+        if owners.exists() {
+            fs::remove_file(&owners)?;
+        }
+        fs::create_dir_all(&owners)?;
+        Err(vaelget_core::CoreError::Io(std::io::Error::other(
+            "journal removal failed",
+        )))
+    }
+    fn record_version(
+        &mut self,
+        version: &vaelget_core::InstalledVersion,
+        artifacts: &[vaelget_core::InstalledArtifact],
+    ) -> vaelget_core::Outcome<()> {
+        self.inner.record_version(version, artifacts)
+    }
+    fn get_version(
+        &self,
+        id: &PackageId,
+        version: &str,
+        scope: InstallScope,
+    ) -> vaelget_core::Outcome<Option<vaelget_core::InstalledVersion>> {
+        self.inner.get_version(id, version, scope)
+    }
+    fn list_versions(
+        &self,
+        id: Option<&PackageId>,
+        scope: Option<InstallScope>,
+    ) -> vaelget_core::Outcome<Vec<vaelget_core::InstalledVersion>> {
+        self.inner.list_versions(id, scope)
+    }
+    fn get_version_artifacts(
+        &self,
+        id: &PackageId,
+        version: &str,
+        scope: InstallScope,
+    ) -> vaelget_core::Outcome<Vec<vaelget_core::InstalledArtifact>> {
+        self.inner.get_version_artifacts(id, version, scope)
+    }
+    fn set_active_version(
+        &mut self,
+        id: &PackageId,
+        version: &str,
+        scope: InstallScope,
+    ) -> vaelget_core::Outcome<()> {
+        self.inner.set_active_version(id, version, scope)
+    }
+    fn remove_version(
+        &mut self,
+        id: &PackageId,
+        version: &str,
+        scope: InstallScope,
+    ) -> vaelget_core::Outcome<()> {
+        self.inner.remove_version(id, version, scope)
+    }
+}
+
+#[test]
+fn uninstall_reports_journal_and_owner_restore_failures() {
+    use vaelget_installer::{
+        UninstallOptions, prepare_binary, register_slot_owner, slot_owner_key,
+        uninstall_package_with_options,
+    };
+    let tmp = tempdir().unwrap();
+    let bases = PlatformEnvBases {
+        home: Some(tmp.path().join("home")),
+        ..Default::default()
+    };
+    let project = tmp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let id = PackageId::new("dual-failure").unwrap();
+    let scope = InstallScope::Project;
+    let os = TargetOs::current();
+    let slot = PlatformRoots::version_dir_with_project(
+        scope,
+        os,
+        &bases,
+        &id,
+        "1.0.0",
+        None,
+        Some(&project),
+    )
+    .unwrap();
+    let roots = PlatformRoots::resolve_versioned_with_project(
+        scope,
+        os,
+        &bases,
+        &id,
+        "1.0.0",
+        None,
+        Some(&project),
+    )
+    .unwrap();
+    let owner = slot_owner_key(scope, Some(&project)).unwrap();
+    let source = tmp.path().join("source");
+    let staging = tmp.path().join("staging");
+    fs::write(&source, b"binary").unwrap();
+    let prepared = prepare_binary(
+        &BinaryInstall {
+            path: &source,
+            id: id.clone(),
+            version: "1.0.0",
+            bin_name: Some("tool"),
+        },
+        &staging,
+        &PrepareOptions {
+            scope,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut journal = FailingRemoveJournal {
+        inner: MemoryJournal::default(),
+        slot: slot.clone(),
+    };
+    let mut opts = prepared.install_options(false, false);
+    opts.shared_slot_dir = Some(slot.clone());
+    opts.shared_slot_owner = Some(owner.clone());
+    execute_plan(&prepared.plan, &staging, &roots, &mut journal.inner, &opts).unwrap();
+    register_slot_owner(&slot, "another-owner").unwrap();
+    let err = uninstall_package_with_options(
+        &id,
+        scope,
+        &mut journal,
+        &UninstallOptions {
+            shared_slot_owner: Some(owner),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        std::error::Error::source(&err)
+            .unwrap()
+            .to_string()
+            .contains("journal removal failed")
+    );
+    match err {
+        vaelget_core::CoreError::CompensationFailed {
+            source,
+            compensation,
+        } => {
+            assert!(source.to_string().contains("journal removal failed"));
+            assert!(!compensation.to_string().is_empty());
+        }
+        other => panic!("expected compensation failure, got {other}"),
+    }
+}
+
 #[test]
 fn shared_slot_upgrade_preserves_other_owner_and_uninstall_cleans_private_artifacts() {
     use vaelget_installer::{
