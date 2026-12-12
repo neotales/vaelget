@@ -40,6 +40,7 @@ vaelget-state = { path = "../vaelget-state" }
 rustix = { version = "1.1", default-features = false, features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
+winapi-util = "0.1"
 winreg = "0.56"
 
 [lints]

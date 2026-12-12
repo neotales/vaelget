@@ -139,7 +139,7 @@ struct SlotLockGuard {
     slot_dir: PathBuf,
     lock_name: std::ffi::OsString,
     #[cfg(windows)]
-    parent_identity: (u32, u64),
+    parent_identity: (u64, u64),
 }
 
 impl SlotLockGuard {
@@ -200,13 +200,7 @@ impl SlotLockGuard {
             verify_no_symlink_ancestors(parent)?;
             safety::ensure_root_dir(parent, &mut Vec::new())?;
             verify_no_symlink_ancestors(parent)?;
-            let metadata = fs::symlink_metadata(parent)?;
-            if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                return Err(CoreError::Installer(
-                    "shared slot parent is not a regular directory".into(),
-                ));
-            }
-            windows_file_identity(&metadata)?
+            windows_directory_identity(parent)?
         };
         #[cfg(unix)]
         let parent_fd =
@@ -233,7 +227,6 @@ impl SlotLockGuard {
     #[cfg(unix)]
     fn verify_anchored(&self) -> Outcome<()> {
         use rustix::fs::{AtFlags, FileType, fstat, statat};
-        use std::os::unix::fs::MetadataExt;
 
         let parent = self
             .slot_dir
@@ -270,10 +263,10 @@ impl SlotLockGuard {
             AtFlags::SYMLINK_NOFOLLOW,
         )
         .map_err(std::io::Error::from)?;
-        let opened = self._file.metadata()?;
+        let opened = fstat(&self._file).map_err(std::io::Error::from)?;
         if !FileType::from_raw_mode(entry.st_mode).is_file()
-            || entry.st_dev != opened.dev()
-            || entry.st_ino != opened.ino()
+            || entry.st_dev != opened.st_dev
+            || entry.st_ino != opened.st_ino
         {
             return Err(CoreError::Installer(
                 "shared slot lock entry was replaced".into(),
@@ -297,10 +290,7 @@ impl SlotLockGuard {
         }
         #[cfg(windows)]
         {
-            use std::os::windows::fs::MetadataExt;
-            if parent_meta.file_attributes() & 0x0400 != 0
-                || windows_file_identity(&parent_meta)? != self.parent_identity
-            {
+            if windows_directory_identity(parent)? != self.parent_identity {
                 return Err(CoreError::Installer(
                     "shared slot parent was replaced or is a reparse point".into(),
                 ));
@@ -308,6 +298,8 @@ impl SlotLockGuard {
         }
 
         verify_no_symlink_ancestors(&self.lock_dir)?;
+        #[cfg(windows)]
+        windows_directory_identity(&self.lock_dir)?;
         let lock_path = self.lock_dir.join(&self.lock_name);
         verify_no_symlinks_path(Some(&self.lock_dir), &lock_path)?;
         let lock_meta = fs::symlink_metadata(&lock_path)?;
@@ -318,10 +310,15 @@ impl SlotLockGuard {
         }
         #[cfg(windows)]
         {
-            use std::os::windows::fs::MetadataExt;
-            let opened_meta = self._file.metadata()?;
-            if lock_meta.file_attributes() & 0x0400 != 0
-                || windows_file_identity(&lock_meta)? != windows_file_identity(&opened_meta)?
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+            let live_lock = OpenOptions::new()
+                .read(true)
+                .custom_flags(0x0020_0000)
+                .open(&lock_path)?;
+            let live_meta = live_lock.metadata()?;
+            if !live_meta.is_file()
+                || live_meta.file_attributes() & 0x0400 != 0
+                || windows_file_identity(&live_lock)? != windows_file_identity(&self._file)?
             {
                 return Err(CoreError::Installer(
                     "shared slot lock entry was replaced or is a reparse point".into(),
@@ -435,15 +432,26 @@ impl SlotLockGuard {
 }
 
 #[cfg(windows)]
-fn windows_file_identity(metadata: &fs::Metadata) -> Outcome<(u32, u64)> {
-    use std::os::windows::fs::MetadataExt;
-    let volume = metadata.volume_serial_number().ok_or_else(|| {
-        CoreError::Installer("unable to verify shared slot volume identity".into())
-    })?;
-    let index = metadata
-        .file_index()
-        .ok_or_else(|| CoreError::Installer("unable to verify shared slot file identity".into()))?;
-    Ok((volume, index))
+fn windows_file_identity(file: &File) -> Outcome<(u64, u64)> {
+    let info = winapi_util::file::information(file)?;
+    Ok((info.volume_serial_number(), info.file_index()))
+}
+
+#[cfg(windows)]
+fn windows_directory_identity(path: &Path) -> Outcome<(u64, u64)> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    let handle = OpenOptions::new()
+        .read(true)
+        .share_mode(0x1 | 0x2 | 0x4)
+        .custom_flags(0x0200_0000 | 0x0020_0000)
+        .open(path)?;
+    let metadata = handle.metadata()?;
+    if !metadata.is_dir() || metadata.file_attributes() & 0x0400 != 0 {
+        return Err(CoreError::Installer(
+            "shared directory is missing, replaced, or a reparse point".into(),
+        ));
+    }
+    windows_file_identity(&handle)
 }
 
 #[cfg(not(unix))]

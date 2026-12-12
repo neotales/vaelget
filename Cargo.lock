@@ -3579,6 +3579,7 @@ dependencies = [
  "vaelget-script",
  "vaelget-state",
  "vaelget-vpkg",
+ "winapi-util",
  "winreg",
  "xz2",
  "zip",
