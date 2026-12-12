@@ -15,6 +15,156 @@ fn vget_bin() -> PathBuf {
 }
 
 #[test]
+fn signed_standalone_package_and_unsigned_install_bin_fail_closed() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let key = tmp.path().join("key");
+    let public = tmp.path().join("key.pub");
+    let manifest = tmp.path().join("vpkg.toml");
+    fs::write(
+        &manifest,
+        "[package]\nid = \"standalone\"\nversion = \"1.0.0\"\nkind = \"package\"\n",
+    )
+    .unwrap();
+    let run = |args: &[&std::ffi::OsStr]| Command::new(vget_bin()).args(args).output().unwrap();
+    assert!(
+        run(&["keygen".as_ref(), "--out".as_ref(), key.as_os_str()])
+            .status
+            .success()
+    );
+    assert!(
+        run(&[
+            "sign".as_ref(),
+            manifest.as_os_str(),
+            "--key".as_ref(),
+            key.as_os_str()
+        ])
+        .status
+        .success()
+    );
+    let explicit = run(&[
+        "--root".as_ref(),
+        root.as_os_str(),
+        "install".as_ref(),
+        "--verify-sig".as_ref(),
+        "--pubkey".as_ref(),
+        public.as_os_str(),
+        manifest.as_os_str(),
+    ]);
+    assert!(!explicit.status.success());
+    let stderr = String::from_utf8_lossy(&explicit.stderr);
+    assert!(stderr.contains(".vpkg"), "{stderr}");
+
+    fs::create_dir_all(root.join("user")).unwrap();
+    fs::write(root.join("user/config.toml"), format!("[trust]\nrequire_signatures = true\ntrusted_keys = [{{ name = \"test\", public_key = {:?}, packages = [] }}]\n", fs::read_to_string(&public).unwrap().trim())).unwrap();
+    let policy = run(&[
+        "--root".as_ref(),
+        root.as_os_str(),
+        "install".as_ref(),
+        manifest.as_os_str(),
+    ]);
+    assert!(!policy.status.success());
+    assert!(String::from_utf8_lossy(&policy.stderr).contains(".vpkg"));
+    let binary = tmp.path().join("tool");
+    fs::write(&binary, b"binary").unwrap();
+    let result = run(&[
+        "--root".as_ref(),
+        root.as_os_str(),
+        "install-bin".as_ref(),
+        binary.as_os_str(),
+        "--id".as_ref(),
+        "tool".as_ref(),
+        "--version".as_ref(),
+        "1.0.0".as_ref(),
+    ]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("require_signatures"));
+    assert!(!root.join("user/bin/tool").exists());
+}
+
+#[test]
+fn signed_pack_json_is_one_document() {
+    let tmp = tempdir().unwrap();
+    let key = tmp.path().join("key");
+    assert!(
+        Command::new(vget_bin())
+            .arg("keygen")
+            .arg("--out")
+            .arg(&key)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let archive = tmp.path().join("hello.vpkg");
+    let out = Command::new(vget_bin())
+        .args(["--json", "pack"])
+        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/hello-vpkg"))
+        .arg("-o")
+        .arg(&archive)
+        .arg("--sign-key")
+        .arg(&key)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        value["signature"].as_str().unwrap(),
+        tmp.path().join("hello.vpkg.sig").to_str().unwrap()
+    );
+}
+
+#[test]
+fn registry_manifest_mismatch_is_rejected_before_installation() {
+    let tmp = tempdir().unwrap();
+    let archive = scope_fixture(&tmp.path().join("package"), "1.0.0", "", "");
+    let registry = tmp.path().join("registry");
+    for args in [vec!["registry", "init"], vec!["registry", "publish"]] {
+        let mut command = Command::new(vget_bin());
+        command.args(args).arg(&registry);
+        if registry.exists() {
+            command.arg(&archive);
+        }
+        let out = command.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let index = registry.join("index/s/scope-fixture.toml");
+    let text = fs::read_to_string(&index).unwrap();
+    assert!(text.contains("Scope fixture"));
+    fs::write(&index, text.replace("Scope fixture", "Tampered fixture")).unwrap();
+    let root = tmp.path().join("root");
+    for action in ["install", "plan"] {
+        let out = Command::new(vget_bin())
+            .arg("--root")
+            .arg(&root)
+            .arg("--registry")
+            .arg(&registry)
+            .arg("-y")
+            .arg(action)
+            .arg("scope-fixture")
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "{action} unexpectedly accepted mismatched index"
+        );
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains("manifest") && (error.contains("match") || error.contains("disagree")),
+            "{error}"
+        );
+    }
+    assert!(!root.join("user/data/scope-fixture").exists());
+}
+
+#[test]
 fn signing_trust_policy_and_reboot_demands_work_end_to_end() {
     let tmp = tempdir().unwrap();
     let root = tmp.path().join("sandbox");

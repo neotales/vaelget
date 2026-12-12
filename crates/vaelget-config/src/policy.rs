@@ -88,7 +88,7 @@ pub struct TrustedKeyEntry {
     pub name: String,
     /// Encoded Ed25519 public key.
     pub public_key: String,
-    /// Exact package IDs or prefixes ending in `*`.
+    /// Exact package IDs or prefixes ending in `*`; empty trusts all packages.
     #[serde(default)]
     pub packages: Vec<String>,
 }
@@ -100,13 +100,14 @@ impl TrustPolicy {
         let mut keys = Vec::new();
         for entry in &self.trusted_keys {
             validate_trusted_key(entry)?;
-            if entry
-                .packages
-                .iter()
-                .any(|pattern| match pattern.strip_suffix('*') {
-                    Some(prefix) => package_id.starts_with(prefix),
-                    None => package_id == pattern,
-                })
+            if entry.packages.is_empty()
+                || entry
+                    .packages
+                    .iter()
+                    .any(|pattern| match pattern.strip_suffix('*') {
+                        Some(prefix) => package_id.starts_with(prefix),
+                        None => package_id == pattern,
+                    })
             {
                 keys.push(VerifyingKey::parse(&entry.public_key)?);
             }

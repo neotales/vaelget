@@ -349,3 +349,29 @@ bin = "bin/app"
     fs::write(&artifact, b"tamper").unwrap();
     assert!(verify_artifact_signature(&artifact, None, &[key.public_key()]).is_err());
 }
+
+#[test]
+fn pack_validates_platform_filtered_bins_and_windows_fallback() {
+    let tmp = tempdir().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(src.join("bin")).unwrap();
+    let manifest =
+        "[package]\nid = \"tool\"\nversion = \"1.0.0\"\n[[install.bins]]\nsrc = \"tool\"\n";
+    fs::write(src.join("vpkg.toml"), manifest).unwrap();
+    fs::write(src.join("bin/tool.exe"), b"windows").unwrap();
+    pack(&src, &tmp.path().join("windows.vpkg")).unwrap();
+    fs::remove_file(src.join("bin/tool.exe")).unwrap();
+    assert!(pack(&src, &tmp.path().join("missing.vpkg")).is_err());
+
+    fs::write(
+        src.join("vpkg.toml"),
+        format!(
+            "{manifest}os = [\"linux\"]\n[[install.bins]]\nsrc = \"other\"\nos = [\"windows\"]\n"
+        ),
+    )
+    .unwrap();
+    fs::write(src.join("bin/tool"), b"linux").unwrap();
+    pack(&src, &tmp.path().join("linux.vpkg")).unwrap();
+    fs::remove_file(src.join("bin/tool")).unwrap();
+    assert!(pack(&src, &tmp.path().join("none.vpkg")).is_err());
+}

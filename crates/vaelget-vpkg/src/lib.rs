@@ -400,38 +400,74 @@ impl VpkgBuilder {
             return Ok(());
         }
         let install = &self.manifest.install;
+        let mut filtered_bins = (false, false);
         for bin in install.bin.iter().chain(&install.bins) {
-            let src = bin.to_spec().src;
+            let spec = bin.to_spec();
+            let src = spec.src;
             if src.starts_with("tmp:") {
                 continue;
             }
-            let key = format!("bin/{}", src.strip_prefix("bin/").unwrap_or(&src));
-            if !self.entries.contains_key(&key) {
+            let name = src.strip_prefix("bin/").unwrap_or(&src);
+            let present = self.entries.contains_key(&format!("bin/{name}"))
+                || self.entries.contains_key(&src)
+                || (!name.ends_with(".exe")
+                    && (self.entries.contains_key(&format!("bin/{name}.exe"))
+                        || self.entries.contains_key(&format!("{name}.exe"))));
+            if spec.os.is_some() || spec.arch.is_some() {
+                filtered_bins.0 = true;
+                filtered_bins.1 |= present;
+            } else if !present {
                 return Err(CoreError::Archive(format!("missing payload {src:?}")));
             }
         }
-        let sources = install
-            .files
-            .iter()
-            .map(|v| &v.src)
-            .chain(install.fonts.iter().map(|v| &v.src))
-            .chain(install.icons.iter().map(|v| &v.src))
-            .chain(install.completions.iter().map(|v| &v.src))
-            .chain(install.man_pages.iter().map(|v| &v.src))
-            .chain(install.extract_archives.iter().map(|v| &v.src));
-        for src in sources {
-            if src.starts_with("tmp:") {
-                continue;
-            }
-            let key = if src.starts_with("bin/") {
-                src.clone()
-            } else {
-                format!("files/{src}")
-            };
-            if !self.entries.contains_key(&key) {
-                return Err(CoreError::Archive(format!("missing payload {src:?}")));
-            }
+        if filtered_bins.0
+            && !filtered_bins.1
+            && install.bin.iter().chain(&install.bins).all(|v| {
+                let spec = v.to_spec();
+                spec.os.is_some() || spec.arch.is_some()
+            })
+        {
+            return Err(CoreError::Archive(
+                "missing all filtered bin payloads".into(),
+            ));
         }
+        macro_rules! check_category {
+            ($items:expr) => {{
+                let mut filtered = false;
+                let mut found = false;
+                let mut unfiltered = false;
+                for item in $items {
+                    let src = &item.src;
+                    if src.starts_with("tmp:") {
+                        continue;
+                    }
+                    let key = if src.starts_with("bin/") {
+                        src.clone()
+                    } else {
+                        format!("files/{src}")
+                    };
+                    let present = self.entries.contains_key(&key);
+                    if item.os.is_some() || item.arch.is_some() {
+                        filtered = true;
+                        found |= present;
+                    } else {
+                        unfiltered = true;
+                        if !present {
+                            return Err(CoreError::Archive(format!("missing payload {src:?}")));
+                        }
+                    }
+                }
+                if filtered && !unfiltered && !found {
+                    return Err(CoreError::Archive("missing all filtered payloads".into()));
+                }
+            }};
+        }
+        check_category!(&install.files);
+        check_category!(&install.fonts);
+        check_category!(&install.icons);
+        check_category!(&install.completions);
+        check_category!(&install.man_pages);
+        check_category!(&install.extract_archives);
         for dir in &install.copy_dirs {
             if dir.src.starts_with("tmp:") {
                 continue;
@@ -520,6 +556,23 @@ pub fn verify_artifact_signature(
 ) -> Outcome<VerifyingKey> {
     let path = sig_path.map_or_else(|| signature_path_for(artifact), Path::to_path_buf);
     verify_envelope_against_keys(artifact, &read_signature_file(&path)?, trusted_keys)
+}
+
+/// Verifies the supplied artifact bytes against a sidecar and trusted keys.
+pub fn verify_bytes_signature(
+    bytes: &[u8],
+    sig_path: &Path,
+    trusted_keys: &[VerifyingKey],
+) -> Outcome<VerifyingKey> {
+    let envelope = read_signature_file(sig_path)?;
+    for key in trusted_keys {
+        if key.verify_bytes(bytes, &envelope).is_ok() {
+            return Ok(key.clone());
+        }
+    }
+    Err(CoreError::Archive(
+        "signature does not match any trusted key".into(),
+    ))
 }
 
 /// Packs `source_dir` into a deterministic `.vpkg` archive at `output_vpkg`.
