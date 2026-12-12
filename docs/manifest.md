@@ -25,7 +25,7 @@ Downloads existing upstream software (`raw`, `tar`, `tar.gz`, `tar.zst`, `tar.xz
 
 ## `[demands]` Capability Gate
 
-Dependencies are declared as `[[dependencies]]` with package IDs and optional SemVer constraints; registry installs resolve the transitive dependency DAG. An upgrade recalculates the demands report and requires approval when `DemandsDiff` detects new capabilities. Project-scoped state and files are confined to the project Vaelget directory (`<project>/.vael/vget/`).
+Dependencies are declared as `[[dependencies]]` with package IDs and optional SemVer constraints; registry installs resolve the transitive dependency DAG. An upgrade recalculates the demands report and requires approval when `DemandsDiff` detects new capabilities. Project tools and side-by-side package versions share the user-level store at `~/.local/share/vael/`; user-facing binaries and shims are exposed through `~/.local/bin`. This store model complements vaelhearth.
 
 Privileged operations must be declared upfront in `[demands]`:
 

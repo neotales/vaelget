@@ -2,6 +2,8 @@
 
 Cross-platform universal package manager, deterministic `.vpkg` package format, registry, application installer, and desired-state convergence.
 
+Vaelget complements [vaelhearth](https://github.com/vaelget/vaelhearth): both can use the shared `~/.local/share/vael/` store for project tools and side-by-side package versions. User-facing binaries and shims are exposed from `~/.local/bin`.
+
 > **Branch note:** The `dev` branch intentionally holds only `README.md` and `LICENSE.md`. Active prototyping lives here on `prototypes` while `vendor/rs-ospm`, `.vpkg`, and the `vaeljs-lite` installer runtime are built out.
 
 ## Two CLIs

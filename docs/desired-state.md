@@ -1,6 +1,6 @@
 # Machine Desired State Configuration
 
-`vget apply` converges a machine profile: it inspects current state, plans package changes, applies them in dependency order, and records durable progress so an interrupted reboot-required run can resume. Profiles use `schema_version = 1` and may be TOML, YAML, JSON, or TypeScript (`machine.ts` / `machine.vts`) evaluated with `defineMachineConfig`.
+`vget apply` converges a machine profile: it inspects current state, plans package changes, applies them in dependency order, and records durable progress so an interrupted reboot-required run can resume. Project tools and side-by-side package versions use the shared `~/.local/share/vael/` store, with user-facing binaries and shims in `~/.local/bin`; this complements vaelhearth. Profiles use `schema_version = 1` and may be TOML, YAML, JSON, or TypeScript (`machine.ts` / `machine.vts`) evaluated with `defineMachineConfig`.
 
 ## Profile formats
 

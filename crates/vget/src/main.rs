@@ -999,22 +999,63 @@ fn run_inner(
                     );
                 }
             } else {
-                let roots = PlatformRoots::resolve_with_project(
-                    scope,
-                    target.os,
-                    &bases,
-                    &pkg_id,
-                    cli.root.as_deref(),
-                    project_root.as_deref(),
-                )?;
-                let (_, rep) = install_binary(
-                    &bin_spec,
-                    &roots,
-                    &mut store,
-                    &prep_opts,
-                    cli.force,
-                    cli.root.is_some(),
-                )?;
+                let rep = if scope == InstallScope::Project {
+                    let staging = tempfile::tempdir()?;
+                    let compiled =
+                        vaelget_installer::prepare_binary(&bin_spec, staging.path(), &prep_opts)?;
+                    let version_dir = PlatformRoots::version_dir_with_project(
+                        scope,
+                        target.os,
+                        &bases,
+                        &pkg_id,
+                        version,
+                        cli.root.as_deref(),
+                        project_root.as_deref(),
+                    )?;
+                    let roots = PlatformRoots::resolve_versioned_with_project(
+                        scope,
+                        target.os,
+                        &bases,
+                        &pkg_id,
+                        version,
+                        cli.root.as_deref(),
+                        project_root.as_deref(),
+                    )?;
+                    let mut opts = compiled.install_options(cli.force, cli.root.is_some());
+                    opts.allow_identical_existing = true;
+                    opts.shared_slot_dir = Some(version_dir);
+                    opts.shared_slot_owner = Some(vaelget_installer::slot_owner_key(
+                        scope,
+                        project_root.as_deref(),
+                    )?);
+                    execute_compiled_install_with_metadata(
+                        &compiled,
+                        staging.path(),
+                        &roots,
+                        &mut store,
+                        &opts,
+                        &[],
+                        true,
+                    )?
+                } else {
+                    let roots = PlatformRoots::resolve_with_project(
+                        scope,
+                        target.os,
+                        &bases,
+                        &pkg_id,
+                        cli.root.as_deref(),
+                        project_root.as_deref(),
+                    )?;
+                    install_binary(
+                        &bin_spec,
+                        &roots,
+                        &mut store,
+                        &prep_opts,
+                        cli.force,
+                        cli.root.is_some(),
+                    )?
+                    .1
+                };
                 if cli.json {
                     println!(
                         "{}",
@@ -1401,19 +1442,48 @@ fn run_inner(
             }
 
             for (dep_staging, dep_compiled, was_explicit) in prepared_dependencies {
-                let roots = PlatformRoots::resolve_with_project(
-                    scope,
-                    target.os,
-                    &bases,
-                    &dep_compiled.plan.package_id,
-                    cli.root.as_deref(),
-                    project_root.as_deref(),
-                )?;
-                let opts = dep_compiled.install_options_with_features(
+                let version = &dep_compiled.plan.version;
+                let roots = if scope == InstallScope::Project {
+                    PlatformRoots::resolve_versioned_with_project(
+                        scope,
+                        target.os,
+                        &bases,
+                        &dep_compiled.plan.package_id,
+                        version,
+                        cli.root.as_deref(),
+                        project_root.as_deref(),
+                    )?
+                } else {
+                    PlatformRoots::resolve_with_project(
+                        scope,
+                        target.os,
+                        &bases,
+                        &dep_compiled.plan.package_id,
+                        cli.root.as_deref(),
+                        project_root.as_deref(),
+                    )?
+                };
+                let mut opts = dep_compiled.install_options_with_features(
                     cli.force,
                     cli.root.is_some(),
                     cfg.features.clone(),
                 );
+                if scope == InstallScope::Project {
+                    opts.allow_identical_existing = true;
+                    opts.shared_slot_dir = Some(PlatformRoots::version_dir_with_project(
+                        scope,
+                        target.os,
+                        &bases,
+                        &dep_compiled.plan.package_id,
+                        version,
+                        cli.root.as_deref(),
+                        project_root.as_deref(),
+                    )?);
+                    opts.shared_slot_owner = Some(vaelget_installer::slot_owner_key(
+                        scope,
+                        project_root.as_deref(),
+                    )?);
+                }
                 let deps = install_dependencies(&store, &dep_compiled.manifest, scope, &target)?;
                 execute_compiled_install_with_metadata(
                     &dep_compiled,
@@ -1452,19 +1522,47 @@ fn run_inner(
                     );
                 }
             } else {
-                let roots = PlatformRoots::resolve_with_project(
-                    scope,
-                    target.os,
-                    &bases,
-                    &compiled.plan.package_id,
-                    cli.root.as_deref(),
-                    project_root.as_deref(),
-                )?;
-                let install_opts = compiled.install_options_with_features(
+                let roots = if scope == InstallScope::Project {
+                    PlatformRoots::resolve_versioned_with_project(
+                        scope,
+                        target.os,
+                        &bases,
+                        &compiled.plan.package_id,
+                        &compiled.plan.version,
+                        cli.root.as_deref(),
+                        project_root.as_deref(),
+                    )?
+                } else {
+                    PlatformRoots::resolve_with_project(
+                        scope,
+                        target.os,
+                        &bases,
+                        &compiled.plan.package_id,
+                        cli.root.as_deref(),
+                        project_root.as_deref(),
+                    )?
+                };
+                let mut install_opts = compiled.install_options_with_features(
                     cli.force,
                     cli.root.is_some(),
                     cfg.features.clone(),
                 );
+                if scope == InstallScope::Project {
+                    install_opts.allow_identical_existing = true;
+                    install_opts.shared_slot_dir = Some(PlatformRoots::version_dir_with_project(
+                        scope,
+                        target.os,
+                        &bases,
+                        &compiled.plan.package_id,
+                        &compiled.plan.version,
+                        cli.root.as_deref(),
+                        project_root.as_deref(),
+                    )?);
+                    install_opts.shared_slot_owner = Some(vaelget_installer::slot_owner_key(
+                        scope,
+                        project_root.as_deref(),
+                    )?);
+                }
                 let deps = install_dependencies(&store, &compiled.manifest, scope, &target)?;
                 let report = execute_compiled_install_with_metadata(
                     &compiled,
@@ -1882,7 +1980,7 @@ fn run_inner(
         }
         Commands::Which { binary } | Commands::Exec { binary, .. } => {
             let bases = PlatformEnvBases::from_env();
-            let (path, found_scope, bin, shims) = find_binary(
+            let (path, found_scope, bin_dirs, shims) = find_binary(
                 binary,
                 scope,
                 cli.scope.is_some(),
@@ -1894,7 +1992,7 @@ fn run_inner(
             if let Commands::Exec { args, .. } = &cli.command {
                 let current = std::env::var("PATH").unwrap_or_default();
                 let stripped = vaelget_installer::strip_dir_from_path(&current, &shims);
-                let paths = std::iter::once(bin).chain(std::env::split_paths(&stripped));
+                let paths = bin_dirs.into_iter().chain(std::env::split_paths(&stripped));
                 let child_path = std::env::join_paths(paths)
                     .map_err(|e| CoreError::Installer(format!("invalid PATH: {e}")))?;
                 let status = std::process::Command::new(&path)
@@ -1933,80 +2031,125 @@ fn run_inner(
                 project_root.as_deref(),
             )?;
             let mut entries = vec![bin.to_path_buf()];
-            if shims.is_dir() {
+            if scope != InstallScope::Project && shims.is_dir() {
                 entries.insert(0, shims.clone());
             }
             let mut vars = BTreeMap::new();
-            let env_root = roots.get(SafeRoot::Env);
-            if env_root.is_dir() {
-                let mut files = fs::read_dir(env_root)?.collect::<Result<Vec<_>, _>>()?;
-                files.sort_by_key(|entry| entry.path());
-                for file in files {
-                    if file.path().extension().is_some_and(|ext| ext == "json") {
-                        let content = fs::read(file.path())?;
-                        let actions: Vec<serde_json::Value> = serde_json::from_slice(&content)
-                            .map_err(|e| {
-                                CoreError::Installer(format!("invalid managed environment: {e}"))
-                            })?;
-                        for action in actions {
-                            if let Some(path) = action.get("path").and_then(|v| v.as_str()) {
-                                entries.insert(0, PathBuf::from(path));
-                            } else if let (Some(key), Some(value)) = (
-                                action.get("key").and_then(|v| v.as_str()),
-                                action.get("value").and_then(|v| v.as_str()),
-                            ) && !key.is_empty()
-                                && key.bytes().enumerate().all(|(i, b)| {
-                                    b == b'_'
-                                        || b.is_ascii_alphabetic()
-                                        || (i > 0 && b.is_ascii_digit())
-                                })
-                            {
-                                vars.insert(key.to_owned(), value.to_owned());
+            let mut env_roots = vec![roots.get(SafeRoot::Env).to_path_buf()];
+            if scope == InstallScope::Project {
+                let db_path = resolve_state_db_path(
+                    scope,
+                    &bases,
+                    cli.root.as_deref(),
+                    project_root.as_deref(),
+                )?;
+                if db_path.is_file() {
+                    let store = StateStore::open(db_path)?;
+                    let mut version_bins = Vec::new();
+                    for version in store.list_versions(None, Some(scope))? {
+                        if version.active {
+                            let version_bin = PathBuf::from(&version.install_dir).join("bin");
+                            if !version_bins.contains(&version_bin) {
+                                version_bins.push(version_bin);
                             }
+                            env_roots.push(PathBuf::from(&version.install_dir).join("env"));
                         }
                     }
-                    if file.path().extension().is_some_and(|ext| ext == "env") {
-                        for line in fs::read_to_string(file.path())?.lines() {
-                            if let Some((key, value)) = line.split_once('=')
-                                && !key.is_empty()
-                                && key.bytes().enumerate().all(|(i, b)| {
-                                    b == b'_'
-                                        || b.is_ascii_alphabetic()
-                                        || (i > 0 && b.is_ascii_digit())
-                                })
-                            {
-                                vars.insert(key.to_owned(), value.to_owned());
-                            }
+                    for package in store.list_installed(Some(scope))? {
+                        let id = PackageId::new(&package.id)?;
+                        let versioned = PlatformRoots::resolve_versioned_with_project(
+                            scope,
+                            target.os,
+                            &bases,
+                            &id,
+                            &package.version,
+                            cli.root.as_deref(),
+                            project_root.as_deref(),
+                        )?;
+                        let bin_dir = versioned.get(SafeRoot::Bin).to_path_buf();
+                        if !version_bins.contains(&bin_dir) {
+                            version_bins.push(bin_dir);
                         }
+                        env_roots.push(versioned.get(SafeRoot::Env).to_path_buf());
                     }
-                    let path = file.path();
-                    let extension = path.extension().and_then(|ext| ext.to_str());
-                    if matches!(extension, Some("sh" | "ps1"))
-                        && path
-                            .file_stem()
-                            .and_then(|stem| stem.to_str())
-                            .is_some_and(|stem| stem.starts_with("vaelget-") && stem.len() > 8)
-                    {
-                        let metadata = path.with_extension("json");
-                        if !metadata.exists() {
-                            for line in fs::read_to_string(&path)?.lines() {
-                                let parsed = match extension {
-                                    Some("sh") => parse_legacy_posix_env_line(line),
-                                    Some("ps1") => parse_legacy_powershell_env_line(line),
-                                    _ => None,
-                                };
-                                let Some((key, value, is_path)) = parsed else {
-                                    continue;
-                                };
-                                if value.chars().any(char::is_control) {
-                                    continue;
-                                }
-                                if is_path {
-                                    entries.insert(0, PathBuf::from(value));
-                                } else if validate_env_key(&key).is_ok()
-                                    && !key.chars().any(char::is_control)
+                    if !version_bins.is_empty() {
+                        entries = version_bins;
+                    }
+                }
+            }
+            for env_root in env_roots {
+                if env_root.is_dir() {
+                    let mut files = fs::read_dir(env_root)?.collect::<Result<Vec<_>, _>>()?;
+                    files.sort_by_key(|entry| entry.path());
+                    for file in files {
+                        if file.path().extension().is_some_and(|ext| ext == "json") {
+                            let content = fs::read(file.path())?;
+                            let actions: Vec<serde_json::Value> = serde_json::from_slice(&content)
+                                .map_err(|e| {
+                                    CoreError::Installer(format!(
+                                        "invalid managed environment: {e}"
+                                    ))
+                                })?;
+                            for action in actions {
+                                if let Some(path) = action.get("path").and_then(|v| v.as_str()) {
+                                    entries.insert(0, PathBuf::from(path));
+                                } else if let (Some(key), Some(value)) = (
+                                    action.get("key").and_then(|v| v.as_str()),
+                                    action.get("value").and_then(|v| v.as_str()),
+                                ) && !key.is_empty()
+                                    && key.bytes().enumerate().all(|(i, b)| {
+                                        b == b'_'
+                                            || b.is_ascii_alphabetic()
+                                            || (i > 0 && b.is_ascii_digit())
+                                    })
                                 {
-                                    vars.insert(key, value);
+                                    vars.insert(key.to_owned(), value.to_owned());
+                                }
+                            }
+                        }
+                        if file.path().extension().is_some_and(|ext| ext == "env") {
+                            for line in fs::read_to_string(file.path())?.lines() {
+                                if let Some((key, value)) = line.split_once('=')
+                                    && !key.is_empty()
+                                    && key.bytes().enumerate().all(|(i, b)| {
+                                        b == b'_'
+                                            || b.is_ascii_alphabetic()
+                                            || (i > 0 && b.is_ascii_digit())
+                                    })
+                                {
+                                    vars.insert(key.to_owned(), value.to_owned());
+                                }
+                            }
+                        }
+                        let path = file.path();
+                        let extension = path.extension().and_then(|ext| ext.to_str());
+                        if matches!(extension, Some("sh" | "ps1"))
+                            && path
+                                .file_stem()
+                                .and_then(|stem| stem.to_str())
+                                .is_some_and(|stem| stem.starts_with("vaelget-") && stem.len() > 8)
+                        {
+                            let metadata = path.with_extension("json");
+                            if !metadata.exists() {
+                                for line in fs::read_to_string(&path)?.lines() {
+                                    let parsed = match extension {
+                                        Some("sh") => parse_legacy_posix_env_line(line),
+                                        Some("ps1") => parse_legacy_powershell_env_line(line),
+                                        _ => None,
+                                    };
+                                    let Some((key, value, is_path)) = parsed else {
+                                        continue;
+                                    };
+                                    if value.chars().any(char::is_control) {
+                                        continue;
+                                    }
+                                    if is_path {
+                                        entries.insert(0, PathBuf::from(value));
+                                    } else if validate_env_key(&key).is_ok()
+                                        && !key.chars().any(char::is_control)
+                                    {
+                                        vars.insert(key, value);
+                                    }
                                 }
                             }
                         }
@@ -2222,7 +2365,7 @@ fn find_binary(
     bases: &PlatformEnvBases,
     root: Option<&Path>,
     project: Option<&Path>,
-) -> Outcome<(PathBuf, InstallScope, PathBuf, PathBuf)> {
+) -> Outcome<(PathBuf, InstallScope, Vec<PathBuf>, PathBuf)> {
     validate_filename(binary)?;
     let scopes = if explicit_scope {
         vec![scope]
@@ -2243,14 +2386,51 @@ fn find_binary(
             root,
             project,
         )?;
+        let mut bin_dirs = Vec::new();
+        if candidate_scope == InstallScope::Project {
+            let db_path = resolve_state_db_path(candidate_scope, bases, root, project)?;
+            if db_path.is_file() {
+                let store = StateStore::open(&db_path)?;
+                let mut installed = store
+                    .list_installed(Some(candidate_scope))?
+                    .into_iter()
+                    .map(|pkg| (pkg.id, pkg.version))
+                    .collect::<Vec<_>>();
+                installed.extend(
+                    store
+                        .list_versions(None, Some(candidate_scope))?
+                        .into_iter()
+                        .map(|pkg| (pkg.id, pkg.version)),
+                );
+                for (package_id, version) in installed {
+                    let id = PackageId::new(&package_id)?;
+                    let versioned = PlatformRoots::resolve_versioned_with_project(
+                        candidate_scope,
+                        os,
+                        bases,
+                        &id,
+                        &version,
+                        root,
+                        project,
+                    )?;
+                    let bin = versioned.get(SafeRoot::Bin).to_path_buf();
+                    if !bin_dirs.contains(&bin) {
+                        bin_dirs.push(bin);
+                    }
+                }
+            }
+        }
         let bin = roots.get(SafeRoot::Bin).to_path_buf();
+        if !bin_dirs.contains(&bin) {
+            bin_dirs.push(bin);
+        }
         let shims =
             PlatformRoots::shims_dir_with_project(candidate_scope, os, bases, root, project)?;
         let mut names = vec![binary.to_owned()];
         if os == TargetOs::Windows {
             names.extend([format!("{binary}.exe"), format!("{binary}.cmd")]);
         }
-        for dir in [&shims, &bin] {
+        for dir in std::iter::once(&shims).chain(bin_dirs.iter()) {
             for name in &names {
                 let path = dir.join(name);
                 if path.is_file() {
@@ -2259,7 +2439,7 @@ fn find_binary(
                     } else {
                         std::env::current_dir()?.join(path)
                     };
-                    return Ok((path, candidate_scope, bin.clone(), shims.clone()));
+                    return Ok((path, candidate_scope, bin_dirs, shims.clone()));
                 }
             }
         }
@@ -2957,19 +3137,46 @@ fn handle_upgrade(
                 )?;
                 let dep_compiled = dep_input.prepare(dep_staging.path(), &opts)?;
                 if !cli.dry_run {
-                    let roots = PlatformRoots::resolve_with_project(
-                        scope,
-                        target.os,
-                        &bases,
-                        &node.id,
-                        cli.root.as_deref(),
-                        project,
-                    )?;
-                    let install_opts = dep_compiled.install_options_with_features(
+                    let roots = if scope == InstallScope::Project {
+                        PlatformRoots::resolve_versioned_with_project(
+                            scope,
+                            target.os,
+                            &bases,
+                            &node.id,
+                            &node.version,
+                            cli.root.as_deref(),
+                            project,
+                        )?
+                    } else {
+                        PlatformRoots::resolve_with_project(
+                            scope,
+                            target.os,
+                            &bases,
+                            &node.id,
+                            cli.root.as_deref(),
+                            project,
+                        )?
+                    };
+                    let mut install_opts = dep_compiled.install_options_with_features(
                         cli.force,
                         cli.root.is_some(),
                         cfg.features.clone(),
                     );
+                    if scope == InstallScope::Project {
+                        install_opts.allow_identical_existing = true;
+                        install_opts.shared_slot_dir =
+                            Some(PlatformRoots::version_dir_with_project(
+                                scope,
+                                target.os,
+                                &bases,
+                                &node.id,
+                                &node.version,
+                                cli.root.as_deref(),
+                                project,
+                            )?);
+                        install_opts.shared_slot_owner =
+                            Some(vaelget_installer::slot_owner_key(scope, project)?.to_owned());
+                    }
                     let deps = install_dependencies(&store, &dep, scope, target)?;
                     execute_compiled_install_with_metadata(
                         &dep_compiled,
@@ -2985,19 +3192,45 @@ fn handle_upgrade(
         }
         if !cli.dry_run {
             let explicit = store.is_package_explicit(&id, scope)?;
-            let roots = PlatformRoots::resolve_with_project(
-                scope,
-                target.os,
-                &bases,
-                &id,
-                cli.root.as_deref(),
-                project,
-            )?;
-            let install_opts = compiled.install_options_with_features(
+            let roots = if scope == InstallScope::Project {
+                PlatformRoots::resolve_versioned_with_project(
+                    scope,
+                    target.os,
+                    &bases,
+                    &id,
+                    &candidate.version,
+                    cli.root.as_deref(),
+                    project,
+                )?
+            } else {
+                PlatformRoots::resolve_with_project(
+                    scope,
+                    target.os,
+                    &bases,
+                    &id,
+                    cli.root.as_deref(),
+                    project,
+                )?
+            };
+            let mut install_opts = compiled.install_options_with_features(
                 cli.force,
                 cli.root.is_some(),
                 cfg.features.clone(),
             );
+            if scope == InstallScope::Project {
+                install_opts.allow_identical_existing = true;
+                install_opts.shared_slot_dir = Some(PlatformRoots::version_dir_with_project(
+                    scope,
+                    target.os,
+                    &bases,
+                    &id,
+                    &candidate.version,
+                    cli.root.as_deref(),
+                    project,
+                )?);
+                install_opts.shared_slot_owner =
+                    Some(vaelget_installer::slot_owner_key(scope, project)?.to_owned());
+            }
             let deps = install_dependencies(&store, &manifest, scope, target)?;
             upgrade_package_with_metadata(
                 &compiled,
@@ -4568,20 +4801,39 @@ pub(crate) fn uninstall_options(
         BTreeSet::new()
     };
     Ok(UninstallOptions {
-        roots: Some(PlatformRoots::resolve_with_project(
-            scope,
-            target.os,
-            &PlatformEnvBases::from_env(),
-            id,
-            cli.root.as_deref(),
-            project,
-        )?),
+        roots: Some(if scope == InstallScope::Project {
+            let version = store
+                .get_installed(id, scope)?
+                .ok_or_else(|| CoreError::Installer(format!("package {id} is not installed")))?
+                .version;
+            PlatformRoots::resolve_versioned_with_project(
+                scope,
+                target.os,
+                &PlatformEnvBases::from_env(),
+                id,
+                &version,
+                cli.root.as_deref(),
+                project,
+            )?
+        } else {
+            PlatformRoots::resolve_with_project(
+                scope,
+                target.os,
+                &PlatformEnvBases::from_env(),
+                id,
+                cli.root.as_deref(),
+                project,
+            )?
+        }),
         deny_scripts,
         accepted_script_modules: modules,
         features: cfg.features.clone(),
         sandboxed: cli.root.is_some(),
         target_os: target.os,
         target_arch: target.arch,
+        shared_slot_owner: (scope == InstallScope::Project)
+            .then(|| vaelget_installer::slot_owner_key(scope, project))
+            .transpose()?,
     })
 }
 
