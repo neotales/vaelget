@@ -18,6 +18,9 @@ pub struct BinDirectories {
     /// Global-scoped binary directory override.
     #[serde(default, deserialize_with = "present_string")]
     pub global: Option<String>,
+    /// Project-scoped binary directory override.
+    #[serde(default, deserialize_with = "present_string")]
+    pub project: Option<String>,
 }
 
 /// Precedence inputs for binary root resolution: explicit > environment > config.
@@ -31,6 +34,8 @@ pub struct BinRootOverrides<'a> {
     pub user: Option<&'a Path>,
     /// Configured global-scope directory from bundle.
     pub global: Option<&'a Path>,
+    /// Configured project-scope directory from bundle.
+    pub project: Option<&'a Path>,
 }
 
 /// Injected platform bases for binary root resolution.
@@ -75,11 +80,13 @@ pub fn resolve_bin_root(
     let configured = match scope {
         InstallScope::User => overrides.user,
         InstallScope::Global => overrides.global,
+        InstallScope::Project => overrides.project,
     };
     let selected = if let Some(path) = overrides.explicit.or(overrides.environment).or(configured) {
         path.to_owned()
     } else {
         match (scope, platform) {
+            (InstallScope::Project, _) => cwd.join(".vael/vget/bin"),
             (InstallScope::User, BinRootPlatform::Unix { home }) => {
                 required_base(home)?.join(".local/bin")
             }
@@ -103,6 +110,42 @@ pub fn resolve_bin_root(
     } else {
         cwd.join(selected)
     }))
+}
+
+/// Finds a project root without consulting process-global state.
+pub fn discover_project_root(cwd: &Path, explicit: Option<&Path>) -> Outcome<PathBuf> {
+    if !cwd.is_absolute() {
+        return Err(invalid(
+            "project discovery requires an absolute working directory",
+        ));
+    }
+    if let Some(path) = explicit {
+        if path.as_os_str().is_empty() || path.to_string_lossy().chars().any(char::is_control) {
+            return Err(invalid("invalid project root path"));
+        }
+        return Ok(if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            cwd.join(path)
+        });
+    }
+    for dir in cwd.ancestors() {
+        if [
+            ".vael",
+            "vaelenv.ts",
+            ".vaelenv.ts",
+            "vaelenv.yaml",
+            "vaelenv.toml",
+            "vget.toml",
+            ".git",
+        ]
+        .iter()
+        .any(|name| dir.join(name).exists())
+        {
+            return Ok(dir.to_path_buf());
+        }
+    }
+    Ok(cwd.to_path_buf())
 }
 
 fn required_base(base: Option<&Path>) -> Outcome<&Path> {
@@ -324,9 +367,62 @@ impl PlatformRoots {
         package_id: &PackageId,
         sandbox_root: Option<&Path>,
     ) -> Outcome<Self> {
+        Self::resolve_with_project(scope, os, bases, package_id, sandbox_root, None)
+    }
+
+    /// Resolves all roots, including project-confined paths.
+    pub fn resolve_with_project(
+        scope: InstallScope,
+        os: TargetOs,
+        bases: &PlatformEnvBases,
+        package_id: &PackageId,
+        sandbox_root: Option<&Path>,
+        project_root: Option<&Path>,
+    ) -> Outcome<Self> {
         let pkg = package_id.as_str();
         let mut roots = BTreeMap::new();
 
+        if scope == InstallScope::Project {
+            let base = if let Some(sandbox) = sandbox_root {
+                if sandbox.as_os_str().is_empty()
+                    || sandbox.to_string_lossy().chars().any(char::is_control)
+                {
+                    return Err(invalid("invalid sandbox root path"));
+                }
+                sandbox.join("project")
+            } else {
+                let root = project_root.ok_or_else(|| {
+                    invalid("project scope requires a project root or sandbox root")
+                })?;
+                if root.as_os_str().is_empty()
+                    || root.to_string_lossy().chars().any(char::is_control)
+                {
+                    return Err(invalid("invalid project root path"));
+                }
+                root.join(".vael/vget")
+            };
+            for (key, path) in [
+                (SafeRoot::Bin, base.join("bin")),
+                (SafeRoot::App, base.join("app").join(pkg)),
+                (SafeRoot::Data, base.join("data").join(pkg)),
+                (SafeRoot::Config, base.join("config").join(pkg)),
+                (SafeRoot::Cache, base.join("cache").join(pkg)),
+                (SafeRoot::Fonts, base.join("fonts")),
+                (SafeRoot::Icons, base.join("icons")),
+                (SafeRoot::Desktop, base.join("desktop")),
+                (SafeRoot::Menu, base.join("menu")),
+                (SafeRoot::Mime, base.join("mime")),
+                (SafeRoot::Completions, base.join("completions")),
+                (SafeRoot::Man, base.join("man")),
+                (SafeRoot::Env, base.join("env")),
+                (SafeRoot::Tmp, base.join("tmp").join(pkg)),
+                (SafeRoot::Services, base.join("services")),
+                (SafeRoot::Registry, base.join("registry")),
+            ] {
+                roots.insert(key, path);
+            }
+            return Ok(Self { roots });
+        }
         if let Some(root) = sandbox_root {
             if root.as_os_str().is_empty() || root.to_string_lossy().chars().any(char::is_control) {
                 return Err(invalid("invalid sandbox root path"));
@@ -352,6 +448,7 @@ impl PlatformRoots {
         }
 
         match (os, scope) {
+            (_, InstallScope::Project) => unreachable!("handled above"),
             (TargetOs::Linux | TargetOs::Any, InstallScope::User) => {
                 let xdg = bases.xdg_paths()?;
                 roots.insert(
@@ -573,6 +670,29 @@ impl PlatformRoots {
         bases: &PlatformEnvBases,
         sandbox_root: Option<&Path>,
     ) -> Outcome<PathBuf> {
+        Self::installs_root_with_project(scope, os, bases, sandbox_root, None)
+    }
+
+    /// Resolves side-by-side install storage, optionally rooted in a project.
+    pub fn installs_root_with_project(
+        scope: InstallScope,
+        os: TargetOs,
+        bases: &PlatformEnvBases,
+        sandbox_root: Option<&Path>,
+        project_root: Option<&Path>,
+    ) -> Outcome<PathBuf> {
+        if scope == InstallScope::Project {
+            let base = if let Some(root) = sandbox_root {
+                root.join("project")
+            } else {
+                project_root
+                    .ok_or_else(|| {
+                        invalid("project scope requires a project root or sandbox root")
+                    })?
+                    .join(".vael/vget")
+            };
+            return Ok(base.join("installs"));
+        }
         if let Some(root) = sandbox_root {
             if root.as_os_str().is_empty() || root.to_string_lossy().chars().any(char::is_control) {
                 return Err(invalid("invalid sandbox root path"));
@@ -580,6 +700,7 @@ impl PlatformRoots {
             return Ok(root.join(scope.as_str()).join("installs"));
         }
         match (os, scope) {
+            (_, InstallScope::Project) => unreachable!("handled above"),
             (TargetOs::Linux | TargetOs::Any, InstallScope::User) => {
                 let xdg = bases.xdg_paths()?;
                 Ok(xdg.data_home.join("vaelget/installs"))
@@ -603,6 +724,33 @@ impl PlatformRoots {
                 Ok(prog.join("Vaelget/installs"))
             }
         }
+    }
+
+    /// Resolves the managed shim directory for an install scope.
+    pub fn shims_dir_with_project(
+        scope: InstallScope,
+        os: TargetOs,
+        bases: &PlatformEnvBases,
+        sandbox_root: Option<&Path>,
+        project_root: Option<&Path>,
+    ) -> Outcome<PathBuf> {
+        if scope == InstallScope::Project {
+            let base = if let Some(root) = sandbox_root {
+                root.join("project")
+            } else {
+                project_root
+                    .ok_or_else(|| {
+                        invalid("project scope requires a project root or sandbox root")
+                    })?
+                    .join(".vael/vget")
+            };
+            return Ok(base.join("shims"));
+        }
+        Ok(
+            Self::resolve(scope, os, bases, &PackageId::new("vaelget")?, sandbox_root)?
+                .get(SafeRoot::Bin)
+                .to_path_buf(),
+        )
     }
 
     /// Returns the isolated side-by-side directory for `(package_id, version)` (`<installs>/<id>/<version>`).
@@ -648,10 +796,34 @@ impl PlatformRoots {
         bases: &PlatformEnvBases,
         sandbox_root: Option<&Path>,
     ) -> Outcome<PathBuf> {
+        Self::vaelget_config_path_with_project(scope, os, bases, sandbox_root, None)
+    }
+
+    /// Resolves Vaelget config, optionally rooted in a project.
+    pub fn vaelget_config_path_with_project(
+        scope: InstallScope,
+        os: TargetOs,
+        bases: &PlatformEnvBases,
+        sandbox_root: Option<&Path>,
+        project_root: Option<&Path>,
+    ) -> Outcome<PathBuf> {
+        if scope == InstallScope::Project {
+            let base = if let Some(root) = sandbox_root {
+                root.join("project")
+            } else {
+                project_root
+                    .ok_or_else(|| {
+                        invalid("project scope requires a project root or sandbox root")
+                    })?
+                    .join(".vael/vget")
+            };
+            return Ok(base.join("config.toml"));
+        }
         if let Some(root) = sandbox_root {
             return Ok(root.join(scope.as_str()).join("config.toml"));
         }
         match (os, scope) {
+            (_, InstallScope::Project) => unreachable!("handled above"),
             (TargetOs::Linux | TargetOs::Any, InstallScope::User) => {
                 Ok(bases.xdg_paths()?.config_home.join("vaelget/config.toml"))
             }
@@ -689,10 +861,34 @@ impl PlatformRoots {
         bases: &PlatformEnvBases,
         sandbox_root: Option<&Path>,
     ) -> Outcome<PathBuf> {
+        Self::vaelget_state_db_path_with_project(scope, os, bases, sandbox_root, None)
+    }
+
+    /// Resolves Vaelget state, optionally rooted in a project.
+    pub fn vaelget_state_db_path_with_project(
+        scope: InstallScope,
+        os: TargetOs,
+        bases: &PlatformEnvBases,
+        sandbox_root: Option<&Path>,
+        project_root: Option<&Path>,
+    ) -> Outcome<PathBuf> {
+        if scope == InstallScope::Project {
+            let base = if let Some(root) = sandbox_root {
+                root.join("project")
+            } else {
+                project_root
+                    .ok_or_else(|| {
+                        invalid("project scope requires a project root or sandbox root")
+                    })?
+                    .join(".vael/vget")
+            };
+            return Ok(base.join("state.sqlite"));
+        }
         if let Some(root) = sandbox_root {
             return Ok(root.join(scope.as_str()).join("state.sqlite"));
         }
         match (os, scope) {
+            (_, InstallScope::Project) => unreachable!("handled above"),
             (TargetOs::Linux | TargetOs::Any, InstallScope::Global) => {
                 Ok(PathBuf::from("/var/lib/vaelget/state.sqlite"))
             }

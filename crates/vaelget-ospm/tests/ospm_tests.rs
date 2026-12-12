@@ -10,9 +10,36 @@ use vaelget_ospm::{
     PortOrigin, ProcessError, ProcessEvent, ProcessRunner, ProviderContext, ProviderOp, Scoop,
     SystemRunner, Winget, Yum, aur_upstream, cabal_cli, chocolatey_cli, composer_cli, dnf_cli,
     execute_operation, flatpak_cli, flatpak_native, gem_cli, jbang_cli, list_providers,
-    luarocks_cli, mint_cli, mix_escript, plan_invocation_with_ctx, rpm_native, rv_tool, scoop_cli,
-    uv_tool, win_installer, winget_cli, winget_native, yum_cli,
+    luarocks_cli, mint_cli, mix_escript, plan_invocation_with_ctx, provider_supported_scopes,
+    rpm_native, rv_tool, scoop_cli, uv_tool, validate_provider_scope, win_installer, winget_cli,
+    winget_native, yum_cli,
 };
+
+#[test]
+fn provider_scope_matrix_is_enforced() {
+    for scope in [InstallScope::Project, InstallScope::User] {
+        assert!(validate_provider_scope("apt", scope).is_err());
+    }
+    for scope in [InstallScope::Global, InstallScope::Project] {
+        assert!(validate_provider_scope("scoop", scope).is_err());
+    }
+    for provider in ["winget", "flatpak", "brew"] {
+        for scope in [InstallScope::User, InstallScope::Global] {
+            assert!(validate_provider_scope(provider, scope).is_ok());
+        }
+        assert!(validate_provider_scope(provider, InstallScope::Project).is_err());
+    }
+    for provider in ["cargo", "uv", "pnpm"] {
+        for scope in [
+            InstallScope::Project,
+            InstallScope::User,
+            InstallScope::Global,
+        ] {
+            assert!(validate_provider_scope(provider, scope).is_ok());
+            assert!(provider_supported_scopes(provider).contains(&scope));
+        }
+    }
+}
 
 #[derive(Debug)]
 struct MockRunner {

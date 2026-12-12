@@ -575,3 +575,212 @@ trigger = { kind = "on_logon" }
         i.summary.contains("not published by this package") && i.detail.contains("bin:other-tool")
     }));
 }
+
+#[test]
+fn project_scope_rejects_host_mutations_and_allows_local_actions() {
+    use vaelget_manifest::{
+        ServiceSpec, ServiceTrigger, WindowsAclAccess, WindowsAclGrant, WindowsAclPrincipal,
+        WindowsAclSpec,
+    };
+    let service = ServiceSpec {
+        name: "worker".into(),
+        description: "Worker".into(),
+        exec: "worker".into(),
+        args: vec![],
+        working_dir: None,
+        enable: true,
+        start_now: false,
+        os: None,
+        arch: None,
+        env: BTreeMap::new(),
+        trigger: ServiceTrigger::OnLogon,
+    };
+    let forbidden = vec![
+        InstallAction::InstallService(service.clone()),
+        InstallAction::InstallScheduledTask(service),
+        InstallAction::KillProcess {
+            name: "worker".into(),
+            graceful_timeout_ms: 100,
+            force: false,
+        },
+        InstallAction::SetRegistryValue {
+            hive: RegistryHive::Hkcu,
+            subkey: r"Software\Acme\App".into(),
+            name: "v".into(),
+            value: RegistryValueData::String("x".into()),
+            overwrite: false,
+        },
+        InstallAction::SetRegistryValue {
+            hive: RegistryHive::Hklm,
+            subkey: r"Software\Acme\App".into(),
+            name: "v".into(),
+            value: RegistryValueData::String("x".into()),
+            overwrite: false,
+        },
+        InstallAction::InstallDesktopIcon {
+            name: "App".into(),
+            exec: "app".into(),
+            icon: None,
+            comment: None,
+            categories: vec![],
+            terminal: false,
+        },
+        InstallAction::InstallMenuEntry {
+            name: "App".into(),
+            exec: "app".into(),
+            icon: None,
+            comment: None,
+            categories: vec![],
+            terminal: false,
+            mime_types: vec![],
+        },
+        InstallAction::RegisterFileExtension {
+            extension: ".demo".into(),
+            mime_type: "application/x-demo".into(),
+            app_name: "App".into(),
+            exec: "app".into(),
+            icon: None,
+            description: None,
+        },
+    ];
+    for action in forbidden {
+        assert!(
+            validate_action_with_demands(
+                &action,
+                InstallScope::Project,
+                &ManifestDemands::default()
+            )
+            .is_err(),
+            "{action:?}"
+        );
+    }
+    let mut demands = ManifestDemands {
+        tmp: true,
+        env: true,
+        ..Default::default()
+    };
+    demands.folders.push(vaelget_manifest::FolderDemand {
+        root: SafeRoot::Data,
+        path: ".".into(),
+        allow_acl: true,
+        allow_chmod: true,
+        allow_extract: true,
+    });
+    let acl = WindowsAclSpec {
+        protected: false,
+        grants: vec![WindowsAclGrant {
+            principal: WindowsAclPrincipal::Administrators,
+            access: WindowsAclAccess::Modify,
+        }],
+    };
+    let allowed = vec![
+        InstallAction::CreateDir {
+            root: SafeRoot::Data,
+            path: "app".into(),
+        },
+        InstallAction::CopyFile {
+            src: "app".into(),
+            root: SafeRoot::Data,
+            dest: "app".into(),
+            executable: false,
+            overwrite: false,
+        },
+        InstallAction::CopyDir {
+            src: "assets".into(),
+            root: SafeRoot::Data,
+            dest: "assets".into(),
+            overwrite: false,
+        },
+        InstallAction::WriteFile {
+            root: SafeRoot::Data,
+            dest: "config".into(),
+            content: "ok".into(),
+            executable: false,
+            overwrite: false,
+        },
+        InstallAction::InstallBin {
+            src: "tool".into(),
+            name: None,
+        },
+        InstallAction::InstallFont {
+            src: "font.ttf".into(),
+            name: None,
+        },
+        InstallAction::InstallIcon {
+            src: "icon.svg".into(),
+            name: "icon.svg".into(),
+            size: None,
+        },
+        InstallAction::InstallCompletion {
+            src: "completion".into(),
+            shell: CompletionShell::Bash,
+            name: None,
+        },
+        InstallAction::InstallManPage {
+            src: "tool.1".into(),
+            section: 1,
+            name: None,
+        },
+        InstallAction::SetEnv {
+            key: "APP_MODE".into(),
+            value: "test".into(),
+        },
+        InstallAction::AddToPath {
+            root: SafeRoot::Bin,
+            rel_path: None,
+        },
+        InstallAction::ExtractArchive {
+            src: "archive.tar".into(),
+            format: vaelget_manifest::ArchiveFormat::Tar,
+            root: SafeRoot::Data,
+            dest: "extracted".into(),
+            strip_components: 0,
+            members: vec![],
+            sha256: None,
+            overwrite: false,
+        },
+        InstallAction::SetPermissions {
+            root: SafeRoot::Data,
+            path: ".".into(),
+            preset: None,
+            unix_mode: None,
+            windows_acl: Some(WindowsAclSpec {
+                grants: vec![WindowsAclGrant {
+                    principal: WindowsAclPrincipal::CurrentUser,
+                    access: WindowsAclAccess::Modify,
+                }],
+                ..acl.clone()
+            }),
+            recursive: false,
+        },
+    ];
+    for action in allowed {
+        assert!(
+            validate_action_with_demands(&action, InstallScope::Project, &demands).is_ok(),
+            "{action:?}"
+        );
+    }
+    let non_user_acl = InstallAction::SetPermissions {
+        root: SafeRoot::Data,
+        path: ".".into(),
+        preset: None,
+        unix_mode: None,
+        windows_acl: Some(acl),
+        recursive: false,
+    };
+    assert!(validate_action_with_demands(&non_user_acl, InstallScope::Project, &demands).is_err());
+    demands.machine = true;
+    assert!(
+        validate_action_with_demands(
+            &InstallAction::InstallBin {
+                src: "tool".into(),
+                name: None
+            },
+            InstallScope::Project,
+            &demands
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("demands.machine = true is forbidden in project scope")
+    );
+}

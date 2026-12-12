@@ -305,6 +305,7 @@ impl Winget {
             args.push(match scope {
                 InstallScope::User => "user".into(),
                 InstallScope::Global => "machine".into(),
+                InstallScope::Project => "user".into(),
             });
         }
         if let Some(ver) = exact_version {
@@ -1038,6 +1039,7 @@ impl Flatpak {
         match self.scope {
             Some(InstallScope::Global) => "--system",
             Some(InstallScope::User) | None => "--user",
+            Some(InstallScope::Project) => "--user",
         }
     }
 }

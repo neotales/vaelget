@@ -352,6 +352,7 @@ fn render_systemd_service(
     }
 
     let wanted_by = match scope {
+        InstallScope::Project => "default.target",
         InstallScope::Global => "multi-user.target",
         InstallScope::User => "default.target",
     };
@@ -569,6 +570,9 @@ fn render_windows_task_xml(
         }
     };
     let principal_xml = match scope {
+        InstallScope::Project => {
+            "    <Principal id=\"Author\"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal>\n"
+        }
         InstallScope::User => {
             "    <Principal id=\"Author\"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal>\n"
         }
@@ -658,6 +662,7 @@ fn activate_systemd(
 
 fn launchd_domain(scope: InstallScope) -> String {
     match scope {
+        InstallScope::Project => "user".to_owned(),
         InstallScope::User => {
             let uid = Command::new("id")
                 .arg("-u")

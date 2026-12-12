@@ -230,10 +230,12 @@ impl PackageTarget {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InstallScope {
+    /// Installation confined to a project-local managed root.
+    Project,
     /// User-local installation (e.g., `~/.local`, `%LOCALAPPDATA%`).
     User,
     /// Machine-wide / system installation (e.g., `/usr/local`, `%PROGRAMDATA%`).
-    #[serde(alias = "machine", alias = "system")]
+    #[serde(alias = "machine", alias = "system", alias = "host")]
     Global,
 }
 
@@ -241,14 +243,16 @@ impl InstallScope {
     /// Returns the lowercase canonical string representation.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Project => "project",
             Self::User => "user",
             Self::Global => "global",
         }
     }
 
-    /// Returns a human-friendly scope label (`"user"` or `"machine (global)"`).
+    /// Returns a human-friendly scope label.
     pub const fn display_label(self) -> &'static str {
         match self {
+            Self::Project => "project",
             Self::User => "user",
             Self::Global => "machine (global)",
         }
@@ -266,10 +270,11 @@ impl FromStr for InstallScope {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "project" => Ok(Self::Project),
             "user" => Ok(Self::User),
-            "global" | "machine" | "system" => Ok(Self::Global),
+            "global" | "machine" | "system" | "host" => Ok(Self::Global),
             _ => Err(CoreError::InvalidIdentity(
-                "invalid install scope (expected user, global, or machine)",
+                "invalid install scope (expected project, user, global, machine, system, or host)",
             )),
         }
     }

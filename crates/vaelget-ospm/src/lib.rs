@@ -139,6 +139,30 @@ pub fn normalize_provider_name(provider: &str) -> &str {
     }
 }
 
+/// Returns the install scopes supported by a provider, in preference order.
+pub fn provider_supported_scopes(provider: &str) -> &'static [InstallScope] {
+    use InstallScope::{Global, Project, User};
+    match normalize_provider_name(provider) {
+        "apt" | "pacman" | "dnf" | "yum" | "aur" | "chocolatey" | "macports" | "ports" => &[Global],
+        "scoop" => &[User],
+        "winget" | "flatpak" | "brew" => &[User, Global],
+        "cargo" | "go" | "dotnet" | "pnpm" | "uv" | "gem" | "rv" | "mint" | "composer"
+        | "jbang" | "mix" | "cabal" | "luarocks" => &[Project, User, Global],
+        _ => &[],
+    }
+}
+
+/// Checks whether `provider` supports the requested install `scope`.
+pub fn validate_provider_scope(provider: &str, scope: InstallScope) -> Outcome<()> {
+    if provider_supported_scopes(provider).contains(&scope) {
+        Ok(())
+    } else {
+        Err(CoreError::Unsupported(
+            "provider does not support the requested install scope",
+        ))
+    }
+}
+
 /// Returns descriptor entries for all known providers evaluated against `host` and `probe`.
 pub fn list_providers(host: TargetOs, probe: &dyn ExecutableProbe) -> Vec<ProviderInfo> {
     ALL_PROVIDERS
@@ -232,6 +256,13 @@ pub fn plan_invocation_with_ctx(
     ctx: &ProviderContext,
 ) -> Outcome<Invocation> {
     let provider = normalize_provider_name(provider);
+    if matches!(
+        op,
+        ProviderOp::Install | ProviderOp::Remove | ProviderOp::Update
+    ) && let Some(scope) = ctx.scope
+    {
+        validate_provider_scope(provider, scope)?;
+    }
     let require_pkg = || -> Outcome<String> {
         let raw = target.ok_or_else(|| {
             CoreError::provider_failure("MISSING_TARGET", "operation requires a package target")
@@ -328,6 +359,11 @@ pub fn plan_invocation_with_ctx(
             let scope_flag = match ctx.scope {
                 Some(InstallScope::Global) => "--system",
                 Some(InstallScope::User) | None => "--user",
+                Some(InstallScope::Project) => {
+                    return Err(CoreError::Unsupported(
+                        "provider does not support project scope",
+                    ));
+                }
             };
             Ok(inv(
                 "flatpak",
@@ -341,6 +377,11 @@ pub fn plan_invocation_with_ctx(
             let scope_flag = match ctx.scope {
                 Some(InstallScope::Global) => "--system",
                 Some(InstallScope::User) | None => "--user",
+                Some(InstallScope::Project) => {
+                    return Err(CoreError::Unsupported(
+                        "provider does not support project scope",
+                    ));
+                }
             };
             Ok(inv(
                 "flatpak",
@@ -354,6 +395,11 @@ pub fn plan_invocation_with_ctx(
             let scope_flag = match ctx.scope {
                 Some(InstallScope::Global) => "--system",
                 Some(InstallScope::User) | None => "--user",
+                Some(InstallScope::Project) => {
+                    return Err(CoreError::Unsupported(
+                        "provider does not support project scope",
+                    ));
+                }
             };
             Ok(inv(
                 "flatpak",
@@ -364,6 +410,11 @@ pub fn plan_invocation_with_ctx(
             let scope_flag = match ctx.scope {
                 Some(InstallScope::Global) => "--system",
                 Some(InstallScope::User) | None => "--user",
+                Some(InstallScope::Project) => {
+                    return Err(CoreError::Unsupported(
+                        "provider does not support project scope",
+                    ));
+                }
             };
             Ok(inv(
                 "flatpak",
@@ -383,6 +434,11 @@ pub fn plan_invocation_with_ctx(
             let scope_flag = match ctx.scope {
                 Some(InstallScope::Global) => "--system",
                 Some(InstallScope::User) | None => "--user",
+                Some(InstallScope::Project) => {
+                    return Err(CoreError::Unsupported(
+                        "provider does not support project scope",
+                    ));
+                }
             };
             Ok(inv(
                 "flatpak",
@@ -406,6 +462,11 @@ pub fn plan_invocation_with_ctx(
                 args.push(match sc {
                     InstallScope::User => "user".to_owned(),
                     InstallScope::Global => "machine".to_owned(),
+                    InstallScope::Project => {
+                        return Err(CoreError::Unsupported(
+                            "winget does not support project scope",
+                        ));
+                    }
                 });
             }
             if let Some(ref v) = ctx.exact_version {
@@ -892,6 +953,13 @@ pub fn execute_operation_with_ctx(
     runner: Arc<dyn ProcessRunner>,
 ) -> Outcome<CommandOutput> {
     let provider = normalize_provider_name(provider);
+    if matches!(
+        op,
+        ProviderOp::Install | ProviderOp::Remove | ProviderOp::Update
+    ) && let Some(scope) = ctx.scope
+    {
+        validate_provider_scope(provider, scope)?;
+    }
 
     if provider == "aur" && op == ProviderOp::Search {
         let query = target.unwrap_or("");

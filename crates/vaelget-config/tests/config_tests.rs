@@ -1,6 +1,7 @@
 //! Integration tests for `vaelget-config` bundle/neoenv parsing and roots.
 
 use std::path::Path;
+use tempfile::tempdir;
 
 use vaelget_config::{
     BinRootOverrides, BinRootPlatform, Format, PlatformEnvBases, PlatformRoots, VaelgetConfig,
@@ -8,6 +9,109 @@ use vaelget_config::{
     resolve_bin_root,
 };
 use vaelget_core::{InstallScope, PackageId, SafeRoot, TargetOs};
+
+#[test]
+fn project_discovery_and_roots_stay_under_project_vget() {
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("repo");
+    let nested = project.join("src");
+    std::fs::create_dir_all(nested.join(".vael")).unwrap();
+    assert_eq!(
+        vaelget_config::discover_project_root(&nested, None).unwrap(),
+        nested
+    );
+    std::fs::write(project.join("vget.toml"), "").unwrap();
+    assert_eq!(
+        vaelget_config::discover_project_root(&project, None).unwrap(),
+        project
+    );
+    let explicit = temp.path().join("explicit");
+    assert_eq!(
+        vaelget_config::discover_project_root(&project, Some(&explicit)).unwrap(),
+        explicit
+    );
+    let fallback = temp.path().join("fallback");
+    std::fs::create_dir_all(&fallback).unwrap();
+    assert_eq!(
+        vaelget_config::discover_project_root(&fallback, None).unwrap(),
+        fallback
+    );
+
+    let package = PackageId::new("demo").unwrap();
+    let roots = PlatformRoots::resolve_with_project(
+        InstallScope::Project,
+        TargetOs::Linux,
+        &PlatformEnvBases::default(),
+        &package,
+        None,
+        Some(&project),
+    )
+    .unwrap();
+    for root in [
+        SafeRoot::Bin,
+        SafeRoot::App,
+        SafeRoot::Data,
+        SafeRoot::Config,
+        SafeRoot::Cache,
+        SafeRoot::Tmp,
+        SafeRoot::Fonts,
+        SafeRoot::Icons,
+        SafeRoot::Desktop,
+        SafeRoot::Menu,
+        SafeRoot::Mime,
+        SafeRoot::Completions,
+        SafeRoot::Man,
+        SafeRoot::Env,
+        SafeRoot::Services,
+        SafeRoot::Registry,
+    ] {
+        assert!(roots.get(root).starts_with(project.join(".vael/vget")));
+    }
+    assert!(
+        PlatformRoots::vaelget_state_db_path_with_project(
+            InstallScope::Project,
+            TargetOs::Linux,
+            &PlatformEnvBases::default(),
+            None,
+            Some(&project)
+        )
+        .unwrap()
+        .starts_with(project.join(".vael/vget"))
+    );
+    assert!(
+        PlatformRoots::vaelget_config_path_with_project(
+            InstallScope::Project,
+            TargetOs::Linux,
+            &PlatformEnvBases::default(),
+            None,
+            Some(&project)
+        )
+        .unwrap()
+        .starts_with(project.join(".vael/vget"))
+    );
+    assert!(
+        PlatformRoots::installs_root_with_project(
+            InstallScope::Project,
+            TargetOs::Linux,
+            &PlatformEnvBases::default(),
+            None,
+            Some(&project)
+        )
+        .unwrap()
+        .starts_with(project.join(".vael/vget"))
+    );
+    assert!(
+        PlatformRoots::shims_dir_with_project(
+            InstallScope::Project,
+            TargetOs::Linux,
+            &PlatformEnvBases::default(),
+            None,
+            Some(&project)
+        )
+        .unwrap()
+        .starts_with(project.join(".vael/vget"))
+    );
+}
 
 #[test]
 fn parses_valid_bundle_toml_and_yaml() {

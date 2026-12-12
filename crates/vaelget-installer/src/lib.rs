@@ -40,8 +40,10 @@ pub use crate::pipeline::{
     plan_package, prepare_binary, prepare_package,
 };
 pub use crate::side_by_side::{
-    SideBySideInstallReport, activate_version, commit_compiled_side_by_side,
-    install_binary_side_by_side, install_side_by_side, uninstall_version,
+    SideBySideInstallReport, activate_version, activate_version_with_project,
+    commit_compiled_side_by_side, commit_compiled_side_by_side_with_project,
+    install_binary_side_by_side, install_binary_side_by_side_with_project, install_side_by_side,
+    strip_dir_from_path, uninstall_version, uninstall_version_with_project,
 };
 
 use crate::archive::{
@@ -263,6 +265,21 @@ where
 
     for action in &plan.actions {
         validate_action_with_demands(action, opts.scope, &opts.demands)?;
+        if opts.scope == InstallScope::Project
+            && matches!(
+                action,
+                InstallAction::InstallDesktopIcon { .. }
+                    | InstallAction::InstallMenuEntry { .. }
+                    | InstallAction::RegisterFileExtension { .. }
+                    | InstallAction::InstallService { .. }
+                    | InstallAction::InstallScheduledTask { .. }
+            )
+        {
+            return Err(CoreError::Installer(
+                "project scope confinement forbids host desktop, MIME, and service registrations"
+                    .to_owned(),
+            ));
+        }
     }
 
     // Create an ephemeral `0o700` TempDir for `SafeRoot::Tmp` if needed (RAII cleans it on return).
@@ -823,6 +840,7 @@ fn apply_actions(
                 } else if cfg!(windows) && !opts.sandboxed && opts.target_os == TargetOs::Windows {
                     let ext_no_dot = norm_ext.strip_prefix('.').unwrap_or(&norm_ext);
                     let hive = match opts.scope {
+                        InstallScope::Project => RegistryHive::Hkcu,
                         InstallScope::User => RegistryHive::Hkcu,
                         InstallScope::Global => RegistryHive::Hklm,
                     };
