@@ -14,6 +14,19 @@ fn vget_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_vget"))
 }
 
+fn isolate_host_env(cmd: &mut Command, home: &std::path::Path, vael_data: &std::path::Path) {
+    cmd.env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("VAEL_DATA_HOME", vael_data)
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .env("APPDATA", home.join("AppData/Roaming"))
+        .env_remove("XDG_RUNTIME_DIR");
+}
+
 struct DependencyFixture {
     tmp: tempfile::TempDir,
     root: PathBuf,
@@ -1360,7 +1373,34 @@ fn project_scope_install_which_exec_env_side_by_side_and_confinement() {
     run(&["install", "--side-by-side", pkg]);
     assert!(run(&["versions"]).contains("2.0.0"));
     run(&["use", "hello@1.0.0"]);
+    let decoy = root.join("vael/shims/hello");
+    fs::create_dir_all(decoy.parent().unwrap()).unwrap();
+    fs::write(&decoy, b"#!/bin/sh\necho decoy-shim\n").unwrap();
+    fs::set_permissions(&decoy, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(run(&["which", "hello"]).contains("installs/vpkg/hello/1.0.0/bin/hello"));
     assert!(run(&["exec", "--", "hello"]).contains("hello-from-project-v1.0.0"));
+    fs::write(
+        root.join("vael/shims/decoy-only"),
+        b"#!/bin/sh\necho decoy\n",
+    )
+    .unwrap();
+    fs::set_permissions(
+        root.join("vael/shims/decoy-only"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let missing = Command::new(vget_bin())
+        .arg("--project")
+        .arg(&project)
+        .arg("--root")
+        .arg(&root)
+        .args(["--scope", "project", "which", "decoy-only"])
+        .output()
+        .unwrap();
+    assert!(
+        !missing.status.success(),
+        "project lookup found a vaelhearth shim"
+    );
     let manifest =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/hello-vpkg/vpkg.toml");
     let failed = Command::new(vget_bin())
@@ -1437,15 +1477,10 @@ fn two_projects_coexist_share_and_refcount_shared_vael_store() {
     }
 
     let run = |project: &std::path::Path, args: &[&str]| {
-        let out = Command::new(vget_bin())
-            .arg("--project")
-            .arg(project)
-            .args(args)
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
-            .env("VAEL_DATA_HOME", &root)
-            .output()
-            .unwrap();
+        let mut cmd = Command::new(vget_bin());
+        cmd.arg("--project").arg(project).args(args);
+        isolate_host_env(&mut cmd, &home, &root);
+        let out = cmd.output().unwrap();
         assert!(
             out.status.success(),
             "args={args:?}: {}",
@@ -1453,13 +1488,14 @@ fn two_projects_coexist_share_and_refcount_shared_vael_store() {
         );
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
-    for (project, archive) in [(&projects[0], &packages[0]), (&projects[1], &packages[1])] {
+    for project in &projects {
         run(
             project,
-            &["install", "--side-by-side", archive.to_str().unwrap()],
+            &["install", "--side-by-side", packages[0].to_str().unwrap()],
         );
     }
-    for (project, version) in [(&projects[0], "1.0.0"), (&projects[1], "2.0.0")] {
+    for project in &projects {
+        let version = "1.0.0";
         assert!(run(project, &["which", "hello"]).contains(&format!("hello/{version}/bin/hello")));
         assert_eq!(
             run(project, &["exec", "--", "hello"]).trim(),
@@ -1500,7 +1536,23 @@ fn two_projects_coexist_share_and_refcount_shared_vael_store() {
         v1.is_file(),
         "upgrade removed a slot still owned by Project B"
     );
-    assert!(v2.is_file());
+    assert!(
+        !v2.exists(),
+        "regular project upgrade must not retain an unowned side-by-side slot"
+    );
+    run(&projects[0], &["uninstall", "hello"]);
+    assert!(
+        !v2.exists(),
+        "uninstall should remove Project A's 2.0.0 slot"
+    );
+    assert!(
+        v1.is_file(),
+        "uninstall removed Project B's shared 1.0.0 slot"
+    );
+    assert_eq!(
+        run(&projects[1], &["exec", "--", "hello"]).trim(),
+        "hello-1.0.0"
+    );
 }
 
 #[cfg(unix)]
@@ -1516,12 +1568,10 @@ fn user_single_binary_and_side_by_side_shims_use_local_bin_and_vael_store() {
     fs::write(&binary, b"#!/bin/sh\necho hello\n").unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
     let run = |args: &[&str]| {
-        let out = Command::new(vget_bin())
-            .env("HOME", &home)
-            .env("VAEL_DATA_HOME", &data)
-            .args(args)
-            .output()
-            .unwrap();
+        let mut command = Command::new(vget_bin());
+        command.args(args);
+        isolate_host_env(&mut command, &home, &data);
+        let out = command.output().unwrap();
         assert!(
             out.status.success(),
             "{}",

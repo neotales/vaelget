@@ -2391,14 +2391,17 @@ fn find_binary(
             let db_path = resolve_state_db_path(candidate_scope, bases, root, project)?;
             if db_path.is_file() {
                 let store = StateStore::open(&db_path)?;
+                // Active side-by-side versions precede regular project installs,
+                // matching `env`; inactive versions must never satisfy lookup.
                 let mut installed = store
-                    .list_installed(Some(candidate_scope))?
+                    .list_versions(None, Some(candidate_scope))?
                     .into_iter()
+                    .filter(|version| version.active)
                     .map(|pkg| (pkg.id, pkg.version))
                     .collect::<Vec<_>>();
                 installed.extend(
                     store
-                        .list_versions(None, Some(candidate_scope))?
+                        .list_installed(Some(candidate_scope))?
                         .into_iter()
                         .map(|pkg| (pkg.id, pkg.version)),
                 );
@@ -2420,17 +2423,28 @@ fn find_binary(
                 }
             }
         }
-        let bin = roots.get(SafeRoot::Bin).to_path_buf();
-        if !bin_dirs.contains(&bin) {
-            bin_dirs.push(bin);
+        if candidate_scope != InstallScope::Project || root.is_some() {
+            let bin = roots.get(SafeRoot::Bin).to_path_buf();
+            if !bin_dirs.contains(&bin) {
+                bin_dirs.push(bin);
+            }
         }
-        let shims =
-            PlatformRoots::shims_dir_with_project(candidate_scope, os, bases, root, project)?;
+        // Project scope does not own shims; they belong to vaelhearth.
+        let shims = if candidate_scope == InstallScope::Project {
+            PathBuf::new()
+        } else {
+            PlatformRoots::shims_dir_with_project(candidate_scope, os, bases, root, project)?
+        };
         let mut names = vec![binary.to_owned()];
         if os == TargetOs::Windows {
             names.extend([format!("{binary}.exe"), format!("{binary}.cmd")]);
         }
-        for dir in std::iter::once(&shims).chain(bin_dirs.iter()) {
+        let mut search_dirs = Vec::new();
+        if !shims.as_os_str().is_empty() {
+            search_dirs.push(shims.as_path());
+        }
+        search_dirs.extend(bin_dirs.iter().map(PathBuf::as_path));
+        for dir in search_dirs {
             for name in &names {
                 let path = dir.join(name);
                 if path.is_file() {

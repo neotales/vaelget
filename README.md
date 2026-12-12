@@ -2,7 +2,7 @@
 
 Cross-platform universal package manager, deterministic `.vpkg` package format, registry, application installer, and desired-state convergence.
 
-Vaelget complements [vaelhearth](https://github.com/vaelget/vaelhearth): both can use the shared `~/.local/share/vael/` store for project tools and side-by-side package versions. User-facing binaries and shims are exposed from `~/.local/bin`.
+Vaelget complements [vaelhearth](https://github.com/vaelget/vaelhearth): shared project and multi-version data defaults to `$VAEL_DATA_HOME`, then `$XDG_DATA_HOME/vael`, then `~/.local/share/vael` on Linux/macOS (`%USERPROFILE%\.local\share\vael`, falling back to `%LOCALAPPDATA%\vael` on Windows). Versioned packages live under `installs/vpkg/<id>/<version>/`; project state lives under `projects/<key>/state.sqlite`. User binaries and active user-version shims go to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Vaelget\bin`). Project scope creates no project-local or user shims and never uses vaelhearth's `shims`; activate with vaelhearth, project setup, or `vget --project <dir> which|exec|env`.
 
 > **Branch note:** The `dev` branch intentionally holds only `README.md` and `LICENSE.md`. Active prototyping lives here on `prototypes` while `vendor/rs-ospm`, `.vpkg`, and the `vaeljs-lite` installer runtime are built out.
 
