@@ -255,7 +255,7 @@ impl VaelManifest {
                 } else {
                     "project-scoped installation".to_owned()
                 },
-                detail: "confined to <project>/.vael/vget/; no system or user-global mutations"
+                detail: "stored in shared ~/.local/share/vael/installs/vpkg/ store; no project-folder binaries or user ~/.local/bin shims"
                     .to_owned(),
                 declared: self.demands.machine,
             });
