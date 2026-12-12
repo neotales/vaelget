@@ -17,6 +17,8 @@ pub mod xdg;
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::fs::{File, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -50,6 +52,8 @@ pub use crate::side_by_side::{
 };
 
 /// Returns the stable ownership identity used to reference-count a shared install slot.
+/// Project identities are derived from the project root; other scopes have one owner each.
+/// Slot lifecycle operations serialize ownership changes with a cross-process slot lock.
 pub fn slot_owner_key(scope: InstallScope, project_root: Option<&Path>) -> Outcome<String> {
     match scope {
         InstallScope::User => Ok("user".to_owned()),
@@ -82,8 +86,8 @@ use crate::registry::{
 };
 use crate::safety::{
     OverwrittenFileBackup, atomic_write_bytes, collect_source_dir, ensure_contained_dir,
-    ensure_removable_permissions, read_source_file, resolve_contained_file, resolve_source_path,
-    verify_no_symlinks_path,
+    ensure_removable_permissions, open_regular_nofollow, read_source_file, resolve_contained_file,
+    resolve_source_path, verify_no_symlinks_path,
 };
 use crate::service::{
     ServiceInstallRequest, ServiceMode, ServiceUnitRecord, deactivate_service, install_service,
@@ -94,6 +98,92 @@ use crate::xdg::{
 };
 
 const OWNERS_FILE: &str = ".vaelget-owners.json";
+
+struct SlotLockGuard {
+    _file: File,
+}
+
+impl SlotLockGuard {
+    fn acquire(slot: &Path) -> Outcome<Self> {
+        let parent = slot
+            .parent()
+            .ok_or_else(|| CoreError::Installer("shared slot has no parent".into()))?;
+        let name = slot
+            .file_name()
+            .ok_or_else(|| CoreError::Installer("shared slot has no name".into()))?;
+        verify_no_symlink_ancestors(parent)?;
+        fs::create_dir_all(parent)?;
+        verify_no_symlink_ancestors(parent)?;
+        let mut lock_name = std::ffi::OsString::from(".");
+        lock_name.push(name);
+        lock_name.push(".vaelget.lock");
+        let path = parent.join(lock_name);
+        verify_no_symlinks_path(Some(parent), &path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x0020_0000);
+        }
+        let file = options.open(&path).map_err(|error| {
+            #[cfg(unix)]
+            if error.raw_os_error() == Some(libc::ELOOP) {
+                return CoreError::Installer("refusing symlink".into());
+            }
+            CoreError::Io(error)
+        })?;
+        let meta = file.metadata()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x0400 != 0 {
+                return Err(CoreError::Installer("refusing symlink".into()));
+            }
+        }
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return Err(CoreError::Installer(
+                "refusing non-regular lock file".into(),
+            ));
+        }
+        file.lock()?;
+        Ok(Self { _file: file })
+    }
+}
+
+fn verify_no_symlink_ancestors(path: &Path) -> Outcome<()> {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component.as_os_str());
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(CoreError::Installer(
+                    "refusing symlink in slot lock path".into(),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn validate_shared_options(opts: &InstallOptions) -> Outcome<()> {
+    if opts.shared_slot_dir.is_some() != opts.shared_slot_owner.is_some()
+        || opts.shared_slot_owner.as_deref().is_some_and(str::is_empty)
+    {
+        return Err(CoreError::Installer(
+            "shared_slot_dir and shared_slot_owner must be set together".into(),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize)]
 struct SlotOwners {
@@ -106,13 +196,17 @@ fn slot_owners_path(slot_dir: &Path) -> PathBuf {
 
 fn read_slot_owners(slot_dir: &Path) -> Outcome<BTreeSet<String>> {
     let path = slot_owners_path(slot_dir);
-    verify_no_symlinks_path(Some(slot_dir), &path)?;
-    match fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice::<SlotOwners>(&bytes)
-            .map(|record| record.owners)
-            .map_err(|error| CoreError::Installer(format!("invalid shared slot owners: {error}"))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
-        Err(error) => Err(error.into()),
+    match open_regular_nofollow(Some(slot_dir), &path)? {
+        Some(mut file) => {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            serde_json::from_slice::<SlotOwners>(&bytes)
+                .map(|record| record.owners)
+                .map_err(|error| {
+                    CoreError::Installer(format!("invalid shared slot owners: {error}"))
+                })
+        }
+        None => Ok(BTreeSet::new()),
     }
 }
 
@@ -194,34 +288,26 @@ pub(crate) fn write_install_bytes(
     overwrite: bool,
     allow_identical: bool,
 ) -> Outcome<(String, Option<OverwrittenFileBackup>, bool)> {
-    if allow_identical && !overwrite {
-        match fs::symlink_metadata(path) {
-            Ok(meta) => {
-                verify_no_symlinks_path(Some(root), path)?;
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return Err(CoreError::Installer(
-                        "refusing to reuse non-regular install destination".into(),
-                    ));
-                }
-                let current = fs::read(path)?;
-                let sha = vaelget_core::sha256_hex(bytes);
-                if vaelget_core::sha256_hex(&current) != sha {
-                    return Err(CoreError::Installer(
-                        "refusing different content in shared install slot".into(),
-                    ));
-                }
-                #[cfg(unix)]
-                if executable {
-                    use std::os::unix::fs::PermissionsExt;
-                    let mut permissions = meta.permissions();
-                    permissions.set_mode(permissions.mode() | 0o111);
-                    fs::set_permissions(path, permissions)?;
-                }
-                return Ok((sha, None, true));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+    if allow_identical
+        && !overwrite
+        && let Some(mut file) = open_regular_nofollow(Some(root), path)?
+    {
+        let mut current = Vec::new();
+        file.read_to_end(&mut current)?;
+        let sha = vaelget_core::sha256_hex(bytes);
+        if vaelget_core::sha256_hex(&current) != sha {
+            return Err(CoreError::Installer(
+                "refusing different content in shared install slot".into(),
+            ));
         }
+        #[cfg(unix)]
+        if executable {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = file.metadata()?.permissions();
+            permissions.set_mode(permissions.mode() | 0o111);
+            file.set_permissions(permissions)?;
+        }
+        return Ok((sha, None, true));
     }
     let (sha, backup) = atomic_write_bytes(path, bytes, executable, overwrite)?;
     Ok((sha, backup, false))
@@ -260,11 +346,14 @@ pub struct InstallOptions {
     pub demands: ManifestDemands,
     /// Feature enablement toggles (`config.features` / CLI flags).
     pub features: FeatureFlags,
-    /// Reuse byte-identical unmanaged files in a shared version slot.
+    /// Reuse byte-identical unmanaged files; differing content is a conflict unless overwriting.
+    /// Reused files are not removed on transaction rollback.
     pub allow_identical_existing: bool,
-    /// Shared version directory whose owners are tracked.
+    /// Shared version directory whose owners are tracked under a cross-process lifecycle lock.
+    /// Must be provided together with a nonempty `shared_slot_owner`.
     pub shared_slot_dir: Option<PathBuf>,
-    /// Owner identifier registered in the shared version directory.
+    /// Owner identifier registered in the shared version directory, paired with `shared_slot_dir`.
+    /// A newly registered owner is deregistered if commit fails.
     pub shared_slot_owner: Option<String>,
 }
 
@@ -285,7 +374,8 @@ pub struct UninstallOptions {
     pub target_os: TargetOs,
     /// Execution target architecture.
     pub target_arch: TargetArch,
-    /// Owner identifier to deregister from a shared version slot.
+    /// Owner identifier to deregister under the cross-process slot lock. Files in a slot
+    /// remain while another owner exists; this scope's other artifacts are still removed.
     pub shared_slot_owner: Option<String>,
 }
 
@@ -338,6 +428,7 @@ pub fn upgrade_package<J: InstallJournal>(
     store: &mut J,
     opts: &InstallOptions,
 ) -> Outcome<UpgradeReport> {
+    validate_shared_options(opts)?;
     let deps = store.get_dependencies(&compiled.plan.package_id, opts.scope)?;
     let explicit = store.is_package_explicit(&compiled.plan.package_id, opts.scope)?;
     upgrade_package_with_metadata(compiled, staging_dir, roots, store, opts, &deps, explicit)
@@ -353,6 +444,7 @@ pub fn upgrade_package_with_metadata<J: InstallJournal>(
     deps: &[vaelget_core::InstalledDependency],
     explicit: bool,
 ) -> Outcome<UpgradeReport> {
+    validate_shared_options(opts)?;
     let id = &compiled.plan.package_id;
     if compiled.plan.scope != opts.scope {
         return Err(CoreError::Installer(
@@ -364,6 +456,13 @@ pub fn upgrade_package_with_metadata<J: InstallJournal>(
         .ok_or_else(|| CoreError::Installer(format!("package {id} is not installed")))?;
     let artifacts = store.get_artifacts(id, opts.scope)?;
     let old_slot = find_slot_dir_from_artifacts(&artifacts);
+    let mut slots: Vec<_> = old_slot.iter().chain(opts.shared_slot_dir.iter()).collect();
+    slots.sort();
+    slots.dedup();
+    let _locks: Vec<_> = slots
+        .into_iter()
+        .map(|slot| SlotLockGuard::acquire(slot))
+        .collect::<Outcome<_>>()?;
     let preserve_old_slot = match old_slot.as_ref() {
         Some(slot) if opts.shared_slot_dir.as_ref() != Some(slot) => read_slot_owners(slot)?
             .iter()
@@ -412,7 +511,7 @@ pub fn upgrade_package_with_metadata<J: InstallJournal>(
     upgrade_opts.force_overwrite = true;
     let mut removed = 0;
     let mut integrations = Vec::new();
-    let result = execute_plan_with_commit(
+    let result = execute_plan_with_commit_locked(
         &compiled.plan,
         staging_dir,
         roots,
@@ -425,14 +524,6 @@ pub fn upgrade_package_with_metadata<J: InstallJournal>(
                 .collect();
             let mut merged = new_artifacts.to_vec();
             for art in &artifacts {
-                if preserve_old_slot
-                    && old_slot
-                        .as_ref()
-                        .is_some_and(|slot| Path::new(&art.path).starts_with(slot))
-                {
-                    merged.push(art.clone());
-                    continue;
-                }
                 if art.kind == "dir"
                     && new_artifacts
                         .iter()
@@ -683,6 +774,26 @@ pub fn execute_plan<J: InstallJournal>(
 }
 
 pub(crate) fn execute_plan_with_commit<F>(
+    plan: &InstallPlan,
+    staging_dir: &Path,
+    roots: &PlatformRoots,
+    opts: &InstallOptions,
+    existing_artifacts: &[InstalledArtifact],
+    commit: F,
+) -> Outcome<InstallReport>
+where
+    F: FnOnce(&[InstalledArtifact]) -> Outcome<()>,
+{
+    validate_shared_options(opts)?;
+    let _lock = opts
+        .shared_slot_dir
+        .as_deref()
+        .map(SlotLockGuard::acquire)
+        .transpose()?;
+    execute_plan_with_commit_locked(plan, staging_dir, roots, opts, existing_artifacts, commit)
+}
+
+fn execute_plan_with_commit_locked<F>(
     plan: &InstallPlan,
     staging_dir: &Path,
     roots: &PlatformRoots,
@@ -2096,8 +2207,8 @@ pub fn uninstall_package_with_options<J: InstallJournal>(
         }
     }
     let artifacts = store.get_artifacts(id, scope)?;
-    let slot_dir_to_cleanup = if let Some(owner) = opts.shared_slot_owner.as_deref() {
-        let slot_dir = find_slot_dir_from_artifacts(&artifacts).or_else(|| {
+    let slot_dir = if opts.shared_slot_owner.is_some() {
+        find_slot_dir_from_artifacts(&artifacts).or_else(|| {
             opts.roots
                 .as_ref()
                 .and_then(|roots| roots.get(SafeRoot::Bin).parent().map(Path::to_path_buf))
@@ -2108,40 +2219,55 @@ pub fn uninstall_package_with_options<J: InstallJournal>(
                             metadata.is_file() && !metadata.file_type().is_symlink()
                         })
                 })
-        });
-        if let Some(slot_dir) = slot_dir {
-            if !deregister_slot_owner(&slot_dir, owner)? {
-                store.remove_installed(id, scope)?;
-                return Ok(0);
-            }
-            Some(slot_dir)
-        } else {
-            None
-        }
+        })
     } else {
         None
     };
+    let _lock = slot_dir
+        .as_deref()
+        .map(SlotLockGuard::acquire)
+        .transpose()?;
+    let last_owner = match (&slot_dir, opts.shared_slot_owner.as_deref()) {
+        (Some(slot), Some(owner)) => deregister_slot_owner(slot, owner)?,
+        _ => true,
+    };
     let mut removed = 0usize;
-    for art in artifacts.iter().rev() {
-        let mut final_owner_artifact = art.clone();
-        if serde_json::from_str::<serde_json::Value>(&art.metadata_json)
-            .ok()
-            .and_then(|metadata| metadata.get("shared").and_then(|value| value.as_bool()))
-            .unwrap_or(false)
-        {
-            final_owner_artifact.metadata_json = "{}".to_owned();
+    let result = (|| -> Outcome<()> {
+        for art in artifacts.iter().rev() {
+            if !last_owner
+                && slot_dir
+                    .as_ref()
+                    .is_some_and(|slot| Path::new(&art.path).starts_with(slot))
+            {
+                continue;
+            }
+            let mut final_owner_artifact = art.clone();
+            if serde_json::from_str::<serde_json::Value>(&art.metadata_json)
+                .ok()
+                .and_then(|metadata| metadata.get("shared").and_then(|value| value.as_bool()))
+                .unwrap_or(false)
+            {
+                final_owner_artifact.metadata_json = "{}".to_owned();
+            }
+            if revert_artifact(&final_owner_artifact)? {
+                removed += 1;
+            }
         }
-        if revert_artifact(&final_owner_artifact)? {
-            removed += 1;
+        if let Some(slot_dir) = slot_dir.as_ref().filter(|_| last_owner) {
+            remove_empty_directory_tree(slot_dir, 0)?;
+            if let Some(package_dir) = slot_dir.parent() {
+                remove_empty_directory_tree(package_dir, 0)?;
+            }
         }
+        store.remove_installed(id, scope)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        if let (Some(slot), Some(owner)) = (&slot_dir, opts.shared_slot_owner.as_deref()) {
+            register_slot_owner(slot, owner)?;
+        }
+        return Err(error);
     }
-    if let Some(slot_dir) = slot_dir_to_cleanup {
-        remove_empty_directory_tree(&slot_dir, 0)?;
-        if let Some(package_dir) = slot_dir.parent() {
-            remove_empty_directory_tree(package_dir, 0)?;
-        }
-    }
-    store.remove_installed(id, scope)?;
     Ok(removed)
 }
 

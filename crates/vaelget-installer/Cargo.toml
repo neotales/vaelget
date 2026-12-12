@@ -39,5 +39,8 @@ vaelget-state = { path = "../vaelget-state" }
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true

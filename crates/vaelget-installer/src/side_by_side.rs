@@ -402,56 +402,64 @@ pub fn uninstall_version_with_project<J: InstallJournal>(
     })?;
 
     let artifacts = journal.get_version_artifacts(id, version, scope)?;
-    if matches!(scope, InstallScope::Project | InstallScope::User) {
-        let slot = PathBuf::from(&target.install_dir);
-        let owner = slot_owner_key(scope, project_root)?;
-        let last_owner = deregister_slot_owner(&slot, &owner)?;
-        if !last_owner {
-            if scope == InstallScope::User && target.active {
-                let shim_dir = PlatformRoots::shims_dir_with_project(
-                    scope,
-                    target_os,
-                    bases,
-                    sandbox_root,
-                    project_root,
-                )?;
-                for bin_name in &target.bins {
-                    remove_shim_file(&shim_dir, bin_name, target_os)?;
-                }
-            }
-            journal.remove_version(id, version, scope)?;
-            return Ok(0);
-        }
-    }
-    let mut removed = 0usize;
-    for art in artifacts.iter().rev() {
-        let mut final_owner_artifact = art.clone();
-        if serde_json::from_str::<serde_json::Value>(&art.metadata_json)
-            .ok()
-            .and_then(|metadata| metadata.get("shared").and_then(|value| value.as_bool()))
-            .unwrap_or(false)
-        {
-            final_owner_artifact.metadata_json = "{}".to_owned();
-        }
-        if revert_artifact(&final_owner_artifact)? {
-            removed += 1;
-        }
-    }
-
-    // Remove the empty version root directory (<installs>/<id>/<version>) if leftover.
     let ver_dir = Path::new(&target.install_dir);
-    if scope == InstallScope::Project {
-        remove_empty_directory_tree(ver_dir, 0)?;
-    } else if ver_dir.exists() {
-        let _ = fs::remove_dir(ver_dir);
-    }
-    if matches!(scope, InstallScope::Project | InstallScope::User)
-        && let Some(package_dir) = ver_dir.parent()
-    {
-        remove_empty_directory_tree(package_dir, 0)?;
-    }
+    let shared = matches!(scope, InstallScope::Project | InstallScope::User);
+    let _lock = if shared {
+        Some(crate::SlotLockGuard::acquire(ver_dir)?)
+    } else {
+        None
+    };
+    let owner = if shared {
+        Some(slot_owner_key(scope, project_root)?)
+    } else {
+        None
+    };
+    let last_owner = if let Some(owner) = owner.as_deref() {
+        deregister_slot_owner(ver_dir, owner)?
+    } else {
+        true
+    };
+    let mut removed = 0usize;
+    let cleanup = (|| -> Outcome<()> {
+        for art in artifacts.iter().rev() {
+            if !last_owner && Path::new(&art.path).starts_with(ver_dir) {
+                continue;
+            }
+            let mut final_owner_artifact = art.clone();
+            if serde_json::from_str::<serde_json::Value>(&art.metadata_json)
+                .ok()
+                .and_then(|metadata| metadata.get("shared").and_then(|value| value.as_bool()))
+                .unwrap_or(false)
+            {
+                final_owner_artifact.metadata_json = "{}".to_owned();
+            }
+            if revert_artifact(&final_owner_artifact)? {
+                removed += 1;
+            }
+        }
 
-    journal.remove_version(id, version, scope)?;
+        // Remove the empty version root directory (<installs>/<id>/<version>) if leftover.
+        if last_owner && scope == InstallScope::Project {
+            remove_empty_directory_tree(ver_dir, 0)?;
+        } else if last_owner && ver_dir.exists() {
+            let _ = fs::remove_dir(ver_dir);
+        }
+        if last_owner
+            && matches!(scope, InstallScope::Project | InstallScope::User)
+            && let Some(package_dir) = ver_dir.parent()
+        {
+            remove_empty_directory_tree(package_dir, 0)?;
+        }
+
+        journal.remove_version(id, version, scope)?;
+        Ok(())
+    })();
+    if let Err(error) = cleanup {
+        if let Some(owner) = owner.as_deref() {
+            crate::register_slot_owner(ver_dir, owner)?;
+        }
+        return Err(error);
+    }
 
     if target.active {
         if scope != InstallScope::Project {
