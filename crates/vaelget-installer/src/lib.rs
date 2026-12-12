@@ -134,6 +134,8 @@ struct SlotLockGuard {
     slot_name: std::ffi::OsString,
     slot_dir: PathBuf,
     lock_name: std::ffi::OsString,
+    #[cfg(windows)]
+    parent_identity: (u32, u64),
 }
 
 impl SlotLockGuard {
@@ -147,6 +149,19 @@ impl SlotLockGuard {
         let mut lock_name = std::ffi::OsString::from(".");
         lock_name.push(name);
         lock_name.push(".vaelget.lock");
+        #[cfg(windows)]
+        let parent_identity = {
+            verify_no_symlink_ancestors(parent)?;
+            safety::ensure_root_dir(parent, &mut Vec::new())?;
+            verify_no_symlink_ancestors(parent)?;
+            let metadata = fs::symlink_metadata(parent)?;
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                return Err(CoreError::Installer(
+                    "shared slot parent is not a regular directory".into(),
+                ));
+            }
+            windows_file_identity(&metadata)?
+        };
         #[cfg(unix)]
         let parent_fd =
             safety::open_directory_nofollow(&safety::normalize_unix_system_root(parent), true)?
@@ -158,7 +173,7 @@ impl SlotLockGuard {
             verify_no_symlink_ancestors(parent)?;
             safety::ensure_root_dir(parent, &mut Vec::new())?;
             verify_no_symlink_ancestors(parent)?;
-            let path = parent.join(lock_name);
+            let path = parent.join(&lock_name);
             verify_no_symlinks_path(Some(parent), &path)?;
             let mut options = OpenOptions::new();
             options.read(true).write(true).create(true);
@@ -190,8 +205,9 @@ impl SlotLockGuard {
             slot_name: name.to_owned(),
             slot_dir: slot.to_path_buf(),
             lock_name,
+            #[cfg(windows)]
+            parent_identity,
         };
-        #[cfg(unix)]
         guard.verify_anchored()?;
         Ok(guard)
     }
@@ -228,6 +244,54 @@ impl SlotLockGuard {
             return Err(CoreError::Installer(
                 "shared slot lock entry was replaced".into(),
             ));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn verify_anchored(&self) -> Outcome<()> {
+        let parent = self
+            .slot_dir
+            .parent()
+            .ok_or_else(|| CoreError::Installer("shared slot has no parent".into()))?;
+        verify_no_symlink_ancestors(parent)?;
+        let parent_meta = fs::symlink_metadata(parent)?;
+        if !parent_meta.is_dir() || parent_meta.file_type().is_symlink() {
+            return Err(CoreError::Installer(
+                "shared slot parent is missing, replaced, or a reparse point".into(),
+            ));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if parent_meta.file_attributes() & 0x0400 != 0
+                || windows_file_identity(&parent_meta)? != self.parent_identity
+            {
+                return Err(CoreError::Installer(
+                    "shared slot parent was replaced or is a reparse point".into(),
+                ));
+            }
+        }
+
+        let lock_path = parent.join(&self.lock_name);
+        verify_no_symlinks_path(Some(parent), &lock_path)?;
+        let lock_meta = fs::symlink_metadata(&lock_path)?;
+        if !lock_meta.is_file() || lock_meta.file_type().is_symlink() {
+            return Err(CoreError::Installer(
+                "shared slot lock entry was replaced".into(),
+            ));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            let opened_meta = self._file.metadata()?;
+            if lock_meta.file_attributes() & 0x0400 != 0
+                || windows_file_identity(&lock_meta)? != windows_file_identity(&opened_meta)?
+            {
+                return Err(CoreError::Installer(
+                    "shared slot lock entry was replaced or is a reparse point".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -335,6 +399,18 @@ impl SlotLockGuard {
     }
 }
 
+#[cfg(windows)]
+fn windows_file_identity(metadata: &fs::Metadata) -> Outcome<(u32, u64)> {
+    use std::os::windows::fs::MetadataExt;
+    let volume = metadata.volume_serial_number().ok_or_else(|| {
+        CoreError::Installer("unable to verify shared slot volume identity".into())
+    })?;
+    let index = metadata
+        .file_index()
+        .ok_or_else(|| CoreError::Installer("unable to verify shared slot file identity".into()))?;
+    Ok((volume, index))
+}
+
 #[cfg(not(unix))]
 fn verify_no_symlink_ancestors(path: &Path) -> Outcome<()> {
     let mut current = PathBuf::new();
@@ -344,6 +420,17 @@ fn verify_no_symlink_ancestors(path: &Path) -> Outcome<()> {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(CoreError::Installer(
                     "refusing symlink in slot lock path".into(),
+                ));
+            }
+            #[cfg(windows)]
+            Ok(metadata)
+                if {
+                    use std::os::windows::fs::MetadataExt;
+                    metadata.file_attributes() & 0x0400 != 0
+                } =>
+            {
+                return Err(CoreError::Installer(
+                    "refusing reparse point in slot lock path".into(),
                 ));
             }
             Ok(_) => {}
@@ -375,6 +462,7 @@ fn slot_owners_path(slot_dir: &Path) -> PathBuf {
 }
 
 fn read_slot_owners(slot_dir: &Path, lock: &SlotLockGuard) -> Outcome<BTreeSet<String>> {
+    lock.verify_anchored()?;
     #[cfg(unix)]
     {
         let _ = slot_dir;
@@ -413,6 +501,7 @@ pub(crate) fn register_slot_owner_locked(
     owner: &str,
     lock: &SlotLockGuard,
 ) -> Outcome<bool> {
+    lock.verify_anchored()?;
     if let Some(parent) = slot_dir.parent() {
         verify_no_symlinks_path(None, parent)?;
     }
@@ -456,6 +545,7 @@ pub(crate) fn deregister_slot_owner_locked(
     owner: &str,
     lock: &SlotLockGuard,
 ) -> Outcome<bool> {
+    lock.verify_anchored()?;
     let path = slot_owners_path(slot_dir);
     verify_no_symlinks_path(Some(slot_dir), &path)?;
     match fs::symlink_metadata(&path) {
