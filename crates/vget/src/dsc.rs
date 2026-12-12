@@ -554,11 +554,38 @@ impl CliDscExecutor<'_> {
                 self.cli.root.as_deref(),
                 project,
             )?;
-            let opts = change.compiled.install_options_with_features(
+            let roots = if scope == InstallScope::Project {
+                PlatformRoots::resolve_versioned_with_project(
+                    scope,
+                    self.target.os,
+                    &PlatformEnvBases::from_env(),
+                    &manifest.package.id,
+                    &manifest.package.version,
+                    self.cli.root.as_deref(),
+                    project,
+                )?
+            } else {
+                roots
+            };
+            let mut opts = change.compiled.install_options_with_features(
                 self.cli.force,
                 self.cli.root.is_some(),
                 cfg.features.clone(),
             );
+            if scope == InstallScope::Project {
+                opts.allow_identical_existing = true;
+                opts.shared_slot_dir = Some(PlatformRoots::version_dir_with_project(
+                    scope,
+                    self.target.os,
+                    &PlatformEnvBases::from_env(),
+                    &manifest.package.id,
+                    &manifest.package.version,
+                    self.cli.root.as_deref(),
+                    project,
+                )?);
+                opts.shared_slot_owner =
+                    Some(vaelget_installer::slot_owner_key(scope, project)?.to_owned());
+            }
             let deps = install_dependencies(store, manifest, scope, self.target)?;
             if change.upgrade {
                 upgrade_package_with_metadata(

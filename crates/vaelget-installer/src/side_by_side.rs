@@ -190,7 +190,7 @@ pub fn commit_compiled_side_by_side_with_project<J: InstallJournal>(
     )?;
 
     let mut install_opts = compiled.install_options(force_overwrite, sandbox_root.is_some());
-    if scope == InstallScope::Project {
+    if matches!(scope, InstallScope::Project | InstallScope::User) {
         install_opts.allow_identical_existing = true;
         install_opts.shared_slot_dir = Some(version_dir.clone());
         install_opts.shared_slot_owner = Some(slot_owner_key(scope, project_root)?.to_owned());
@@ -402,11 +402,23 @@ pub fn uninstall_version_with_project<J: InstallJournal>(
     })?;
 
     let artifacts = journal.get_version_artifacts(id, version, scope)?;
-    if scope == InstallScope::Project {
+    if matches!(scope, InstallScope::Project | InstallScope::User) {
         let slot = PathBuf::from(&target.install_dir);
         let owner = slot_owner_key(scope, project_root)?;
         let last_owner = deregister_slot_owner(&slot, &owner)?;
         if !last_owner {
+            if scope == InstallScope::User && target.active {
+                let shim_dir = PlatformRoots::shims_dir_with_project(
+                    scope,
+                    target_os,
+                    bases,
+                    sandbox_root,
+                    project_root,
+                )?;
+                for bin_name in &target.bins {
+                    remove_shim_file(&shim_dir, bin_name, target_os)?;
+                }
+            }
             journal.remove_version(id, version, scope)?;
             return Ok(0);
         }
@@ -433,7 +445,7 @@ pub fn uninstall_version_with_project<J: InstallJournal>(
     } else if ver_dir.exists() {
         let _ = fs::remove_dir(ver_dir);
     }
-    if scope == InstallScope::Project
+    if matches!(scope, InstallScope::Project | InstallScope::User)
         && let Some(package_dir) = ver_dir.parent()
     {
         remove_empty_directory_tree(package_dir, 0)?;

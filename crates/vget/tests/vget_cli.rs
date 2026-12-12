@@ -1123,17 +1123,15 @@ fn side_by_side_versions_isolate_all_package_roots_in_project_and_user() {
             );
         }
     }
-    for scope in ["project", "user"] {
-        for version in ["1.0.0", "2.0.0"] {
-            for r in ["app", "data", "config", "cache"] {
-                let file = root
-                    .join(scope)
-                    .join("installs/scope-fixture")
-                    .join(version)
-                    .join(r)
-                    .join("payload");
-                assert_eq!(fs::read_to_string(file).unwrap(), version);
-            }
+    for version in ["1.0.0", "2.0.0"] {
+        for r in ["app", "data", "config", "cache"] {
+            let file = root
+                .join("vael")
+                .join("installs/vpkg/scope-fixture")
+                .join(version)
+                .join(r)
+                .join("payload");
+            assert_eq!(fs::read_to_string(file).unwrap(), version);
         }
     }
 }
@@ -1142,6 +1140,7 @@ fn side_by_side_versions_isolate_all_package_roots_in_project_and_user() {
 fn project_staging_and_demanded_tmp_do_not_use_host_tmp() {
     let tmp = tempdir().unwrap();
     let project = tmp.path().join("project");
+    let root = tmp.path().join("sandbox");
     fs::create_dir_all(&project).unwrap();
     let manifest = scope_fixture(
         &tmp.path().join("package"),
@@ -1153,6 +1152,8 @@ fn project_staging_and_demanded_tmp_do_not_use_host_tmp() {
         let out = Command::new(vget_bin())
             .arg("--project")
             .arg(&project)
+            .arg("--root")
+            .arg(&root)
             .arg("-y")
             .arg(command)
             .arg(&manifest)
@@ -1165,7 +1166,7 @@ fn project_staging_and_demanded_tmp_do_not_use_host_tmp() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let tmp_root = project.join(".vael/vget/tmp");
+    let tmp_root = root.join("vael/tmp");
     assert!(tmp_root.join("scope-fixture").is_dir());
     assert_eq!(
         fs::read_dir(tmp_root.join("scope-fixture"))
@@ -1189,7 +1190,7 @@ fn managed_env_actions_are_rendered_for_all_shells() {
         "env = true",
     );
     scope_run(&project, &root, &["install", manifest.to_str().unwrap()]);
-    let path = root.join("project/data/scope-fixture/tools");
+    let path = root.join("vael/installs/vpkg/scope-fixture/1.0.0/data/tools");
     for shell in ["bash", "zsh", "fish", "powershell", "nushell"] {
         let output = scope_run(&project, &root, &["env", "--shell", shell]);
         assert!(output.contains("SCOPES_TEST"), "{shell}: {output}");
@@ -1267,7 +1268,11 @@ fn sandbox_project_which_and_exec_prefer_project_binary() {
     let root = tmp.path().join("sandbox");
     fs::create_dir_all(&project).unwrap();
     for (scope, output) in [("project", "project"), ("user", "user")] {
-        let bin = root.join(scope).join("bin");
+        let bin = if scope == "project" {
+            root.join("vael/bin")
+        } else {
+            root.join("user/bin")
+        };
         fs::create_dir_all(&bin).unwrap();
         let executable = bin.join("choice");
         fs::write(&executable, format!("#!/bin/sh\necho {output}\n")).unwrap();
@@ -1289,7 +1294,7 @@ fn sandbox_project_which_and_exec_prefer_project_binary() {
         );
         String::from_utf8(output.stdout).unwrap()
     };
-    assert!(run(&["which", "choice"]).contains("project/bin/choice"));
+    assert!(run(&["which", "choice"]).contains("vael/bin/choice"));
     assert_eq!(run(&["exec", "--", "choice"]).trim(), "project");
 }
 
@@ -1299,6 +1304,7 @@ fn project_scope_install_which_exec_env_side_by_side_and_confinement() {
     use std::os::unix::fs::PermissionsExt;
     let tmp = tempdir().unwrap();
     let project = tmp.path().join("project");
+    let root = tmp.path().join("sandbox");
     fs::create_dir_all(project.join(".vael")).unwrap();
     let script = tmp.path().join("hello");
     let package = tmp.path().join("hello.vpkg");
@@ -1306,6 +1312,8 @@ fn project_scope_install_which_exec_env_side_by_side_and_confinement() {
         let output = Command::new(vget_bin())
             .arg("--project")
             .arg(&project)
+            .arg("--root")
+            .arg(&root)
             .args(args)
             .output()
             .unwrap();
@@ -1337,15 +1345,16 @@ fn project_scope_install_which_exec_env_side_by_side_and_confinement() {
     pack_version("1.0.0");
     let pkg = package.to_str().unwrap();
     run(&["install", pkg]);
-    assert!(project.join(".vael/vget/bin/hello").is_file());
-    assert!(project.join(".vael/vget/state.sqlite").is_file());
+    let package_bin = root.join("vael/installs/vpkg/hello/1.0.0/bin/hello");
+    assert!(package_bin.is_file());
+    assert!(root.join("vael/projects").is_dir());
     assert!(run(&["list"]).contains("hello"));
     run(&["verify", "hello"]);
-    assert!(run(&["which", "hello"]).contains(".vael/vget/bin/hello"));
+    assert!(run(&["which", "hello"]).contains("installs/vpkg/hello/1.0.0/bin/hello"));
     assert!(run(&["exec", "--", "hello"]).contains("hello-from-project-v1.0.0"));
-    assert!(run(&["env", "--shell", "bash"]).contains(".vael/vget/bin"));
+    assert!(run(&["env", "--shell", "bash"]).contains("installs/vpkg/hello/1.0.0/bin"));
     run(&["uninstall", "hello"]);
-    assert!(!project.join(".vael/vget/bin/hello").exists());
+    assert!(!package_bin.exists());
     run(&["install", "--side-by-side", pkg]);
     pack_version("2.0.0");
     run(&["install", "--side-by-side", pkg]);
@@ -1363,6 +1372,203 @@ fn project_scope_install_which_exec_env_side_by_side_and_confinement() {
         .output()
         .unwrap();
     assert!(!failed.status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn two_projects_coexist_share_and_refcount_shared_vael_store() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("vael-data");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let projects = [tmp.path().join("project-a"), tmp.path().join("project-b")];
+    for project in &projects {
+        fs::create_dir_all(project).unwrap();
+    }
+    let mut packages = Vec::new();
+    let registry = tmp.path().join("registry");
+    for version in ["1.0.0", "2.0.0"] {
+        let binary = tmp.path().join(format!("hello-{version}"));
+        let archive = tmp.path().join(format!("hello-{version}.vpkg"));
+        fs::write(&binary, format!("#!/bin/sh\necho hello-{version}\n")).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let packed = Command::new(vget_bin())
+            .args(["pack-bin"])
+            .arg(&binary)
+            .args([
+                "--id",
+                "hello",
+                "--version",
+                version,
+                "--name",
+                "hello",
+                "-o",
+            ])
+            .arg(&archive)
+            .output()
+            .unwrap();
+        assert!(
+            packed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&packed.stderr)
+        );
+        packages.push(archive);
+    }
+    assert!(
+        Command::new(vget_bin())
+            .args(["registry", "init"])
+            .arg(&registry)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for package in &packages {
+        assert!(
+            Command::new(vget_bin())
+                .args(["registry", "publish"])
+                .arg(&registry)
+                .arg(package)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    let run = |project: &std::path::Path, args: &[&str]| {
+        let out = Command::new(vget_bin())
+            .arg("--project")
+            .arg(project)
+            .args(args)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("VAEL_DATA_HOME", &root)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "args={args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for (project, archive) in [(&projects[0], &packages[0]), (&projects[1], &packages[1])] {
+        run(
+            project,
+            &["install", "--side-by-side", archive.to_str().unwrap()],
+        );
+    }
+    for (project, version) in [(&projects[0], "1.0.0"), (&projects[1], "2.0.0")] {
+        assert!(run(project, &["which", "hello"]).contains(&format!("hello/{version}/bin/hello")));
+        assert_eq!(
+            run(project, &["exec", "--", "hello"]).trim(),
+            format!("hello-{version}")
+        );
+        let env = run(project, &["env", "--shell", "bash"]);
+        assert!(
+            env.contains(version),
+            "project env missing active {version}: {env}"
+        );
+    }
+
+    // Project B now shares A's 1.0.0 slot; removing either owner must not
+    // delete bytes still owned by the other.
+    run(
+        &projects[1],
+        &["install", "--side-by-side", packages[0].to_str().unwrap()],
+    );
+    let v1 = root.join("installs/vpkg/hello/1.0.0/bin/hello");
+    let v2 = root.join("installs/vpkg/hello/2.0.0/bin/hello");
+    run(&projects[0], &["uninstall", "hello", "--version", "1.0.0"]);
+    assert!(v1.is_file());
+    run(&projects[1], &["uninstall", "hello", "--version", "1.0.0"]);
+    assert!(
+        !v1.exists(),
+        "last side-by-side owner should remove the slot"
+    );
+    run(&projects[0], &["install", packages[0].to_str().unwrap()]);
+    run(
+        &projects[1],
+        &["install", "--side-by-side", packages[0].to_str().unwrap()],
+    );
+    run(
+        &projects[0],
+        &["--registry", registry.to_str().unwrap(), "upgrade", "hello"],
+    );
+    assert!(
+        v1.is_file(),
+        "upgrade removed a slot still owned by Project B"
+    );
+    assert!(v2.is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn user_single_binary_and_side_by_side_shims_use_local_bin_and_vael_store() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let data = tmp.path().join("vael-data");
+    fs::create_dir_all(&home).unwrap();
+    let binary = tmp.path().join("hello");
+    fs::write(&binary, b"#!/bin/sh\necho hello\n").unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(vget_bin())
+            .env("HOME", &home)
+            .env("VAEL_DATA_HOME", &data)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run(&[
+        "install-bin",
+        binary.to_str().unwrap(),
+        "--id",
+        "hello-bin",
+        "--version",
+        "1.0.0",
+        "--name",
+        "hello-bin",
+    ]);
+    assert!(home.join(".local/bin/hello-bin").is_file());
+
+    run(&[
+        "install-bin",
+        binary.to_str().unwrap(),
+        "--id",
+        "hello",
+        "--version",
+        "1.0.0",
+        "--name",
+        "hello",
+        "--side-by-side",
+    ]);
+    assert!(data.join("installs/vpkg/hello/1.0.0/bin/hello").is_file());
+    assert!(home.join(".local/bin/hello").is_file());
+
+    run(&[
+        "install-bin",
+        binary.to_str().unwrap(),
+        "--id",
+        "quiet",
+        "--version",
+        "1.0.0",
+        "--name",
+        "quiet",
+        "--side-by-side",
+        "--no-activate",
+    ]);
+    assert!(data.join("installs/vpkg/quiet/1.0.0/bin/quiet").is_file());
+    assert!(!home.join(".local/bin/quiet").exists());
 }
 
 #[test]
