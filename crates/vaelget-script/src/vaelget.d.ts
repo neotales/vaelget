@@ -6,6 +6,24 @@ export {};
 export type TargetOs = "linux" | "macos" | "windows" | "any";
 export type TargetArch = "x86_64" | "aarch64" | "x86" | "arm" | "riscv64" | "any";
 export type PackageKind = "package" | "meta" | "external";
+/** Builder passed to lifecycle scripts. Actions remain subject to manifest demands. */
+export interface VaelgetContext {
+  readonly context: {
+    readonly packageId: string;
+    readonly version: string;
+    readonly name: string;
+    readonly os: string;
+    readonly arch: string;
+    readonly scope: string;
+    readonly stagingFiles: readonly string[];
+    readonly vars: Readonly<Record<string, string>>;
+  };
+  mkdir(root: SafeRoot, path: string): void;
+  installBin(src: string, name?: string): void;
+  writeConfig(dest: string, content: string, opts?: { overwrite?: boolean }): void;
+}
+/** Optional uninstall lifecycle entry point in package scripts. */
+export function uninstall(vg: VaelgetContext): void | Promise<void>;
 export type SafeRoot =
   | "bin"
   | "app"

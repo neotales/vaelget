@@ -2,7 +2,7 @@
 //! installed package artifact journals.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use rusqlite::OptionalExtension;
@@ -11,7 +11,8 @@ use vaelget_core::{
     CoreError, InstallScope, Outcome, PackageId, PackageIdentity, ProviderId, sha256_hex,
 };
 pub use vaelget_core::{
-    InstallJournal, InstalledArtifact, InstalledPackage, InstalledVersion, now_epoch_string,
+    InstallJournal, InstalledArtifact, InstalledDependency, InstalledPackage, InstalledVersion,
+    StoredUninstallScript, now_epoch_string,
 };
 
 const CORE_TABLE_DDL: &[(&str, &str)] = &[
@@ -51,6 +52,23 @@ const V3_VERSIONED_TABLE_DDL: &[(&str, &str)] = &[
         "CREATE TABLE versioned_artifacts(id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,package_id TEXT NOT NULL,version TEXT NOT NULL,scope TEXT NOT NULL,seq INTEGER NOT NULL,kind TEXT NOT NULL,path TEXT NOT NULL,sha256 TEXT,metadata_json TEXT NOT NULL)",
     ),
 ];
+
+const V4_TABLE_DDL: &[(&str, &str)] = &[
+    (
+        "package_dependencies",
+        "CREATE TABLE package_dependencies(package_id TEXT NOT NULL,scope TEXT NOT NULL,dep_id TEXT NOT NULL,version_req TEXT,optional INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(package_id,scope,dep_id))",
+    ),
+    (
+        "package_install_flags",
+        "CREATE TABLE package_install_flags(package_id TEXT NOT NULL,scope TEXT NOT NULL,explicit INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(package_id,scope))",
+    ),
+    (
+        "package_uninstall_scripts",
+        "CREATE TABLE package_uninstall_scripts(package_id TEXT NOT NULL,scope TEXT NOT NULL,script_rel_path TEXT NOT NULL,script_sha256 TEXT NOT NULL,script_bytes BLOB NOT NULL,helper_files_json TEXT NOT NULL,manifest_toml TEXT NOT NULL,PRIMARY KEY(package_id,scope))",
+    ),
+];
+const V4_INDEX_DDL: &str =
+    "CREATE INDEX idx_package_dependencies_dep ON package_dependencies(dep_id,scope)";
 
 const V1_SCHEMA_MIGRATIONS_DDL: &str =
     "CREATE TABLE schema_migrations(version INTEGER NOT NULL PRIMARY KEY CHECK(version=1))";
@@ -546,6 +564,17 @@ impl StateStore {
             .connection
             .transaction()
             .map_err(|e| store_error(e, "could not begin remove transaction"))?;
+        for table in [
+            "package_dependencies",
+            "package_install_flags",
+            "package_uninstall_scripts",
+        ] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE package_id=?1 AND scope=?2"),
+                [id.as_str(), scope.as_str()],
+            )
+            .map_err(|e| store_error(e, "could not delete package metadata"))?;
+        }
         tx.execute(
             "DELETE FROM installed_artifacts WHERE package_id=?1 AND scope=?2",
             [id.as_str(), scope.as_str()],
@@ -558,6 +587,56 @@ impl StateStore {
         .map_err(|e| store_error(e, "could not delete package record"))?;
         tx.commit()
             .map_err(|e| store_error(e, "could not commit remove transaction"))
+    }
+
+    /// Finds unneeded automatic packages, with dependents before dependencies.
+    ///
+    /// Cyclic orphan dependencies have no safe linear removal order and are rejected.
+    pub fn find_orphaned_packages(&self, scope: InstallScope) -> Outcome<Vec<PackageId>> {
+        let mut graph = BTreeMap::new();
+        let mut reachable = BTreeSet::new();
+        for package in self.list_installed(Some(scope))? {
+            let id = PackageId::new(&package.id)?;
+            if self.is_package_explicit(&id, scope)? {
+                reachable.insert(id.clone());
+            }
+            let deps = self
+                .get_dependencies(&id, scope)?
+                .into_iter()
+                .map(|d| PackageId::new(d.dep_id))
+                .collect::<Outcome<BTreeSet<_>>>()?;
+            graph.insert(id, deps);
+        }
+        let mut pending: Vec<_> = reachable.iter().cloned().collect();
+        while let Some(id) = pending.pop() {
+            if let Some(deps) = graph.get(&id) {
+                for dep in deps {
+                    if graph.contains_key(dep) && reachable.insert(dep.clone()) {
+                        pending.push(dep.clone());
+                    }
+                }
+            }
+        }
+        let mut orphans: BTreeSet<_> = graph
+            .keys()
+            .filter(|id| !reachable.contains(*id))
+            .cloned()
+            .collect();
+        let mut result = Vec::new();
+        while !orphans.is_empty() {
+            let next = orphans
+                .iter()
+                .find(|id| !orphans.iter().any(|other| graph[other].contains(*id)))
+                .cloned();
+            let Some(id) = next else {
+                return Err(CoreError::Installer(
+                    "cyclic orphan dependencies have no safe removal order".to_owned(),
+                ));
+            };
+            orphans.remove(&id);
+            result.push(id);
+        }
+        Ok(result)
     }
 
     /// Atomically records or replaces a side-by-side `(id, version, scope)` installation.
@@ -787,6 +866,120 @@ impl StateStore {
 }
 
 impl InstallJournal for StateStore {
+    fn list_installed_packages(
+        &self,
+        scope: Option<InstallScope>,
+    ) -> Outcome<Vec<InstalledPackage>> {
+        self.list_installed(scope)
+    }
+    fn record_dependencies(
+        &mut self,
+        id: &PackageId,
+        scope: InstallScope,
+        deps: &[InstalledDependency],
+    ) -> Outcome<()> {
+        let tx = self
+            .connection
+            .transaction()
+            .map_err(|e| store_error(e, "could not begin dependency update"))?;
+        tx.execute(
+            "DELETE FROM package_dependencies WHERE package_id=?1 AND scope=?2",
+            [id.as_str(), scope.as_str()],
+        )
+        .map_err(|e| store_error(e, "could not clear dependencies"))?;
+        for dep in deps {
+            if dep.package_id != id.as_str() || dep.scope != scope {
+                return Err(CoreError::InvalidIdentity("dependency owner mismatch"));
+            }
+            PackageId::new(&dep.dep_id)?;
+            tx.execute(
+                "INSERT INTO package_dependencies VALUES(?1,?2,?3,?4,?5)",
+                rusqlite::params![
+                    id.as_str(),
+                    scope.as_str(),
+                    dep.dep_id,
+                    dep.version_req,
+                    dep.optional
+                ],
+            )
+            .map_err(|e| store_error(e, "could not record dependency"))?;
+        }
+        tx.commit()
+            .map_err(|e| store_error(e, "could not commit dependencies"))
+    }
+    fn get_dependencies(
+        &self,
+        id: &PackageId,
+        scope: InstallScope,
+    ) -> Outcome<Vec<InstalledDependency>> {
+        let mut stmt = self.connection.prepare("SELECT dep_id,version_req,optional FROM package_dependencies WHERE package_id=?1 AND scope=?2 ORDER BY dep_id").map_err(|e| store_error(e, "could not query dependencies"))?;
+        let rows = stmt
+            .query_map([id.as_str(), scope.as_str()], |row| {
+                Ok(InstalledDependency {
+                    package_id: id.as_str().to_owned(),
+                    scope,
+                    dep_id: row.get(0)?,
+                    version_req: row.get(1)?,
+                    optional: row.get(2)?,
+                })
+            })
+            .map_err(|e| store_error(e, "could not query dependencies"))?;
+        rows.map(|r| r.map_err(|e| store_error(e, "could not read dependency")))
+            .collect()
+    }
+    fn get_dependents(&self, id: &PackageId, scope: InstallScope) -> Outcome<Vec<PackageId>> {
+        let mut stmt = self.connection.prepare("SELECT package_id FROM package_dependencies WHERE dep_id=?1 AND scope=?2 ORDER BY package_id").map_err(|e| store_error(e, "could not query dependents"))?;
+        let rows = stmt
+            .query_map([id.as_str(), scope.as_str()], |row| row.get::<_, String>(0))
+            .map_err(|e| store_error(e, "could not query dependents"))?;
+        rows.map(|r| {
+            PackageId::new(r.map_err(|e| store_error(e, "could not read dependent"))?)
+                .map_err(record_error)
+        })
+        .collect()
+    }
+    fn set_package_explicit(
+        &mut self,
+        id: &PackageId,
+        scope: InstallScope,
+        explicit: bool,
+    ) -> Outcome<()> {
+        self.connection.execute("INSERT INTO package_install_flags VALUES(?1,?2,?3) ON CONFLICT(package_id,scope) DO UPDATE SET explicit=excluded.explicit", rusqlite::params![id.as_str(), scope.as_str(), explicit]).map_err(|e| store_error(e, "could not save install flag"))?;
+        Ok(())
+    }
+    fn is_package_explicit(&self, id: &PackageId, scope: InstallScope) -> Outcome<bool> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT explicit FROM package_install_flags WHERE package_id=?1 AND scope=?2",
+                [id.as_str(), scope.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| store_error(e, "could not read install flag"))?
+            .unwrap_or(true))
+    }
+    fn record_uninstall_script(&mut self, record: &StoredUninstallScript) -> Outcome<()> {
+        PackageId::new(&record.package_id)?;
+        self.connection.execute("INSERT INTO package_uninstall_scripts VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(package_id,scope) DO UPDATE SET script_rel_path=excluded.script_rel_path,script_sha256=excluded.script_sha256,script_bytes=excluded.script_bytes,helper_files_json=excluded.helper_files_json,manifest_toml=excluded.manifest_toml", rusqlite::params![record.package_id, record.scope.as_str(), record.script_rel_path, record.script_sha256, record.script_bytes, record.helper_files_json, record.manifest_toml]).map_err(|e| store_error(e, "could not save uninstall script"))?;
+        Ok(())
+    }
+    fn get_uninstall_script(
+        &self,
+        id: &PackageId,
+        scope: InstallScope,
+    ) -> Outcome<Option<StoredUninstallScript>> {
+        self.connection.query_row("SELECT script_rel_path,script_sha256,script_bytes,helper_files_json,manifest_toml FROM package_uninstall_scripts WHERE package_id=?1 AND scope=?2", [id.as_str(), scope.as_str()], |row| Ok(StoredUninstallScript { package_id: id.as_str().to_owned(), scope, script_rel_path: row.get(0)?, script_sha256: row.get(1)?, script_bytes: row.get(2)?, helper_files_json: row.get(3)?, manifest_toml: row.get(4)? })).optional().map_err(|e| store_error(e, "could not read uninstall script"))
+    }
+    fn remove_uninstall_script(&mut self, id: &PackageId, scope: InstallScope) -> Outcome<()> {
+        self.connection
+            .execute(
+                "DELETE FROM package_uninstall_scripts WHERE package_id=?1 AND scope=?2",
+                [id.as_str(), scope.as_str()],
+            )
+            .map_err(|e| store_error(e, "could not delete uninstall script"))?;
+        Ok(())
+    }
     fn get_installed(
         &self,
         id: &PackageId,
@@ -984,7 +1177,11 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
     drop(stmt);
 
     if existing.is_empty() {
-        for (_, ddl) in CORE_TABLE_DDL.iter().chain(V3_VERSIONED_TABLE_DDL.iter()) {
+        for (_, ddl) in CORE_TABLE_DDL
+            .iter()
+            .chain(V3_VERSIONED_TABLE_DDL.iter())
+            .chain(V4_TABLE_DDL.iter())
+        {
             tx.execute(ddl, [])
                 .map_err(|e| store_error(e, "could not create state table"))?;
         }
@@ -992,7 +1189,9 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
             .map_err(|e| store_error(e, "could not create state index"))?;
         tx.execute(V3_VERSIONED_ARTIFACTS_INDEX_DDL, [])
             .map_err(|e| store_error(e, "could not create versioned state index"))?;
-        tx.execute("INSERT INTO schema_migrations(version) VALUES(3)", [])
+        tx.execute(V4_INDEX_DDL, [])
+            .map_err(|e| store_error(e, "could not create dependency index"))?;
+        tx.execute("INSERT INTO schema_migrations(version) VALUES(4)", [])
             .map_err(|e| store_error(e, "could not record schema migration"))?;
         return tx
             .commit()
@@ -1074,13 +1273,16 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
             tx.execute("INSERT INTO schema_migrations(version) VALUES(3)", [])
                 .map_err(|e| store_error(e, "could not record v3 migration"))?;
         }
-        Some(3) => {
+        Some(3 | 4) => {
             let mut all_tables =
                 Vec::with_capacity(CORE_TABLE_DDL.len() + V3_VERSIONED_TABLE_DDL.len());
             all_tables.extend_from_slice(CORE_TABLE_DDL);
             all_tables.extend_from_slice(V3_VERSIONED_TABLE_DDL);
+            if version == Some(4) {
+                all_tables.extend_from_slice(V4_TABLE_DDL);
+            }
             validate_table_set(&tables, &all_tables, false)?;
-            if indexes.len() != 2
+            if indexes.len() != if version == Some(4) { 3 } else { 2 }
                 || indexes
                     .get("idx_installed_artifacts_pkg")
                     .map(String::as_str)
@@ -1089,11 +1291,16 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
                     .get("idx_versioned_artifacts_pkg")
                     .map(String::as_str)
                     != Some(V3_VERSIONED_ARTIFACTS_INDEX_DDL)
+                || (version == Some(4)
+                    && indexes
+                        .get("idx_package_dependencies_dep")
+                        .map(String::as_str)
+                        != Some(V4_INDEX_DDL))
             {
                 return Err(schema_invalid("index mismatch in v3 state db"));
             }
         }
-        Some(v) if v > 3 => {
+        Some(v) if v > 4 => {
             return Err(CoreError::StateStore {
                 code: "STATE_SCHEMA_FUTURE",
                 message: "state database uses a newer unsupported schema version",
@@ -1103,6 +1310,16 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
         _ => return Err(schema_invalid("invalid schema_migrations version")),
     }
 
+    if version != Some(4) {
+        for (_, ddl) in V4_TABLE_DDL {
+            tx.execute(ddl, [])
+                .map_err(|e| store_error(e, "could not create v4 table"))?;
+        }
+        tx.execute(V4_INDEX_DDL, [])
+            .map_err(|e| store_error(e, "could not create dependency index"))?;
+        tx.execute("INSERT INTO schema_migrations(version) VALUES(4)", [])
+            .map_err(|e| store_error(e, "could not record v4 migration"))?;
+    }
     tx.commit()
         .map_err(|e| store_error(e, "could not commit schema validation"))
 }

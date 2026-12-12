@@ -18,7 +18,10 @@ pub use action::{
 pub use compiler::{
     compile_declarative_actions, compile_declarative_actions_for_target, matches_target,
 };
-pub use demands::{DemandCategory, DemandItem, DemandRisk, DemandsReport};
+pub use demands::{
+    DemandCategory, DemandItem, DemandRisk, DemandsDiff, DemandsReport, EscalatedDemand,
+    diff_demands,
+};
 pub use schema::{
     ArchiveFormat, BinEntry, BinSpec, CompletionSpec, ConfigFileSpec, DependencySpec,
     DesktopEntrySpec, DirCopySpec, DirSpec, EnvVarSpec, ExternalSource, ExtractArchiveSpec,

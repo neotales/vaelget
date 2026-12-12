@@ -126,6 +126,57 @@ pub struct DemandsReport {
     pub highest_risk: DemandRisk,
 }
 
+/// Changes requiring review when updating a package.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DemandsDiff {
+    /// Newly reported items.
+    pub added: Vec<DemandItem>,
+    /// Existing items whose risk increased.
+    pub escalated: Vec<EscalatedDemand>,
+    /// Number of matched items without a risk increase.
+    pub unchanged_count: usize,
+}
+
+/// A demand whose risk has increased.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EscalatedDemand {
+    /// Previously reviewed item.
+    pub previous: DemandItem,
+    /// Current item.
+    pub current: DemandItem,
+}
+
+impl DemandsDiff {
+    /// Whether new or escalated items need approval.
+    pub fn requires_reapproval(&self) -> bool {
+        !self.added.is_empty() || !self.escalated.is_empty()
+    }
+}
+
+/// Compares demand items by category, summary, and detail.
+pub fn diff_demands(previous: &DemandsReport, current: &DemandsReport) -> DemandsDiff {
+    let mut diff = DemandsDiff::default();
+    for item in &current.items {
+        if let Some(old) = previous.items.iter().find(|old| {
+            old.category == item.category
+                && old.summary == item.summary
+                && old.detail == item.detail
+        }) {
+            if old.risk < item.risk {
+                diff.escalated.push(EscalatedDemand {
+                    previous: old.clone(),
+                    current: item.clone(),
+                });
+            } else {
+                diff.unchanged_count += 1;
+            }
+        } else {
+            diff.added.push(item.clone());
+        }
+    }
+    diff
+}
+
 impl DemandsReport {
     /// Returns `true` if any demand item is rated [`DemandRisk::High`].
     pub fn has_high_risk(&self) -> bool {
