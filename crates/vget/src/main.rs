@@ -23,9 +23,9 @@ use vaelget_installer::download::download_to_path_with_hosts;
 use vaelget_installer::{
     BinaryInstall, CompiledPackage, PackageSource, PrepareOptions, UninstallOptions,
     activate_version_with_project, commit_compiled_side_by_side_with_project,
-    execute_compiled_install, inspect_source_manifest, install_binary,
+    execute_compiled_install_with_metadata, inspect_source_manifest, install_binary,
     install_binary_side_by_side_with_project, prepare_package, uninstall_package_with_options,
-    uninstall_version_with_project, upgrade_package, verify_package,
+    uninstall_version_with_project, upgrade_package_with_metadata, verify_package,
 };
 use vaelget_manifest::{
     DemandCategory, DemandRisk, ManifestFormat, PackageKind, VaelManifest, diff_demands,
@@ -1200,6 +1200,7 @@ fn run(cli: Cli) -> Outcome<()> {
             } else {
                 None
             };
+            let mut prepared_dependencies = Vec::new();
             if !*no_deps && !*side_by_side {
                 let resolution = if let Some(reg) = cli.registry.as_deref() {
                     let client = RegistryClient::open(reg)?;
@@ -1303,35 +1304,7 @@ fn run(cli: Cli) -> Outcome<()> {
                             cli.json,
                         )?;
                         let compiled = input.prepare(dep_staging.path(), &prep_opts)?;
-                        if !cli.dry_run {
-                            let roots = PlatformRoots::resolve_with_project(
-                                scope,
-                                target.os,
-                                &bases,
-                                &node.id,
-                                cli.root.as_deref(),
-                                project_root.as_deref(),
-                            )?;
-                            let opts = compiled.install_options_with_features(
-                                cli.force,
-                                cli.root.is_some(),
-                                cfg.features.clone(),
-                            );
-                            execute_compiled_install(
-                                &compiled,
-                                dep_staging.path(),
-                                &roots,
-                                &mut store,
-                                &opts,
-                            )?;
-                            record_install_dependencies(
-                                &mut store,
-                                &manifest,
-                                scope,
-                                &target,
-                                was_explicit,
-                            )?;
-                        }
+                        prepared_dependencies.push((dep_staging, compiled, was_explicit));
                     }
                 }
             }
@@ -1380,6 +1353,31 @@ fn run(cli: Cli) -> Outcome<()> {
                 return Ok(());
             }
 
+            for (dep_staging, dep_compiled, was_explicit) in prepared_dependencies {
+                let roots = PlatformRoots::resolve_with_project(
+                    scope,
+                    target.os,
+                    &bases,
+                    &dep_compiled.plan.package_id,
+                    cli.root.as_deref(),
+                    project_root.as_deref(),
+                )?;
+                let opts = dep_compiled.install_options_with_features(
+                    cli.force,
+                    cli.root.is_some(),
+                    cfg.features.clone(),
+                );
+                let deps = install_dependencies(&store, &dep_compiled.manifest, scope, &target)?;
+                execute_compiled_install_with_metadata(
+                    &dep_compiled,
+                    dep_staging.path(),
+                    &roots,
+                    &mut store,
+                    &opts,
+                    &deps,
+                    was_explicit,
+                )?;
+            }
             if *side_by_side {
                 let sbs = commit_compiled_side_by_side_with_project(
                     compiled,
@@ -1420,14 +1418,16 @@ fn run(cli: Cli) -> Outcome<()> {
                     cli.root.is_some(),
                     cfg.features.clone(),
                 );
-                let report = execute_compiled_install(
+                let deps = install_dependencies(&store, &compiled.manifest, scope, &target)?;
+                let report = execute_compiled_install_with_metadata(
                     &compiled,
                     staging.path(),
                     &roots,
                     &mut store,
                     &install_opts,
+                    &deps,
+                    true,
                 )?;
-                record_install_dependencies(&mut store, &compiled.manifest, scope, &target, true)?;
                 if cli.json {
                     println!(
                         "{}",
@@ -1652,6 +1652,7 @@ fn run(cli: Cli) -> Outcome<()> {
                             &target,
                             project_root.as_deref(),
                             &package,
+                            &store,
                             &cfg,
                             *deny_scripts,
                             accept_script_modules,
@@ -1721,6 +1722,7 @@ fn run(cli: Cli) -> Outcome<()> {
                         &target,
                         project_root.as_deref(),
                         id,
+                        &store,
                         &cfg,
                         *deny_scripts,
                         accept_script_modules,
@@ -2524,32 +2526,21 @@ fn evaluate_and_confirm_demands(
 }
 
 fn installed_manifest(
-    client: &RegistryClient,
     store: &StateStore,
     id: &PackageId,
     version: &str,
     scope: InstallScope,
-) -> Outcome<VaelManifest> {
-    let text = if let Some(script) = store.get_uninstall_script(id, scope)? {
-        script.manifest_toml
-    } else {
-        client
-            .show(id)?
-            .versions
-            .into_iter()
-            .find(|v| v.version == version)
-            .ok_or_else(|| {
-                CoreError::Registry(format!("installed manifest unavailable for {id} {version}"))
-            })?
-            .manifest_toml
+) -> Outcome<Option<VaelManifest>> {
+    let Some(text) = store.get_installed_manifest(id, scope)? else {
+        return Ok(None);
     };
-    let manifest = VaelManifest::parse(&text, ManifestFormat::Toml)?;
+    let manifest = VaelManifest::parse(&text.manifest_toml, ManifestFormat::Toml)?;
     if manifest.package.id != *id || manifest.package.version != version {
         return Err(CoreError::Registry(format!(
             "installed manifest identity mismatch for {id} {version}"
         )));
     }
-    Ok(manifest)
+    Ok(Some(manifest))
 }
 
 fn demand_changes(diff: &vaelget_manifest::DemandsDiff) -> Vec<String> {
@@ -2603,8 +2594,21 @@ fn handle_outdated(
         else {
             continue;
         };
-        let old = installed_manifest(&client, &store, &id, &pkg.version, scope)?;
         let new = VaelManifest::parse(&candidate.manifest_toml, ManifestFormat::Toml)?;
+        let old = match installed_manifest(&store, &id, &pkg.version, scope)? {
+            Some(old) => old,
+            None if cli.yes => {
+                eprintln!(
+                    "warning: no persisted baseline exists for {id}; demands cannot be compared"
+                );
+                new.clone()
+            }
+            None => {
+                return Err(CoreError::Installer(format!(
+                    "no persisted baseline exists for {id}; pass --yes to proceed"
+                )));
+            }
+        };
         if new.package.id != id || new.package.version != candidate.version {
             return Err(CoreError::Registry(format!(
                 "candidate manifest identity mismatch for {id}"
@@ -2699,12 +2703,42 @@ fn handle_upgrade(
         else {
             continue;
         };
-        let old = installed_manifest(&client, &store, &id, &pkg.version, scope)?;
         let expected = VaelManifest::parse(&candidate.manifest_toml, ManifestFormat::Toml)?;
         if expected.package.id != id || expected.package.version != candidate.version {
             return Err(CoreError::Registry(format!(
                 "candidate manifest identity mismatch for {id}"
             )));
+        }
+        let old = match installed_manifest(&store, &id, &pkg.version, scope)? {
+            Some(old) => old,
+            None if cli.yes => {
+                eprintln!(
+                    "warning: no persisted baseline exists for {id}; demands cannot be compared"
+                );
+                expected.clone()
+            }
+            None => {
+                return Err(CoreError::Installer(format!(
+                    "no persisted baseline exists for {id}; pass --yes to proceed"
+                )));
+            }
+        };
+        let candidate_version = semver::Version::parse(&candidate.version)
+            .map_err(|e| CoreError::Registry(e.to_string()))?;
+        for dependent in store.get_dependents(&id, scope)? {
+            for dep in store.get_dependencies(&dependent, scope)? {
+                if dep.dep_id == id.as_str() {
+                    let requirement = dep.version_req.as_deref().unwrap_or("*");
+                    let req = semver::VersionReq::parse(requirement)
+                        .map_err(|e| CoreError::Registry(e.to_string()))?;
+                    if !req.matches(&candidate_version) {
+                        return Err(CoreError::Installer(format!(
+                            "cannot upgrade {id} to {}: dependent {dependent} requires {requirement}",
+                            candidate.version
+                        )));
+                    }
+                }
+            }
         }
         let staging = staging_dir(scope, project, cli.root.as_deref(), target.os)?;
         let artifact = client.resolve(&id, Some(&format!("={}", candidate.version)), target)?;
@@ -2864,14 +2898,16 @@ fn handle_upgrade(
                         cli.root.is_some(),
                         cfg.features.clone(),
                     );
-                    execute_compiled_install(
+                    let deps = install_dependencies(&store, &dep, scope, target)?;
+                    execute_compiled_install_with_metadata(
                         &dep_compiled,
                         dep_staging.path(),
                         &roots,
                         &mut store,
                         &install_opts,
+                        &deps,
+                        false,
                     )?;
-                    record_install_dependencies(&mut store, &dep, scope, target, false)?;
                 }
             }
         }
@@ -2890,8 +2926,16 @@ fn handle_upgrade(
                 cli.root.is_some(),
                 cfg.features.clone(),
             );
-            upgrade_package(&compiled, staging.path(), &roots, &mut store, &install_opts)?;
-            record_install_dependencies(&mut store, &manifest, scope, target, explicit)?;
+            let deps = install_dependencies(&store, &manifest, scope, target)?;
+            upgrade_package_with_metadata(
+                &compiled,
+                staging.path(),
+                &roots,
+                &mut store,
+                &install_opts,
+                &deps,
+                explicit,
+            )?;
         }
         results.push(serde_json::json!({"id": id.as_str(), "installed_version": pkg.version, "available_version": candidate.version, "new_demands": changes}));
     }
@@ -2925,17 +2969,22 @@ enum PreparedInput {
     },
 }
 
-fn record_install_dependencies(
-    store: &mut StateStore,
+fn install_dependencies(
+    store: &StateStore,
     manifest: &VaelManifest,
     scope: InstallScope,
     target: &TargetTriple,
-    explicit: bool,
-) -> Outcome<()> {
+) -> Outcome<Vec<InstalledDependency>> {
     let id = &manifest.package.id;
+    let installed: BTreeSet<_> = store
+        .list_installed_packages(Some(scope))?
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
     let deps: Vec<_> = manifest
         .active_dependencies(target)
         .into_iter()
+        .filter(|dep| !dep.optional || installed.contains(dep.id.as_str()))
         .map(|dep| InstalledDependency {
             package_id: id.to_string(),
             scope,
@@ -2944,8 +2993,7 @@ fn record_install_dependencies(
             optional: dep.optional,
         })
         .collect();
-    store.record_dependencies(id, scope, &deps)?;
-    store.set_package_explicit(id, scope, explicit)
+    Ok(deps)
 }
 
 impl PreparedInput {
@@ -4333,20 +4381,29 @@ fn uninstall_options(
     target: &TargetTriple,
     project: Option<&Path>,
     id: &PackageId,
+    store: &StateStore,
     cfg: &VaelgetConfig,
     deny_scripts: bool,
     accepted: &[String],
 ) -> Outcome<UninstallOptions> {
-    let mut modules: BTreeSet<String> = cfg
-        .demands
-        .auto_accept_script_modules
-        .iter()
-        .cloned()
-        .collect();
-    for module in accepted {
-        validate_script_module(module)?;
-        modules.insert(module.clone());
-    }
+    let modules = if let Some(script) = store.get_uninstall_script(id, scope)? {
+        let manifest = VaelManifest::parse(&script.manifest_toml, ManifestFormat::Toml)?;
+        evaluate_and_confirm_demands(
+            &manifest,
+            scope,
+            target,
+            cli.root.is_some(),
+            cli.dry_run,
+            cli.yes,
+            accepted,
+            false,
+            &cfg.demands,
+            &cfg.features,
+            cli.json,
+        )?
+    } else {
+        BTreeSet::new()
+    };
     Ok(UninstallOptions {
         roots: Some(PlatformRoots::resolve_with_project(
             scope,
