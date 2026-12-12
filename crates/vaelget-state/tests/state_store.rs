@@ -3,9 +3,87 @@
 use tempfile::tempdir;
 use vaelget_core::{InstallJournal, InstallScope, PackageId, PackageIdentity, ProviderId};
 use vaelget_state::{
-    InstalledArtifact, InstalledDependency, InstalledPackage, InstalledVersion, Source, StateStore,
-    StoredUninstallScript,
+    InstallBundleCommit, InstalledArtifact, InstalledDependency, InstalledPackage,
+    InstalledVersion, Source, StateStore, StoredUninstallScript,
 };
+
+#[test]
+fn bundle_is_atomic_and_manifest_is_removed() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("bundle.sqlite");
+    let mut store = StateStore::open(&db).unwrap();
+    let id = PackageId::new("app").unwrap();
+    let scope = InstallScope::User;
+    let mut bundle = InstallBundleCommit {
+        package: InstalledPackage {
+            id: "app".into(),
+            scope,
+            version: "1".into(),
+            kind: "package".into(),
+            source: "local".into(),
+            manifest_sha256: "archive".into(),
+            installed_at: "1".into(),
+        },
+        artifacts: vec![InstalledArtifact {
+            seq: 1,
+            kind: "file".into(),
+            path: "old".into(),
+            sha256: None,
+            metadata_json: "{}".into(),
+        }],
+        manifest_toml: Some("old manifest".into()),
+        dependencies: vec![InstalledDependency {
+            package_id: "app".into(),
+            scope,
+            dep_id: "dep".into(),
+            version_req: None,
+            optional: false,
+        }],
+        explicit: false,
+        uninstall_script: Some(StoredUninstallScript {
+            package_id: "app".into(),
+            scope,
+            script_rel_path: "uninstall.js".into(),
+            script_sha256: "old".into(),
+            script_bytes: vec![1],
+            helper_files_json: "{}".into(),
+            manifest_toml: "old manifest".into(),
+        }),
+    };
+    store.record_install_bundle(&bundle).unwrap();
+    let manifest = store.get_installed_manifest(&id, scope).unwrap().unwrap();
+    assert_eq!(manifest.manifest_toml, "old manifest");
+    assert_eq!(
+        manifest.manifest_sha256,
+        vaelget_core::sha256_hex(b"old manifest")
+    );
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("CREATE TRIGGER deny_bundle BEFORE INSERT ON package_uninstall_scripts BEGIN SELECT RAISE(ABORT, 'denied'); END;").unwrap();
+    let old = bundle.clone();
+    bundle.package.version = "2".into();
+    bundle.artifacts[0].path = "new".into();
+    bundle.manifest_toml = Some("new manifest".into());
+    bundle.dependencies[0].dep_id = "new-dep".into();
+    bundle.explicit = true;
+    assert!(store.record_install_bundle(&bundle).is_err());
+    assert_eq!(store.get_installed(&id, scope).unwrap(), Some(old.package));
+    assert_eq!(store.get_artifacts(&id, scope).unwrap(), old.artifacts);
+    assert_eq!(
+        store.get_installed_manifest(&id, scope).unwrap(),
+        Some(manifest)
+    );
+    assert_eq!(
+        store.get_dependencies(&id, scope).unwrap(),
+        old.dependencies
+    );
+    assert!(!store.is_package_explicit(&id, scope).unwrap());
+    assert_eq!(
+        store.get_uninstall_script(&id, scope).unwrap(),
+        old.uninstall_script
+    );
+    store.remove_installed(&id, scope).unwrap();
+    assert!(store.get_installed_manifest(&id, scope).unwrap().is_none());
+}
 
 #[test]
 fn v4_migrations_and_future_schema() {
@@ -15,7 +93,7 @@ fn v4_migrations_and_future_schema() {
         drop(StateStore::open(&db).unwrap());
         let conn = rusqlite::Connection::open(&db).unwrap();
         if version < 4 {
-            conn.execute_batch("DROP INDEX idx_package_dependencies_dep; DROP TABLE package_dependencies; DROP TABLE package_install_flags; DROP TABLE package_uninstall_scripts; DELETE FROM schema_migrations;").unwrap();
+            conn.execute_batch("DROP INDEX idx_package_dependencies_dep; DROP TABLE package_dependencies; DROP TABLE package_install_flags; DROP TABLE package_uninstall_scripts; DROP TABLE package_manifests; DELETE FROM schema_migrations;").unwrap();
             if version == 2 {
                 conn.execute_batch("DROP INDEX idx_versioned_artifacts_pkg; DROP TABLE versioned_artifacts; DROP TABLE installed_versions;").unwrap();
             }
@@ -37,6 +115,12 @@ fn v4_migrations_and_future_schema() {
         } else {
             drop(StateStore::open(&db).unwrap());
             let conn = rusqlite::Connection::open(&db).unwrap();
+            assert_eq!(
+                conn.query_row("SELECT COUNT(*) FROM package_manifests", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
             assert_eq!(
                 conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r
                     .get::<_, i64>(0))
@@ -311,6 +395,13 @@ fn migrates_v1_database_to_v4_without_losing_data() {
     drop(store);
 
     let connection = rusqlite::Connection::open(&db).unwrap();
+    assert_eq!(
+        connection
+            .query_row("SELECT COUNT(*) FROM package_manifests", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
     assert_eq!(
         connection
             .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r

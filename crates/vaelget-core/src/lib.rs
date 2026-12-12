@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 
 pub use checksum::{Checksum, Sha256Hasher, blake3_hex, sha256_hex};
 pub use journal::{
-    InstallJournal, InstalledArtifact, InstalledDependency, InstalledPackage, InstalledVersion,
-    MemoryJournal, StoredUninstallScript, now_epoch_string,
+    InstallBundleCommit, InstallJournal, InstalledArtifact, InstalledDependency, InstalledPackage,
+    InstalledVersion, MemoryJournal, StoredManifest, StoredUninstallScript, now_epoch_string,
+    uninstall_bundle_sha256,
 };
 pub use path_safety::{
     is_dangerous_file_extension, is_reserved_system_binary, validate_env_key, validate_exec_ref,
