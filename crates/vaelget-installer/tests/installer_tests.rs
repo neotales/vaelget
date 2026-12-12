@@ -27,6 +27,167 @@ use vaelget_manifest::{
 use vaelget_state::StateStore;
 
 #[test]
+fn upgrade_cleans_stale_and_rolls_back_failure() {
+    use vaelget_installer::{prepare_binary, upgrade_package};
+    let tmp = tempdir().unwrap();
+    let id = PackageId::new("upgrade-test").unwrap();
+    let roots = PlatformRoots::resolve(
+        InstallScope::User,
+        TargetOs::Linux,
+        &PlatformEnvBases::default(),
+        &id,
+        Some(&tmp.path().join("root")),
+    )
+    .unwrap();
+    let source = tmp.path().join("tool");
+    let staging = tmp.path().join("staging");
+    fs::write(&source, b"v1").unwrap();
+    let options = PrepareOptions::default();
+    let mut old = prepare_binary(
+        &BinaryInstall {
+            path: &source,
+            id: id.clone(),
+            version: "1.0.0",
+            bin_name: Some("tool"),
+        },
+        &staging,
+        &options,
+    )
+    .unwrap();
+    old.plan.actions.push(InstallAction::WriteFile {
+        root: SafeRoot::Bin,
+        dest: "stale".into(),
+        content: "old".into(),
+        executable: false,
+        overwrite: false,
+    });
+    let mut store = MemoryJournal::new();
+    execute_plan(
+        &old.plan,
+        &staging,
+        &roots,
+        &mut store,
+        &old.install_options(false, true),
+    )
+    .unwrap();
+    fs::write(&source, b"v2").unwrap();
+    let mut new = prepare_binary(
+        &BinaryInstall {
+            path: &source,
+            id: id.clone(),
+            version: "2.0.0",
+            bin_name: Some("tool"),
+        },
+        &staging,
+        &options,
+    )
+    .unwrap();
+    new.plan.actions.push(InstallAction::InstallBin {
+        src: "missing".into(),
+        name: Some("missing".into()),
+    });
+    assert!(
+        upgrade_package(
+            &new,
+            &staging,
+            &roots,
+            &mut store,
+            &new.install_options(false, true)
+        )
+        .is_err()
+    );
+    assert_eq!(
+        fs::read(roots.get(SafeRoot::Bin).join("tool")).unwrap(),
+        b"v1"
+    );
+    assert!(
+        verify_package(&id, InstallScope::User, &store)
+            .unwrap()
+            .is_ok()
+    );
+    new.plan.actions.pop();
+    let report = upgrade_package(
+        &new,
+        &staging,
+        &roots,
+        &mut store,
+        &new.install_options(false, true),
+    )
+    .unwrap();
+    assert!(report.removed_stale_artifacts > 0);
+    assert!(!roots.get(SafeRoot::Bin).join("stale").exists());
+    assert_eq!(
+        fs::read(roots.get(SafeRoot::Bin).join("tool")).unwrap(),
+        b"v2"
+    );
+    assert!(
+        verify_package(&id, InstallScope::User, &store)
+            .unwrap()
+            .is_ok()
+    );
+}
+
+#[cfg(feature = "script")]
+#[test]
+fn uninstall_script_checks_integrity_and_policy() {
+    use vaelget_core::CoreError;
+    use vaelget_installer::{UninstallOptions, uninstall_package_with_options};
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("pkg");
+    fs::create_dir_all(dir.join("scripts")).unwrap();
+    fs::write(
+        dir.join("scripts/remove.js"),
+        "export function uninstall(vg) {}",
+    )
+    .unwrap();
+    fs::write(dir.join("vpkg.toml"), "[package]\nid = \"script-test\"\nversion = \"1.0.0\"\n[install]\nuninstall_script = \"scripts/remove.js\"\n").unwrap();
+    let id = PackageId::new("script-test").unwrap();
+    let roots = PlatformRoots::resolve(
+        InstallScope::User,
+        TargetOs::current(),
+        &PlatformEnvBases::default(),
+        &id,
+        Some(&tmp.path().join("root")),
+    )
+    .unwrap();
+    let mut store = MemoryJournal::new();
+    install_package(
+        PackageSource::ManifestFile(&dir.join("vpkg.toml")),
+        &roots,
+        &mut store,
+        &PrepareOptions::default(),
+        false,
+        true,
+    )
+    .unwrap();
+    let mut rec = store
+        .get_uninstall_script(&id, InstallScope::User)
+        .unwrap()
+        .unwrap();
+    assert!(
+        uninstall_package_with_options(
+            &id,
+            InstallScope::User,
+            &mut store,
+            &UninstallOptions {
+                deny_scripts: true,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    rec.script_bytes.push(b' ');
+    store.record_uninstall_script(&rec).unwrap();
+    assert!(matches!(
+        uninstall_package(&id, InstallScope::User, &mut store),
+        Err(CoreError::ChecksumMismatch { .. })
+    ));
+    rec.script_bytes.pop();
+    store.record_uninstall_script(&rec).unwrap();
+    uninstall_package(&id, InstallScope::User, &mut store).unwrap();
+}
+
+#[test]
 fn project_scope_install_side_by_side_and_strip_dir_from_path() {
     use vaelget_installer::{
         activate_version_with_project, install_binary_side_by_side_with_project,
