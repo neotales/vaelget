@@ -104,6 +104,208 @@ impl DependencyFixture {
     }
 }
 
+fn dsc_json(output: std::process::Output, code: i32) -> serde_json::Value {
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn dsc_profile(f: &DependencyFixture, text: &str) -> PathBuf {
+    let path = f.tmp.path().join("machine.toml");
+    fs::write(&path, text).unwrap();
+    path
+}
+
+const REBOOT_PROFILE: &str = r#"
+[machine]
+id = "reboot-test"
+[[packages]]
+id = "post-reboot-app"
+depends_on = ["driver-pkg"]
+[[packages]]
+id = "driver-pkg"
+reboot = "required"
+"#;
+
+#[test]
+fn dsc_diff_converges_and_upgrades_latest() {
+    let f = DependencyFixture::new();
+    for id in ["base", "app", "bloat"] {
+        f.publish(id, "1.0.0", &[], "");
+    }
+    f.ok(&["-y", "install", "bloat"]);
+    let profile = dsc_profile(
+        &f,
+        r#"
+[machine]
+id = "workstation"
+[[packages]]
+id = "app"
+ensure = "latest"
+depends_on = ["base"]
+[[packages]]
+id = "base"
+ensure = "present"
+[[packages]]
+id = "bloat"
+ensure = "absent"
+[[packages]]
+id = "other-os"
+os = ["windows"]
+"#,
+    );
+    let p = profile.to_str().unwrap();
+    let plan = dsc_json(f.run(&["--os", "linux", "--json", "apply", p, "--diff"]), 0);
+    let steps = plan["steps"].as_array().unwrap();
+    let step = |id: &str| steps.iter().find(|s| s["id"] == id).unwrap();
+    assert_eq!(step("base")["action"], "install");
+    assert_eq!(step("app")["action"], "install");
+    assert_eq!(step("bloat")["action"], "remove");
+    assert_eq!(step("other-os")["action"], "skip_os_mismatch");
+    assert!(step("base")["seq"].as_u64() < step("app")["seq"].as_u64());
+    assert!(!f.root.join("user/bin/base").exists());
+    assert!(f.root.join("user/bin/bloat").exists());
+    let result = dsc_json(f.run(&["--os", "linux", "--json", "apply", p, "--yes"]), 0);
+    assert_eq!(result["applied"], 3);
+    assert!(f.root.join("user/bin/base").is_file());
+    assert!(f.root.join("user/bin/app").is_file());
+    assert!(!f.root.join("user/bin/bloat").exists());
+    assert!(!f.root.join("user/bin/other-os").exists());
+    let again = dsc_json(f.run(&["--os", "linux", "--json", "apply", p, "--yes"]), 0);
+    assert_eq!(again["applied"], 0);
+    f.publish("app", "1.1.0", &[], "");
+    let upgrade = dsc_json(f.run(&["--os", "linux", "--json", "apply", p, "--yes"]), 0);
+    assert_eq!(upgrade["applied"], 1);
+    assert_eq!(
+        fs::read_to_string(f.root.join("user/bin/app")).unwrap(),
+        "app-1.1.0"
+    );
+    f.ok(&["verify", "app"]);
+}
+
+#[test]
+fn dsc_reboot_checkpoint_status_resume_and_changed_profile() {
+    let f = DependencyFixture::new();
+    for id in ["driver-pkg", "post-reboot-app"] {
+        f.publish(id, "1.0.0", &[], "");
+    }
+    let profile = dsc_profile(&f, REBOOT_PROFILE);
+    let p = profile.to_str().unwrap();
+    let result = dsc_json(
+        f.run(&[
+            "--json",
+            "apply",
+            p,
+            "--reboot-policy",
+            "defer",
+            "--resume-on-boot",
+            "--yes",
+        ]),
+        3,
+    );
+    assert_eq!(result["status"], "reboot_required");
+    assert_eq!(result["remaining_steps"], 1);
+    let id = result["run_id"].as_str().unwrap();
+    assert!(!id.is_empty());
+    assert!(f.root.join("user/bin/driver-pkg").is_file());
+    assert!(!f.root.join("user/bin/post-reboot-app").exists());
+    let status = dsc_json(f.run(&["--json", "apply", "--status", id]), 0);
+    assert_eq!(status["status"], "awaiting_reboot");
+    assert_eq!(status["steps"][0]["status"], "completed");
+    assert_eq!(status["steps"][1]["status"], "pending");
+    fs::write(
+        &profile,
+        REBOOT_PROFILE.replace("reboot-test", "changed-test"),
+    )
+    .unwrap();
+    assert!(
+        !f.run(&["--json", "apply", "--resume", id, "--yes"])
+            .status
+            .success()
+    );
+    assert!(!f.root.join("user/bin/post-reboot-app").exists());
+    fs::write(&profile, REBOOT_PROFILE).unwrap();
+    let resumed = dsc_json(f.run(&["--json", "apply", "--resume", id, "--yes"]), 0);
+    assert_eq!(resumed["status"], "converged");
+    assert!(f.root.join("user/bin/post-reboot-app").is_file());
+    f.ok(&["verify", "post-reboot-app"]);
+    let status = dsc_json(f.run(&["--json", "apply", "--status", id]), 0);
+    assert_eq!(status["status"], "completed");
+}
+
+#[test]
+fn dsc_reboot_policy_never_continues() {
+    let f = DependencyFixture::new();
+    for id in ["driver-pkg", "post-reboot-app"] {
+        f.publish(id, "1.0.0", &[], "");
+    }
+    let profile = dsc_profile(&f, REBOOT_PROFILE);
+    let result = dsc_json(
+        f.run(&[
+            "--json",
+            "apply",
+            profile.to_str().unwrap(),
+            "--reboot-policy",
+            "never",
+            "--yes",
+        ]),
+        0,
+    );
+    assert_eq!(result["status"], "converged");
+    assert_eq!(result["reboot_recommended"], true);
+    for id in ["driver-pkg", "post-reboot-app"] {
+        assert!(f.root.join("user/bin").join(id).is_file());
+    }
+}
+
+#[test]
+fn dsc_typescript_examples_and_variable_apply() {
+    let f = DependencyFixture::new();
+    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/machine-dsc");
+    for name in ["machine.ts", "machine.toml"] {
+        f.ok(&["validate", examples.join(name).to_str().unwrap()]);
+    }
+    let rendered = f.ok(&[
+        "render",
+        examples.join("machine.ts").to_str().unwrap(),
+        "--format",
+        "toml",
+    ]);
+    vaelget_manifest::MachineProfile::parse(&rendered, vaelget_manifest::ManifestFormat::Toml)
+        .unwrap();
+    f.publish("selected", "1.0.0", &[], "");
+    let script = f.tmp.path().join("machine.ts");
+    fs::write(
+        &script,
+        r#"
+export default defineMachineConfig(ctx => ({
+  machine: { id: "variable-test" },
+  packages: ctx.vars.profile === "dev" ? [{ id: "selected" }] : []
+}));
+"#,
+    )
+    .unwrap();
+    let result = dsc_json(
+        f.run(&[
+            "--json",
+            "apply",
+            script.to_str().unwrap(),
+            "--var",
+            "profile=dev",
+            "--yes",
+        ]),
+        0,
+    );
+    assert_eq!(result["status"], "converged");
+    assert_eq!(result["applied"], 1);
+    assert!(f.root.join("user/bin/selected").is_file());
+}
+
 #[test]
 fn upgrade_rejects_incompatible_dependent() {
     let f = DependencyFixture::new();

@@ -22,6 +22,7 @@ vaelget-config = { path = "../vaelget-config" }
 vaelget-core = { path = "../vaelget-core" }
 vaelget-installer = { path = "../vaelget-installer" }
 vaelget-manifest = { path = "../vaelget-manifest" }
+vaelget-ospm = { path = "../vaelget-ospm" }
 vaelget-registry = { path = "../vaelget-registry" }
 vaelget-script = { path = "../vaelget-script" }
 vaelget-state = { path = "../vaelget-state" }

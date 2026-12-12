@@ -3758,6 +3758,7 @@ dependencies = [
  "vaelget-core",
  "vaelget-installer",
  "vaelget-manifest",
+ "vaelget-ospm",
  "vaelget-registry",
  "vaelget-script",
  "vaelget-state",
