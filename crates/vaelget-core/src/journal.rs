@@ -9,6 +9,45 @@ use serde::{Deserialize, Serialize};
 
 use crate::{CoreError, InstallScope, Outcome, PackageId};
 
+/// The exact installed manifest and the SHA-256 of its UTF-8 bytes.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StoredManifest {
+    /// Owning package identifier.
+    pub package_id: String,
+    /// Installation scope.
+    pub scope: InstallScope,
+    /// Exact manifest text.
+    pub manifest_toml: String,
+    /// SHA-256 of the manifest text.
+    pub manifest_sha256: String,
+}
+
+/// Hashes the complete uninstall bundle using a versioned domain and four
+/// unsigned 64-bit big-endian length-prefixed byte strings in argument order.
+///
+/// A digest stored in the same mutable local database detects corruption, not
+/// an attacker able to modify both content and digest. Authenticity requires
+/// an independently protected, authenticated installation record.
+pub fn uninstall_bundle_sha256(
+    script_rel_path: &str,
+    script_bytes: &[u8],
+    helper_files_json: &str,
+    manifest_toml: &str,
+) -> String {
+    let mut hash = crate::Sha256Hasher::new();
+    hash.update(b"vaelget.uninstall-bundle.v1\0");
+    for bytes in [
+        script_rel_path.as_bytes(),
+        script_bytes,
+        helper_files_json.as_bytes(),
+        manifest_toml.as_bytes(),
+    ] {
+        hash.update(&(bytes.len() as u64).to_be_bytes());
+        hash.update(bytes);
+    }
+    hash.finalize_hex()
+}
+
 /// A dependency edge recorded for an installed package.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct InstalledDependency {
@@ -103,10 +142,39 @@ pub struct InstalledArtifact {
     pub metadata_json: String,
 }
 
+/// Complete replacement of one installation's journal metadata.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InstallBundleCommit {
+    /// Package record.
+    pub package: InstalledPackage,
+    /// Ordered installation artifacts.
+    pub artifacts: Vec<InstalledArtifact>,
+    /// Exact manifest, or none if unavailable.
+    pub manifest_toml: Option<String>,
+    /// Dependency edges owned by this package.
+    pub dependencies: Vec<InstalledDependency>,
+    /// Whether the installation was explicitly requested.
+    pub explicit: bool,
+    /// Uninstall script, if any.
+    pub uninstall_script: Option<StoredUninstallScript>,
+}
+
 /// Persistence contract used by `vaelget-installer` to record, verify, activate,
 /// and roll back or uninstall both singleton and side-by-side package installs
 /// without binding to SQLite.
 pub trait InstallJournal {
+    /// Returns the installed manifest, if available.
+    fn get_installed_manifest(
+        &self,
+        _id: &PackageId,
+        _scope: InstallScope,
+    ) -> Outcome<Option<StoredManifest>> {
+        Ok(None)
+    }
+    /// Atomically replaces all installation metadata, or fails if unsupported.
+    fn record_install_bundle(&mut self, _bundle: &InstallBundleCommit) -> Outcome<()> {
+        Err(CoreError::Unsupported("atomic install bundle commit"))
+    }
     /// Lists installed singleton packages.
     fn list_installed_packages(
         &self,
@@ -241,6 +309,8 @@ pub struct MemoryJournal {
     explicit: BTreeMap<(PackageId, InstallScope), bool>,
     #[serde(default)]
     uninstall_scripts: BTreeMap<(PackageId, InstallScope), StoredUninstallScript>,
+    #[serde(default)]
+    manifests: BTreeMap<(PackageId, InstallScope), StoredManifest>,
 }
 
 impl MemoryJournal {
@@ -260,6 +330,49 @@ impl MemoryJournal {
 }
 
 impl InstallJournal for MemoryJournal {
+    fn get_installed_manifest(
+        &self,
+        id: &PackageId,
+        scope: InstallScope,
+    ) -> Outcome<Option<StoredManifest>> {
+        Ok(self.manifests.get(&(id.clone(), scope)).cloned())
+    }
+    fn record_install_bundle(&mut self, bundle: &InstallBundleCommit) -> Outcome<()> {
+        let id = PackageId::new(&bundle.package.id)?;
+        let scope = bundle.package.scope;
+        if bundle
+            .uninstall_script
+            .as_ref()
+            .is_some_and(|s| s.package_id != bundle.package.id || s.scope != scope)
+        {
+            return Err(CoreError::InvalidIdentity(
+                "uninstall script owner mismatch",
+            ));
+        }
+        let mut next = self.clone();
+        next.record_install(&bundle.package, &bundle.artifacts)?;
+        next.record_dependencies(&id, scope, &bundle.dependencies)?;
+        next.set_package_explicit(&id, scope, bundle.explicit)?;
+        let key = (id.clone(), scope);
+        next.manifests.remove(&key);
+        if let Some(manifest) = &bundle.manifest_toml {
+            next.manifests.insert(
+                key,
+                StoredManifest {
+                    package_id: id.to_string(),
+                    scope,
+                    manifest_toml: manifest.clone(),
+                    manifest_sha256: crate::sha256_hex(manifest.as_bytes()),
+                },
+            );
+        }
+        next.remove_uninstall_script(&id, scope)?;
+        if let Some(script) = &bundle.uninstall_script {
+            next.record_uninstall_script(script)?;
+        }
+        *self = next;
+        Ok(())
+    }
     fn list_installed_packages(
         &self,
         scope: Option<InstallScope>,
@@ -380,6 +493,7 @@ impl InstallJournal for MemoryJournal {
         self.dependencies.remove(&(id.clone(), scope));
         self.explicit.remove(&(id.clone(), scope));
         self.uninstall_scripts.remove(&(id.clone(), scope));
+        self.manifests.remove(&(id.clone(), scope));
         Ok(())
     }
 
@@ -481,4 +595,71 @@ pub fn now_epoch_string() -> String {
         .unwrap_or_default()
         .as_secs()
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundle_digest_binds_each_field_and_boundaries() {
+        let hash = uninstall_bundle_sha256("ab", b"c", "{}", "manifest");
+        assert_ne!(hash, uninstall_bundle_sha256("a", b"bc", "{}", "manifest"));
+        assert_ne!(hash, uninstall_bundle_sha256("ab", b"d", "{}", "manifest"));
+        assert_ne!(
+            hash,
+            uninstall_bundle_sha256("ab", b"c", "{\"helper\":\"changed\"}", "manifest")
+        );
+        assert_ne!(hash, uninstall_bundle_sha256("ab", b"c", "{}", "changed"));
+    }
+
+    #[test]
+    fn memory_bundle_rollback_and_manifest_cleanup() {
+        let id = PackageId::new("app").unwrap();
+        let scope = InstallScope::User;
+        let mut journal = MemoryJournal::new();
+        let mut bundle = InstallBundleCommit {
+            package: InstalledPackage {
+                id: "app".into(),
+                scope,
+                version: "1".into(),
+                kind: "package".into(),
+                source: "local".into(),
+                manifest_sha256: "archive".into(),
+                installed_at: "1".into(),
+            },
+            artifacts: vec![],
+            manifest_toml: Some("manifest".into()),
+            dependencies: vec![],
+            explicit: false,
+            uninstall_script: None,
+        };
+        journal.record_install_bundle(&bundle).unwrap();
+        let original = journal.clone();
+        bundle.package.version = "2".into();
+        bundle.dependencies.push(InstalledDependency {
+            package_id: "other".into(),
+            scope,
+            dep_id: "dep".into(),
+            version_req: None,
+            optional: false,
+        });
+        assert!(journal.record_install_bundle(&bundle).is_err());
+        assert_eq!(journal, original);
+        assert_eq!(
+            journal
+                .get_installed_manifest(&id, scope)
+                .unwrap()
+                .unwrap()
+                .manifest_sha256,
+            crate::sha256_hex(b"manifest")
+        );
+        journal.remove_installed(&id, scope).unwrap();
+        assert!(
+            journal
+                .get_installed_manifest(&id, scope)
+                .unwrap()
+                .is_none()
+        );
+    }
 }

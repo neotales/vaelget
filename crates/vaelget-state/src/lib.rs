@@ -11,8 +11,8 @@ use vaelget_core::{
     CoreError, InstallScope, Outcome, PackageId, PackageIdentity, ProviderId, sha256_hex,
 };
 pub use vaelget_core::{
-    InstallJournal, InstalledArtifact, InstalledDependency, InstalledPackage, InstalledVersion,
-    StoredUninstallScript, now_epoch_string,
+    InstallBundleCommit, InstallJournal, InstalledArtifact, InstalledDependency, InstalledPackage,
+    InstalledVersion, StoredManifest, StoredUninstallScript, now_epoch_string,
 };
 
 const CORE_TABLE_DDL: &[(&str, &str)] = &[
@@ -54,6 +54,10 @@ const V3_VERSIONED_TABLE_DDL: &[(&str, &str)] = &[
 ];
 
 const V4_TABLE_DDL: &[(&str, &str)] = &[
+    (
+        "package_manifests",
+        "CREATE TABLE package_manifests(package_id TEXT NOT NULL,scope TEXT NOT NULL,manifest_toml TEXT NOT NULL,manifest_sha256 TEXT NOT NULL,PRIMARY KEY(package_id,scope))",
+    ),
     (
         "package_dependencies",
         "CREATE TABLE package_dependencies(package_id TEXT NOT NULL,scope TEXT NOT NULL,dep_id TEXT NOT NULL,version_req TEXT,optional INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(package_id,scope,dep_id))",
@@ -568,6 +572,7 @@ impl StateStore {
             "package_dependencies",
             "package_install_flags",
             "package_uninstall_scripts",
+            "package_manifests",
         ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE package_id=?1 AND scope=?2"),
@@ -866,6 +871,108 @@ impl StateStore {
 }
 
 impl InstallJournal for StateStore {
+    fn get_installed_manifest(
+        &self,
+        id: &PackageId,
+        scope: InstallScope,
+    ) -> Outcome<Option<StoredManifest>> {
+        self.connection.query_row(
+            "SELECT manifest_toml,manifest_sha256 FROM package_manifests WHERE package_id=?1 AND scope=?2",
+            [id.as_str(), scope.as_str()],
+            |row| Ok(StoredManifest { package_id: id.to_string(), scope, manifest_toml: row.get(0)?, manifest_sha256: row.get(1)? }),
+        ).optional().map_err(|e| store_error(e, "could not read installed manifest"))
+    }
+
+    fn record_install_bundle(&mut self, bundle: &InstallBundleCommit) -> Outcome<()> {
+        let package = &bundle.package;
+        let id = PackageId::new(&package.id)?;
+        let scope = package.scope;
+        if bundle
+            .uninstall_script
+            .as_ref()
+            .is_some_and(|s| s.package_id != package.id || s.scope != scope)
+        {
+            return Err(CoreError::InvalidIdentity(
+                "uninstall script owner mismatch",
+            ));
+        }
+        let tx = self
+            .connection
+            .transaction()
+            .map_err(|e| store_error(e, "could not begin install bundle"))?;
+        tx.execute("INSERT INTO installed_packages VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(id,scope) DO UPDATE SET version=excluded.version,kind=excluded.kind,source=excluded.source,manifest_sha256=excluded.manifest_sha256,installed_at=excluded.installed_at",
+            rusqlite::params![package.id, scope.as_str(), package.version, package.kind, package.source, package.manifest_sha256, package.installed_at])
+            .map_err(|e| store_error(e, "could not record bundle package"))?;
+        for table in [
+            "installed_artifacts",
+            "package_manifests",
+            "package_dependencies",
+            "package_install_flags",
+            "package_uninstall_scripts",
+        ] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE package_id=?1 AND scope=?2"),
+                [id.as_str(), scope.as_str()],
+            )
+            .map_err(|e| store_error(e, "could not clear bundle metadata"))?;
+        }
+        for artifact in &bundle.artifacts {
+            tx.execute("INSERT INTO installed_artifacts(package_id,scope,seq,kind,path,sha256,metadata_json) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                rusqlite::params![package.id, scope.as_str(), artifact.seq, artifact.kind, artifact.path, artifact.sha256, artifact.metadata_json])
+                .map_err(|e| store_error(e, "could not record bundle artifact"))?;
+        }
+        if let Some(manifest) = &bundle.manifest_toml {
+            tx.execute(
+                "INSERT INTO package_manifests VALUES(?1,?2,?3,?4)",
+                rusqlite::params![
+                    package.id,
+                    scope.as_str(),
+                    manifest,
+                    sha256_hex(manifest.as_bytes())
+                ],
+            )
+            .map_err(|e| store_error(e, "could not record bundle manifest"))?;
+        }
+        for dep in &bundle.dependencies {
+            if dep.package_id != package.id || dep.scope != scope {
+                return Err(CoreError::InvalidIdentity("dependency owner mismatch"));
+            }
+            PackageId::new(&dep.dep_id)?;
+            tx.execute(
+                "INSERT INTO package_dependencies VALUES(?1,?2,?3,?4,?5)",
+                rusqlite::params![
+                    package.id,
+                    scope.as_str(),
+                    dep.dep_id,
+                    dep.version_req,
+                    dep.optional
+                ],
+            )
+            .map_err(|e| store_error(e, "could not record bundle dependency"))?;
+        }
+        tx.execute(
+            "INSERT INTO package_install_flags VALUES(?1,?2,?3)",
+            rusqlite::params![package.id, scope.as_str(), bundle.explicit],
+        )
+        .map_err(|e| store_error(e, "could not record bundle flag"))?;
+        if let Some(script) = &bundle.uninstall_script {
+            tx.execute(
+                "INSERT INTO package_uninstall_scripts VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                rusqlite::params![
+                    package.id,
+                    scope.as_str(),
+                    script.script_rel_path,
+                    script.script_sha256,
+                    script.script_bytes,
+                    script.helper_files_json,
+                    script.manifest_toml
+                ],
+            )
+            .map_err(|e| store_error(e, "could not record bundle uninstall script"))?;
+        }
+        tx.commit()
+            .map_err(|e| store_error(e, "could not commit install bundle"))
+    }
     fn list_installed_packages(
         &self,
         scope: Option<InstallScope>,
