@@ -14,6 +14,186 @@ fn vget_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_vget"))
 }
 
+fn scope_fixture(dir: &std::path::Path, version: &str, install: &str, demands: &str) -> PathBuf {
+    fs::create_dir_all(dir).unwrap();
+    fs::create_dir_all(dir.join("files")).unwrap();
+    fs::write(dir.join("files/payload"), version).unwrap();
+    let manifest = dir.join("vpkg.toml");
+    fs::write(&manifest, format!(
+        "schema_version = 1\n[package]\nid = \"scope-fixture\"\nname = \"Scope fixture\"\nversion = \"{version}\"\nkind = \"package\"\n[demands]\n{demands}\n{install}\n"
+    )).unwrap();
+    let package = dir.join("fixture.vpkg");
+    let output = Command::new(vget_bin())
+        .arg("pack")
+        .arg(dir)
+        .arg("-o")
+        .arg(&package)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    package
+}
+
+fn scope_run(project: &std::path::Path, root: &std::path::Path, args: &[&str]) -> String {
+    let out = Command::new(vget_bin())
+        .arg("--project")
+        .arg(project)
+        .arg("--root")
+        .arg(root)
+        .arg("-y")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn side_by_side_versions_isolate_all_package_roots_in_project_and_user() {
+    let tmp = tempdir().unwrap();
+    let project = tmp.path().join("project");
+    let root = tmp.path().join("sandbox");
+    fs::create_dir_all(&project).unwrap();
+    let mut install = String::new();
+    for r in ["app", "data", "config", "cache"] {
+        install.push_str(&format!(
+            "[[install.files]]\nsrc = \"payload\"\nroot = \"{r}\"\ndest = \"payload\"\n"
+        ));
+    }
+    for version in ["1.0.0", "2.0.0"] {
+        let manifest = scope_fixture(&tmp.path().join(version), version, &install, "");
+        for scope in ["project", "user"] {
+            scope_run(
+                &project,
+                &root,
+                &[
+                    "--scope",
+                    scope,
+                    "install",
+                    "--side-by-side",
+                    manifest.to_str().unwrap(),
+                ],
+            );
+        }
+    }
+    for scope in ["project", "user"] {
+        for version in ["1.0.0", "2.0.0"] {
+            for r in ["app", "data", "config", "cache"] {
+                let file = root
+                    .join(scope)
+                    .join("installs/scope-fixture")
+                    .join(version)
+                    .join(r)
+                    .join("payload");
+                assert_eq!(fs::read_to_string(file).unwrap(), version);
+            }
+        }
+    }
+}
+
+#[test]
+fn project_staging_and_demanded_tmp_do_not_use_host_tmp() {
+    let tmp = tempdir().unwrap();
+    let project = tmp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let manifest = scope_fixture(
+        &tmp.path().join("package"),
+        "1.0.0",
+        "[[install.files]]\nsrc = \"payload\"\nroot = \"tmp\"\ndest = \"payload\"",
+        "tmp = true",
+    );
+    for command in ["plan", "install"] {
+        let out = Command::new(vget_bin())
+            .arg("--project")
+            .arg(&project)
+            .arg("-y")
+            .arg(command)
+            .arg(&manifest)
+            .env("TMPDIR", tmp.path().join("does-not-exist"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let tmp_root = project.join(".vael/vget/tmp");
+    assert!(tmp_root.join("scope-fixture").is_dir());
+    assert_eq!(
+        fs::read_dir(tmp_root.join("scope-fixture"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert!(!tmp.path().join("does-not-exist").exists());
+}
+
+#[test]
+fn managed_env_actions_are_rendered_for_all_shells() {
+    let tmp = tempdir().unwrap();
+    let project = tmp.path().join("project");
+    let root = tmp.path().join("sandbox");
+    fs::create_dir_all(&project).unwrap();
+    let manifest = scope_fixture(
+        &tmp.path().join("package"),
+        "1.0.0",
+        "[[install.env]]\nkey = \"SCOPES_TEST\"\nvalue = \"hello world\"\n[[install.add_to_path]]\nroot = \"data\"\npath = \"tools\"",
+        "env = true",
+    );
+    scope_run(&project, &root, &["install", manifest.to_str().unwrap()]);
+    let path = root.join("project/data/scope-fixture/tools");
+    for shell in ["bash", "zsh", "fish", "powershell", "nushell"] {
+        let output = scope_run(&project, &root, &["env", "--shell", shell]);
+        assert!(output.contains("SCOPES_TEST"), "{shell}: {output}");
+        assert!(output.contains("hello world"), "{shell}: {output}");
+        assert!(output.contains(path.to_str().unwrap()), "{shell}: {output}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sandbox_project_which_and_exec_prefer_project_binary() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempdir().unwrap();
+    let project = tmp.path().join("project");
+    let root = tmp.path().join("sandbox");
+    fs::create_dir_all(&project).unwrap();
+    for (scope, output) in [("project", "project"), ("user", "user")] {
+        let bin = root.join(scope).join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let executable = bin.join("choice");
+        fs::write(&executable, format!("#!/bin/sh\necho {output}\n")).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let output = Command::new(vget_bin())
+            .arg("--project")
+            .arg(&project)
+            .arg("--root")
+            .arg(&root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(run(&["which", "choice"]).contains("project/bin/choice"));
+    assert_eq!(run(&["exec", "--", "choice"]).trim(), "project");
+}
+
 #[cfg(unix)]
 #[test]
 fn project_scope_install_which_exec_env_side_by_side_and_confinement() {

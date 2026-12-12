@@ -284,7 +284,14 @@ where
 
     // Create an ephemeral `0o700` TempDir for `SafeRoot::Tmp` if needed (RAII cleans it on return).
     let tmp_holder: Option<TempDir> = if opts.demands.tmp {
-        let td = tempfile::Builder::new().prefix("vaelget-tmp-").tempdir()?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("vaelget-tmp-");
+        let td = if opts.scope == InstallScope::Project {
+            fs::create_dir_all(roots.get(SafeRoot::Tmp))?;
+            builder.tempdir_in(roots.get(SafeRoot::Tmp))?
+        } else {
+            builder.tempdir()?
+        };
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -342,6 +349,7 @@ fn apply_actions(
 ) -> Outcome<()> {
     let mut extract_budget = ExtractionBudget::default();
     let mut env_lines: Vec<String> = Vec::new();
+    let mut env_metadata = Vec::new();
 
     for action in &plan.actions {
         match action {
@@ -1179,6 +1187,7 @@ fn apply_actions(
             }
             InstallAction::SetEnv { key, value } => {
                 validate_env_key(key)?;
+                env_metadata.push(serde_json::json!({"key": key, "value": value}));
                 if opts.target_os == TargetOs::Windows {
                     env_lines.push(format!("$env:{key} = '{}'", escape_ps_single(value)));
                 } else {
@@ -1196,6 +1205,7 @@ fn apply_actions(
                         "PATH entry contains control characters".to_owned(),
                     ));
                 }
+                env_metadata.push(serde_json::json!({"path": raw_dir}));
                 if opts.target_os == TargetOs::Windows {
                     env_lines.push(format!(
                         "$env:PATH = '{};' + $env:PATH",
@@ -1237,6 +1247,16 @@ fn apply_actions(
         let (sha, backup) =
             atomic_write_bytes(&env_path, body.as_bytes(), false, opts.force_overwrite)?;
         journal.record_file("env", env_path, sha, "{}", backup);
+        let metadata_path = resolve_contained_file(
+            roots.get(SafeRoot::Env),
+            Path::new(&format!("vaelget-{}.json", plan.package_id.as_str())),
+            &mut journal.created_dirs,
+        )?;
+        let metadata =
+            serde_json::to_vec(&env_metadata).map_err(|e| CoreError::Installer(e.to_string()))?;
+        let (sha, backup) =
+            atomic_write_bytes(&metadata_path, &metadata, false, opts.force_overwrite)?;
+        journal.record_file("env", metadata_path, sha, "{}", backup);
     }
 
     Ok(())

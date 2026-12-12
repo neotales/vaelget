@@ -170,10 +170,20 @@ pub fn commit_compiled_side_by_side_with_project<J: InstallJournal>(
     let version_dir =
         PlatformRoots::installs_root_with_project(scope, os, bases, sandbox_root, project_root)?
             .join(id.as_str())
-            .join(version);
+            .join(validate_filename(version)?);
     let versioned_roots =
         PlatformRoots::resolve_with_project(scope, os, bases, id, sandbox_root, project_root)?;
-    let versioned_roots = versioned_roots.with_override(SafeRoot::Bin, version_dir.join("bin"));
+    let versioned_roots = [
+        (SafeRoot::Bin, "bin"),
+        (SafeRoot::App, "app"),
+        (SafeRoot::Data, "data"),
+        (SafeRoot::Config, "config"),
+        (SafeRoot::Cache, "cache"),
+    ]
+    .into_iter()
+    .fold(versioned_roots, |roots, (root, dir)| {
+        roots.with_override(root, version_dir.join(dir))
+    });
 
     let install_opts = compiled.install_options(force_overwrite, sandbox_root.is_some());
     let plan = compiled.plan.clone();
