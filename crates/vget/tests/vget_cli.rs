@@ -159,6 +159,61 @@ fn managed_env_actions_are_rendered_for_all_shells() {
     }
 }
 
+#[test]
+fn legacy_env_fragments_without_metadata_are_loaded_safely() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let env_dir = root.join("user/env.d");
+    fs::create_dir_all(&env_dir).unwrap();
+    fs::write(
+        env_dir.join("vaelget-legacy.sh"),
+        "export PATH='/legacy/bin':\"$PATH\"\nexport LEGACY_POSIX='it'\\''s here'\nexport BAD-KEY='ignored'\n",
+    )
+    .unwrap();
+    fs::write(
+        env_dir.join("vaelget-legacy.ps1"),
+        "$env:PATH = '/legacy/powershell;' + $env:PATH\n$env:LEGACY_PS = 'it''s here'\n",
+    )
+    .unwrap();
+
+    let bash = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["env", "--shell", "bash"])
+        .output()
+        .unwrap();
+    assert!(
+        bash.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bash.stderr)
+    );
+    let bash = String::from_utf8_lossy(&bash.stdout);
+    assert!(bash.contains("/legacy/bin"), "{bash}");
+    assert!(bash.contains("/legacy/powershell"), "{bash}");
+    assert!(bash.contains("LEGACY_POSIX='it'\\''s here'"), "{bash}");
+    assert!(bash.contains("LEGACY_PS='it'\\''s here'"), "{bash}");
+    assert!(!bash.contains("BAD-KEY"), "{bash}");
+
+    let json = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["env", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        json.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    let paths = json["path_entries"].as_array().unwrap();
+    assert!(paths.iter().any(|path| path == "/legacy/bin"));
+    assert!(paths.iter().any(|path| path == "/legacy/powershell"));
+    assert_eq!(json["env"]["LEGACY_POSIX"], "it's here");
+    assert_eq!(json["env"]["LEGACY_PS"], "it's here");
+    assert!(json["env"].get("BAD-KEY").is_none());
+}
+
 #[cfg(unix)]
 #[test]
 fn sandbox_project_which_and_exec_prefer_project_binary() {
