@@ -15,17 +15,17 @@ use vaelget_config::{
     load_vaelget_config,
 };
 use vaelget_core::{
-    CoreError, InstallScope, Outcome, PackageId, TargetOs, TargetTriple, sha256_hex,
+    CoreError, InstallScope, Outcome, PackageId, SafeRoot, TargetOs, TargetTriple, sha256_hex,
     validate_filename, validate_relative_path,
 };
 use vaelget_installer::download::{
     download_to_path_with_hosts, fetch_and_extract_external_with_hosts,
 };
 use vaelget_installer::{
-    BinaryInstall, CompiledPackage, PackageSource, PrepareOptions, activate_version,
-    commit_compiled_side_by_side, compile_actions, execute_plan, inspect_source_manifest,
-    install_binary, install_binary_side_by_side, prepare_package, uninstall_package,
-    uninstall_version, verify_package,
+    BinaryInstall, CompiledPackage, PackageSource, PrepareOptions, activate_version_with_project,
+    commit_compiled_side_by_side_with_project, compile_actions, execute_plan,
+    inspect_source_manifest, install_binary, install_binary_side_by_side_with_project,
+    prepare_package, uninstall_package, uninstall_version_with_project, verify_package,
 };
 use vaelget_manifest::{
     DemandCategory, DemandRisk, InstallPlan, ManifestFormat, PackageKind, VaelManifest,
@@ -360,6 +360,19 @@ enum Commands {
         /// Installed package ID.
         package_id: String,
     },
+    /// Locate an installed binary.
+    Which { binary: String },
+    /// Run an installed binary.
+    Exec {
+        binary: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Print environment settings for the selected scope.
+    Env {
+        #[arg(long)]
+        shell: Option<ShellArg>,
+    },
     /// Manage or query a Vaelget `.vpkg` / manifest registry.
     Registry {
         #[command(subcommand)]
@@ -452,6 +465,20 @@ fn run(cli: Cli) -> Outcome<()> {
             InstallScope::User
         }
     });
+    let project_root = if scope == InstallScope::Project
+        || cli.project.is_some()
+        || (cli.scope.is_none()
+            && matches!(
+                cli.command,
+                Commands::Which { .. } | Commands::Exec { .. } | Commands::Env { .. }
+            )) {
+        Some(vaelget_config::discover_project_root(
+            &std::env::current_dir()?,
+            cli.project.as_deref(),
+        )?)
+    } else {
+        None
+    };
     let target = resolve_target(cli.os.as_deref(), cli.arch.as_deref(), cli.abi.as_deref())?;
 
     match &cli.command {
@@ -649,7 +676,8 @@ fn run(cli: Cli) -> Outcome<()> {
                 return Ok(());
             }
             let bases = PlatformEnvBases::from_env();
-            let db_path = resolve_state_db_path(scope, &bases, cli.root.as_deref())?;
+            let db_path =
+                resolve_state_db_path(scope, &bases, cli.root.as_deref(), project_root.as_deref())?;
             if let Some(parent) = db_path.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -661,10 +689,11 @@ fn run(cli: Cli) -> Outcome<()> {
                 bin_name: name.as_deref(),
             };
             if *side_by_side {
-                let rep = install_binary_side_by_side(
+                let rep = install_binary_side_by_side_with_project(
                     &bin_spec,
                     &bases,
                     cli.root.as_deref(),
+                    project_root.as_deref(),
                     &mut store,
                     &prep_opts,
                     !*no_activate,
@@ -686,8 +715,14 @@ fn run(cli: Cli) -> Outcome<()> {
                     );
                 }
             } else {
-                let roots =
-                    PlatformRoots::resolve(scope, target.os, &bases, &pkg_id, cli.root.as_deref())?;
+                let roots = PlatformRoots::resolve_with_project(
+                    scope,
+                    target.os,
+                    &bases,
+                    &pkg_id,
+                    cli.root.as_deref(),
+                    project_root.as_deref(),
+                )?;
                 let (_, rep) = install_binary(
                     &bin_spec,
                     &roots,
@@ -829,11 +864,12 @@ fn run(cli: Cli) -> Outcome<()> {
             let bases = PlatformEnvBases::from_env();
             let cfg_path = match &cli.config {
                 Some(p) => p.clone(),
-                None => PlatformRoots::vaelget_config_path(
+                None => PlatformRoots::vaelget_config_path_with_project(
                     scope,
                     TargetOs::current(),
                     &bases,
                     cli.root.as_deref(),
+                    project_root.as_deref(),
                 )?,
             };
             let mut cfg = load_vaelget_config(&cfg_path)?;
@@ -950,18 +986,20 @@ fn run(cli: Cli) -> Outcome<()> {
                 );
             }
 
-            let db_path = resolve_state_db_path(scope, &bases, cli.root.as_deref())?;
+            let db_path =
+                resolve_state_db_path(scope, &bases, cli.root.as_deref(), project_root.as_deref())?;
             if let Some(parent) = db_path.parent() {
                 fs::create_dir_all(parent)?;
             }
             let mut store = StateStore::open(&db_path)?;
 
             if *side_by_side {
-                let sbs = commit_compiled_side_by_side(
+                let sbs = commit_compiled_side_by_side_with_project(
                     compiled,
                     staging.path(),
                     &bases,
                     cli.root.as_deref(),
+                    project_root.as_deref(),
                     &mut store,
                     !*no_activate,
                     cli.force,
@@ -982,12 +1020,13 @@ fn run(cli: Cli) -> Outcome<()> {
                     );
                 }
             } else {
-                let roots = PlatformRoots::resolve(
+                let roots = PlatformRoots::resolve_with_project(
                     scope,
                     target.os,
                     &bases,
                     &compiled.plan.package_id,
                     cli.root.as_deref(),
+                    project_root.as_deref(),
                 )?;
                 let install_opts = compiled.install_options_with_features(
                     cli.force,
@@ -1022,11 +1061,12 @@ fn run(cli: Cli) -> Outcome<()> {
             let bases = PlatformEnvBases::from_env();
             let cfg_path = match &cli.config {
                 Some(p) => p.clone(),
-                None => PlatformRoots::vaelget_config_path(
+                None => PlatformRoots::vaelget_config_path_with_project(
                     scope,
                     TargetOs::current(),
                     &bases,
                     cli.root.as_deref(),
+                    project_root.as_deref(),
                 )?,
             };
             match action {
@@ -1100,15 +1140,17 @@ fn run(cli: Cli) -> Outcome<()> {
             let id = PackageId::new(id_str)?;
             validate_filename(ver)?;
             let bases = PlatformEnvBases::from_env();
-            let db_path = resolve_state_db_path(scope, &bases, cli.root.as_deref())?;
+            let db_path =
+                resolve_state_db_path(scope, &bases, cli.root.as_deref(), project_root.as_deref())?;
             let mut store = StateStore::open(&db_path)?;
-            let active = activate_version(
+            let active = activate_version_with_project(
                 &id,
                 ver,
                 scope,
                 target.os,
                 &bases,
                 cli.root.as_deref(),
+                project_root.as_deref(),
                 &mut store,
             )?;
             if cli.json {
@@ -1131,7 +1173,8 @@ fn run(cli: Cli) -> Outcome<()> {
         Commands::Versions { package_id } => {
             let filter_id = package_id.as_deref().map(PackageId::new).transpose()?;
             let bases = PlatformEnvBases::from_env();
-            let db_path = resolve_state_db_path(scope, &bases, cli.root.as_deref())?;
+            let db_path =
+                resolve_state_db_path(scope, &bases, cli.root.as_deref(), project_root.as_deref())?;
             if !db_path.is_file() {
                 if cli.json {
                     println!("[]");
@@ -1170,16 +1213,18 @@ fn run(cli: Cli) -> Outcome<()> {
         } => {
             let id = PackageId::new(package_id)?;
             let bases = PlatformEnvBases::from_env();
-            let db_path = resolve_state_db_path(scope, &bases, cli.root.as_deref())?;
+            let db_path =
+                resolve_state_db_path(scope, &bases, cli.root.as_deref(), project_root.as_deref())?;
             let mut store = StateStore::open(&db_path)?;
             let removed = match version {
-                Some(ver) => uninstall_version(
+                Some(ver) => uninstall_version_with_project(
                     &id,
                     ver,
                     scope,
                     target.os,
                     &bases,
                     cli.root.as_deref(),
+                    project_root.as_deref(),
                     &mut store,
                 )?,
                 None => uninstall_package(&id, scope, &mut store)?,
@@ -1198,7 +1243,8 @@ fn run(cli: Cli) -> Outcome<()> {
         }
         Commands::List => {
             let bases = PlatformEnvBases::from_env();
-            let db_path = resolve_state_db_path(scope, &bases, cli.root.as_deref())?;
+            let db_path =
+                resolve_state_db_path(scope, &bases, cli.root.as_deref(), project_root.as_deref())?;
             if !db_path.is_file() {
                 if cli.json {
                     println!("[]");
@@ -1227,7 +1273,8 @@ fn run(cli: Cli) -> Outcome<()> {
         Commands::Verify { package_id } => {
             let id = PackageId::new(package_id)?;
             let bases = PlatformEnvBases::from_env();
-            let db_path = resolve_state_db_path(scope, &bases, cli.root.as_deref())?;
+            let db_path =
+                resolve_state_db_path(scope, &bases, cli.root.as_deref(), project_root.as_deref())?;
             let store = StateStore::open(&db_path)?;
             let report = verify_package(&id, scope, &store)?;
             if cli.json {
@@ -1254,6 +1301,119 @@ fn run(cli: Cli) -> Outcome<()> {
                     "integrity verification failed for {}",
                     id
                 )));
+            }
+            Ok(())
+        }
+        Commands::Which { binary } | Commands::Exec { binary, .. } => {
+            let bases = PlatformEnvBases::from_env();
+            let (path, found_scope, bin, shims) = find_binary(
+                binary,
+                scope,
+                cli.scope.is_some(),
+                target.os,
+                &bases,
+                cli.root.as_deref(),
+                project_root.as_deref(),
+            )?;
+            if let Commands::Exec { args, .. } = &cli.command {
+                let current = std::env::var("PATH").unwrap_or_default();
+                let stripped = vaelget_installer::strip_dir_from_path(&current, &shims);
+                let paths = std::iter::once(bin).chain(std::env::split_paths(&stripped));
+                let child_path = std::env::join_paths(paths)
+                    .map_err(|e| CoreError::Installer(format!("invalid PATH: {e}")))?;
+                let status = std::process::Command::new(&path)
+                    .args(args)
+                    .env("PATH", child_path)
+                    .status()?;
+                if !status.success() {
+                    std::process::exit(status.code().unwrap_or(1));
+                }
+            } else if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({"binary": binary, "path": path, "scope": found_scope.display_label()})
+                );
+            } else {
+                println!("{}", path.display());
+            }
+            Ok(())
+        }
+        Commands::Env { shell } => {
+            let bases = PlatformEnvBases::from_env();
+            let roots = PlatformRoots::resolve_with_project(
+                scope,
+                target.os,
+                &bases,
+                &PackageId::new("vget")?,
+                cli.root.as_deref(),
+                project_root.as_deref(),
+            )?;
+            let bin = roots.get(SafeRoot::Bin);
+            let shims = PlatformRoots::shims_dir_with_project(
+                scope,
+                target.os,
+                &bases,
+                cli.root.as_deref(),
+                project_root.as_deref(),
+            )?;
+            let mut entries = vec![bin.to_path_buf()];
+            if shims.is_dir() {
+                entries.insert(0, shims.clone());
+            }
+            let mut vars = BTreeMap::new();
+            let env_root = roots.get(SafeRoot::Env);
+            if env_root.is_dir() {
+                let mut files = fs::read_dir(env_root)?.collect::<Result<Vec<_>, _>>()?;
+                files.sort_by_key(|entry| entry.path());
+                for file in files {
+                    if file.path().extension().is_some_and(|ext| ext == "env") {
+                        for line in fs::read_to_string(file.path())?.lines() {
+                            if let Some((key, value)) = line.split_once('=')
+                                && !key.is_empty()
+                                && key.bytes().enumerate().all(|(i, b)| {
+                                    b == b'_'
+                                        || b.is_ascii_alphabetic()
+                                        || (i > 0 && b.is_ascii_digit())
+                                })
+                            {
+                                vars.insert(key.to_owned(), value.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({"scope":scope.display_label(),"bin_dir":bin,"shims_dir":shims,"path_entries":entries,"env":vars})
+                );
+            } else {
+                let shell = shell.unwrap_or(if cfg!(windows) {
+                    ShellArg::Powershell
+                } else {
+                    ShellArg::Bash
+                });
+                for entry in entries.iter().rev() {
+                    let raw = entry.to_string_lossy();
+                    let quoted = quote_shell(shell, &raw);
+                    match shell {
+                        ShellArg::Bash | ShellArg::Zsh => {
+                            println!("export PATH={quoted}:\"$PATH\"")
+                        }
+                        ShellArg::Fish => println!("fish_add_path --prepend {quoted}"),
+                        ShellArg::Powershell => println!("$env:PATH = {quoted} + ';' + $env:PATH"),
+                        ShellArg::Nushell => println!("$env.PATH = ($env.PATH | prepend {quoted})"),
+                    }
+                }
+                for (key, value) in vars {
+                    let quoted = quote_shell(shell, &value);
+                    match shell {
+                        ShellArg::Bash | ShellArg::Zsh => println!("export {key}={quoted}"),
+                        ShellArg::Fish => println!("set -gx {key} {quoted}"),
+                        ShellArg::Powershell => println!("$env:{key} = {quoted}"),
+                        ShellArg::Nushell => println!("$env.{key} = {quoted}"),
+                    }
+                }
             }
             Ok(())
         }
@@ -1343,6 +1503,73 @@ fn run(cli: Cli) -> Outcome<()> {
     }
 }
 
+fn quote_shell(shell: ShellArg, value: &str) -> String {
+    match shell {
+        ShellArg::Bash | ShellArg::Zsh => format!("'{}'", value.replace('\'', "'\\''")),
+        ShellArg::Fish => format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'")),
+        ShellArg::Powershell => format!("'{}'", value.replace('\'', "''")),
+        ShellArg::Nushell => {
+            serde_json::to_string(value).expect("string serialization cannot fail")
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_binary(
+    binary: &str,
+    scope: InstallScope,
+    explicit_scope: bool,
+    os: TargetOs,
+    bases: &PlatformEnvBases,
+    root: Option<&Path>,
+    project: Option<&Path>,
+) -> Outcome<(PathBuf, InstallScope, PathBuf, PathBuf)> {
+    validate_filename(binary)?;
+    let scopes = if explicit_scope {
+        vec![scope]
+    } else {
+        let mut scopes = Vec::new();
+        if project.is_some_and(|p| p.join(".vael/vget").is_dir()) {
+            scopes.push(InstallScope::Project);
+        }
+        scopes.extend([InstallScope::User, InstallScope::Global]);
+        scopes
+    };
+    for candidate_scope in scopes {
+        let roots = PlatformRoots::resolve_with_project(
+            candidate_scope,
+            os,
+            bases,
+            &PackageId::new("vget")?,
+            root,
+            project,
+        )?;
+        let bin = roots.get(SafeRoot::Bin).to_path_buf();
+        let shims =
+            PlatformRoots::shims_dir_with_project(candidate_scope, os, bases, root, project)?;
+        let mut names = vec![binary.to_owned()];
+        if os == TargetOs::Windows {
+            names.extend([format!("{binary}.exe"), format!("{binary}.cmd")]);
+        }
+        for dir in [&shims, &bin] {
+            for name in &names {
+                let path = dir.join(name);
+                if path.is_file() {
+                    let path = if path.is_absolute() {
+                        path
+                    } else {
+                        std::env::current_dir()?.join(path)
+                    };
+                    return Ok((path, candidate_scope, bin.clone(), shims.clone()));
+                }
+            }
+        }
+    }
+    Err(CoreError::Installer(format!(
+        "binary {binary:?} not found in selected scopes"
+    )))
+}
+
 fn inspect_target_manifest(
     target_arg: &str,
     _scope: InstallScope,
@@ -1398,6 +1625,27 @@ fn evaluate_and_confirm_demands(
     features: &FeatureFlags,
     json_mode: bool,
 ) -> Outcome<BTreeSet<String>> {
+    if scope == InstallScope::Project
+        && (manifest.demands.machine
+            || manifest.demands.services
+            || manifest.demands.scheduled_tasks
+            || !manifest.demands.kill_processes.is_empty()
+            || !manifest.demands.win_registry.is_empty()
+            || manifest.demands.desktop_shortcuts
+            || manifest.demands.menu_entries
+            || manifest.demands.file_extensions
+            || !manifest.install.services.is_empty()
+            || !manifest.install.scheduled_tasks.is_empty()
+            || !manifest.install.kill_processes.is_empty()
+            || !manifest.install.win_registry.is_empty()
+            || !manifest.install.desktop_icons.is_empty()
+            || !manifest.install.menu_entries.is_empty()
+            || !manifest.install.file_extensions.is_empty())
+    {
+        return Err(CoreError::Installer(
+            "project scope forbids host-wide services, tasks, registry, process and desktop integration".to_owned(),
+        ));
+    }
     let report = manifest.demands_report(scope, target);
     if !dry_run && !json_mode {
         print!("{}", report.format_human());
@@ -1733,8 +1981,15 @@ fn resolve_state_db_path(
     scope: InstallScope,
     bases: &PlatformEnvBases,
     sandbox_root: Option<&Path>,
+    project_root: Option<&Path>,
 ) -> Outcome<PathBuf> {
-    PlatformRoots::vaelget_state_db_path(scope, TargetOs::current(), bases, sandbox_root)
+    PlatformRoots::vaelget_state_db_path_with_project(
+        scope,
+        TargetOs::current(),
+        bases,
+        sandbox_root,
+        project_root,
+    )
 }
 
 fn load_manifest_from_path(path: &Path) -> Outcome<VaelManifest> {
@@ -2740,16 +2995,16 @@ export default defineConfig({{
 fn completion_text(shell: ShellArg) -> &'static str {
     match shell {
         ShellArg::Bash => {
-            "complete -W \"init render types pack pack-bin install-bin demands inspect validate plan install use versions uninstall list verify registry config completion\" vget"
+            "complete -W \"init render types pack pack-bin install-bin demands inspect validate plan install use versions uninstall list verify which exec env registry config completion\" vget"
         }
         ShellArg::Zsh => {
-            "#compdef vget\n_arguments '1:command:(init render types pack pack-bin install-bin demands inspect validate plan install use versions uninstall list verify registry config completion)'"
+            "#compdef vget\n_arguments '1:command:(init render types pack pack-bin install-bin demands inspect validate plan install use versions uninstall list verify which exec env registry config completion)'"
         }
         ShellArg::Fish => {
-            "complete -c vget -f -a 'init render types pack pack-bin install-bin demands inspect validate plan install use versions uninstall list verify registry config completion'"
+            "complete -c vget -f -a 'init render types pack pack-bin install-bin demands inspect validate plan install use versions uninstall list verify which exec env registry config completion'"
         }
         ShellArg::Powershell => {
-            "Register-ArgumentCompleter -Native -CommandName vget -ScriptBlock { param($w) 'init','render','types','pack','pack-bin','install-bin','demands','inspect','validate','plan','install','use','versions','uninstall','list','verify','registry','config','completion' }"
+            "Register-ArgumentCompleter -Native -CommandName vget -ScriptBlock { param($w) 'init','render','types','pack','pack-bin','install-bin','demands','inspect','validate','plan','install','use','versions','uninstall','list','verify','which','exec','env','registry','config','completion' }"
         }
         ShellArg::Nushell => "export extern \"vget\" [ command: string ]",
     }

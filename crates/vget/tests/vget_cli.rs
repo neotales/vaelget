@@ -14,6 +14,78 @@ fn vget_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_vget"))
 }
 
+#[cfg(unix)]
+#[test]
+fn project_scope_install_which_exec_env_side_by_side_and_confinement() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempdir().unwrap();
+    let project = tmp.path().join("project");
+    fs::create_dir_all(project.join(".vael")).unwrap();
+    let script = tmp.path().join("hello");
+    let package = tmp.path().join("hello.vpkg");
+    let run = |args: &[&str]| {
+        let output = Command::new(vget_bin())
+            .arg("--project")
+            .arg(&project)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let pack_version = |version: &str| {
+        fs::write(
+            &script,
+            format!("#!/bin/sh\necho hello-from-project-v{version}\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            Command::new(vget_bin())
+                .args(["pack-bin"])
+                .arg(&script)
+                .args(["--id", "hello", "--version", version, "-o"])
+                .arg(&package)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    pack_version("1.0.0");
+    let pkg = package.to_str().unwrap();
+    run(&["install", pkg]);
+    assert!(project.join(".vael/vget/bin/hello").is_file());
+    assert!(project.join(".vael/vget/state.sqlite").is_file());
+    assert!(run(&["list"]).contains("hello"));
+    run(&["verify", "hello"]);
+    assert!(run(&["which", "hello"]).contains(".vael/vget/bin/hello"));
+    assert!(run(&["exec", "--", "hello"]).contains("hello-from-project-v1.0.0"));
+    assert!(run(&["env", "--shell", "bash"]).contains(".vael/vget/bin"));
+    run(&["uninstall", "hello"]);
+    assert!(!project.join(".vael/vget/bin/hello").exists());
+    run(&["install", "--side-by-side", pkg]);
+    pack_version("2.0.0");
+    run(&["install", "--side-by-side", pkg]);
+    assert!(run(&["versions"]).contains("2.0.0"));
+    run(&["use", "hello@1.0.0"]);
+    assert!(run(&["exec", "--", "hello"]).contains("hello-from-project-v1.0.0"));
+    let manifest =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/hello-vpkg/vpkg.toml");
+    let failed = Command::new(vget_bin())
+        .arg("--project")
+        .arg(&project)
+        .arg("-y")
+        .arg("install")
+        .arg(manifest)
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+}
+
 #[test]
 fn end_to_end_vpkg_pack_registry_meta_install_verify_uninstall() {
     let tmp = tempdir().unwrap();
