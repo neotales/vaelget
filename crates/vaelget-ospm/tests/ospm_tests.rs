@@ -206,18 +206,28 @@ fn flatpak_and_aur_enforce_scope_and_safety_boundaries() {
 #[test]
 fn system_runner_handles_large_output_without_pipe_deadlock() {
     let runner = SystemRunner::default();
-    // Emit >200 KiB on stdout (exceeding typical 64 KiB Linux pipe buffer).
+    // Both streams exceed typical pipe buffer sizes.
+    #[cfg(not(windows))]
     let inv = Invocation {
         program: "python3".into(),
         args: vec![
             "-c".into(),
-            "import sys; sys.stdout.write('x' * 220000); sys.stderr.write('y' * 20000)".into(),
+            "import sys; sys.stdout.write('x' * 300000); sys.stderr.write('y' * 300000)".into(),
+        ],
+    };
+    #[cfg(windows)]
+    let inv = Invocation {
+        program: "powershell.exe".into(),
+        args: vec![
+            "-NoProfile".into(),
+            "-Command".into(),
+            "[Console]::Out.Write(('x' * 300000)); [Console]::Error.Write(('y' * 300000))".into(),
         ],
     };
     let out = runner.capture(&inv).unwrap();
     assert_eq!(out.code, 0);
-    assert_eq!(out.stdout.len(), 220_000);
-    assert_eq!(out.stderr.len(), 20_000);
+    assert_eq!(out.stdout.len(), 300_000);
+    assert_eq!(out.stderr.len(), 300_000);
 }
 
 #[test]

@@ -83,7 +83,8 @@ import { join } from "vael:path";
 
 export function install(vg) {
   console.log("installing", vg.context.packageId, vg.context.os);
-  vg.mkdir("data", join("presets", vg.context.os));
+  // Manifest paths use forward slashes even when vael:path uses Windows separators.
+  vg.mkdir("data", join("presets", vg.context.os).replaceAll("\\", "/"));
   vg.installBin("bin/hello", "hello");
   vg.installFont("fonts/Inter.ttf");
   const cleanGreeting = trim(vg.context.vars.greeting);

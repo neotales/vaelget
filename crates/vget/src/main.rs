@@ -2706,6 +2706,7 @@ pub(crate) fn open_command_store(
     StateStore::open(&path)
 }
 
+#[inline(never)]
 fn handle_outdated(
     cli: &Cli,
     scope: InstallScope,
@@ -2786,6 +2787,7 @@ fn handle_outdated(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn handle_upgrade(
     cli: &Cli,
     scope: InstallScope,

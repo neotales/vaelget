@@ -70,28 +70,46 @@ script = "scripts/install.js"
 #[test]
 fn rejects_case_insensitive_path_collisions_in_vpkg() {
     let tmp = tempdir().unwrap();
-    let src = tmp.path().join("collide");
-    fs::create_dir_all(src.join("bin")).unwrap();
-    fs::write(
-        src.join("vpkg.toml"),
-        r#"
+    let manifest = br#"
 schema_version = 1
 [package]
 id = "collide"
 name = "Collide"
 version = "0.1.0"
 kind = "package"
-"#,
-    )
-    .unwrap();
-    fs::write(src.join("bin/Tool"), b"A").unwrap();
-    fs::write(src.join("bin/tool"), b"B").unwrap();
+"#;
+
+    // Build the tar directly so both distinct path headers are present even on
+    // filesystems that treat their names as equivalent.
+    let mut tar_bytes = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut tar_bytes);
+        for (path, contents) in [
+            ("vpkg.toml", manifest.as_slice()),
+            ("files/Config.txt", b"A".as_slice()),
+            ("files/config.txt", b"B".as_slice()),
+            ("CHECKSUMS.sha256", b"".as_slice()),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(contents.len() as u64);
+            header.set_mode(0o644);
+            header.set_uid(0);
+            header.set_gid(0);
+            header.set_mtime(0);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, path, Cursor::new(contents))
+                .unwrap();
+        }
+        builder.finish().unwrap();
+    }
+    let vpkg_bytes = zstd::stream::encode_all(Cursor::new(tar_bytes), 0).unwrap();
 
     let vpkg = tmp.path().join("collide.vpkg");
-    pack(&src, &vpkg).unwrap();
+    fs::write(&vpkg, vpkg_bytes).unwrap();
     assert!(inspect(&vpkg).is_err());
-    let staging = tmp.path().join("staging");
-    assert!(verify_and_extract(&vpkg, None, &staging).is_err());
+    let out = tmp.path().join("out");
+    assert!(verify_and_extract(&vpkg, None, &out).is_err());
 }
 
 #[test]

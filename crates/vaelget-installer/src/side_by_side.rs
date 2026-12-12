@@ -208,7 +208,13 @@ pub fn commit_compiled_side_by_side_with_project<J: InstallJournal>(
         |artifacts| {
             let mut bins = Vec::new();
             for art in artifacts {
-                if art.kind == "bin" {
+                // Generated Windows launchers are artifacts, not independent binaries.
+                if art.kind == "bin"
+                    && !serde_json::from_str::<serde_json::Value>(&art.metadata_json)
+                        .ok()
+                        .and_then(|metadata| metadata.get("shim").and_then(|value| value.as_bool()))
+                        .unwrap_or(false)
+                {
                     let p = Path::new(&art.path);
                     if p.parent() == Some(version_bin_dir.as_path())
                         && let Some(fname) = p.file_name().and_then(|s| s.to_str())
