@@ -340,6 +340,10 @@ export interface WinRegistrySpecConfig {
 }
 
 export interface InstallSpecConfig {
+  reboot_required?: boolean;
+  rebootRequired?: boolean;
+  reboot_reason?: string;
+  rebootReason?: string;
   script?: string;
   uninstall_script?: string;
   uninstallScript?: string;

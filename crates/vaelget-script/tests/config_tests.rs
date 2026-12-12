@@ -412,3 +412,21 @@ export default defineBundle((ctx) => {
         assert!(err.is_err(), "case `{label}` must be rejected");
     }
 }
+
+#[test]
+fn config_script_supports_reboot_fields() {
+    let src = br#"export default { package: { id: 'reboot-app', version: '1.0.0' }, install: { rebootRequired: true, rebootReason: 'Driver update' } };"#;
+    let eval = eval_config_source(
+        "vpkg.ts",
+        src,
+        &BTreeMap::new(),
+        &ConfigEvalContext::default(),
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+    assert!(eval.manifest.install.reboot_required);
+    assert_eq!(
+        eval.manifest.install.reboot_reason.as_deref(),
+        Some("Driver update")
+    );
+}

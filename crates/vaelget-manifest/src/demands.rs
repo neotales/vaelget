@@ -42,6 +42,8 @@ impl DemandRisk {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DemandCategory {
+    /// Installation requires a system reboot.
+    Reboot,
     /// Installation privilege scope (`user` vs `machine`).
     Scope,
     /// Persistent background OS daemon/service (`systemd`, `launchd`, Windows logon/boot task).
@@ -74,6 +76,7 @@ impl DemandCategory {
     /// Returns human-readable category title.
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Reboot => "reboot",
             Self::Scope => "scope",
             Self::Service => "service",
             Self::Scheduler => "scheduler",
@@ -167,6 +170,18 @@ impl VaelManifest {
     /// items into a reviewable [`DemandsReport`].
     pub fn demands_report(&self, scope: InstallScope, target: &TargetTriple) -> DemandsReport {
         let mut items = Vec::new();
+        if self.install.reboot_required {
+            items.push(DemandItem {
+                category: DemandCategory::Reboot,
+                risk: DemandRisk::Medium,
+                summary: match &self.install.reboot_reason {
+                    Some(reason) => format!("requires reboot: {reason}"),
+                    None => "requires reboot".to_owned(),
+                },
+                detail: "restart required after installation".to_owned(),
+                declared: true,
+            });
+        }
 
         // 1. Scope / Machine requirement
         let uses_hklm = self

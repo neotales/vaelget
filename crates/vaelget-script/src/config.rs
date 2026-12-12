@@ -745,6 +745,8 @@ fn normalize_manifest_json(root: &mut Value) -> Outcome<()> {
             install,
             &[
                 ("uninstallScript", "uninstall_script"),
+                ("rebootRequired", "reboot_required"),
+                ("rebootReason", "reboot_reason"),
                 ("copyDirs", "copy_dirs"),
                 ("desktopIcons", "desktop_icons"),
                 ("menuEntries", "menu_entries"),

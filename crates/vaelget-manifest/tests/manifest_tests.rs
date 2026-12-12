@@ -784,3 +784,31 @@ fn project_scope_rejects_host_mutations_and_allows_local_actions() {
         .contains("demands.machine = true is forbidden in project scope")
     );
 }
+
+#[test]
+fn reboot_requirement_round_trip_and_validation() {
+    let raw = "[package]\nid = \"reboot-test\"\nversion = \"1.0.0\"\n[install]\nreboot_required = true\nreboot_reason = \"Driver update\"\n";
+    let manifest = VaelManifest::parse(raw, ManifestFormat::Toml).unwrap();
+    let round =
+        VaelManifest::parse(&manifest.to_toml_string().unwrap(), ManifestFormat::Toml).unwrap();
+    assert!(round.install.reboot_required);
+    assert_eq!(
+        round.install.reboot_reason.as_deref(),
+        Some("Driver update")
+    );
+    let target = TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap();
+    assert!(
+        round
+            .demands_report(InstallScope::User, &target)
+            .items
+            .iter()
+            .any(|item| item.category == DemandCategory::Reboot)
+    );
+    assert!(
+        VaelManifest::parse(
+            &raw.replace("reboot_required = true\n", ""),
+            ManifestFormat::Toml
+        )
+        .is_err()
+    );
+}

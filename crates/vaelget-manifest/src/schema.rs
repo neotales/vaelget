@@ -395,6 +395,12 @@ impl BinEntry {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstallSpec {
+    /// Whether installation requires a reboot.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reboot_required: bool,
+    /// Optional explanation of the required reboot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reboot_reason: Option<String>,
     /// Optional relative path to a constrained `vaeljs-lite` JS/TS install script.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script: Option<String>,
@@ -873,7 +879,9 @@ pub struct ConfigFileSpec {
 impl InstallSpec {
     /// Returns true if no declarative items and no scripts are configured.
     pub fn is_empty(&self) -> bool {
-        self.script.is_none()
+        !self.reboot_required
+            && self.reboot_reason.is_none()
+            && self.script.is_none()
             && self.uninstall_script.is_none()
             && self.bin.is_none()
             && self.dirs.is_empty()
@@ -961,6 +969,14 @@ impl VaelManifest {
 
     /// Validates all fields, SemVer version, `[demands]`, kind invariants, and actions.
     pub fn validate(&self) -> Outcome<()> {
+        if let Some(reason) = &self.install.reboot_reason {
+            validate_safe_label(reason, "install.reboot_reason", 256)?;
+            if !self.install.reboot_required {
+                return Err(CoreError::Manifest(
+                    "install.reboot_reason requires install.reboot_required = true".to_owned(),
+                ));
+            }
+        }
         if self.schema_version != 1 {
             return Err(CoreError::Manifest(format!(
                 "unsupported schema_version {}; expected 1",

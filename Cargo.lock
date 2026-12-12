@@ -3549,11 +3549,14 @@ dependencies = [
 name = "vaelget-core"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "blake3",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]
@@ -3648,6 +3651,7 @@ name = "vaelget-vpkg"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
  "tar",
  "tempfile",
  "vaelget-core",

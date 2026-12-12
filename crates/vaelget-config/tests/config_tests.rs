@@ -413,3 +413,32 @@ desktop_shortcuts = false
         .is_err()
     );
 }
+
+#[test]
+fn trust_policy_scopes_and_reboot_category() {
+    use vaelget_config::parse_vaelget_config;
+    let key = vaelget_core::SigningKeyPair::generate()
+        .unwrap()
+        .public_key();
+    let text = format!(
+        r#"[demands]
+auto_accept = ["reboot"]
+[trust]
+require_signatures = true
+[[trust.trusted_keys]]
+name = "release"
+public_key = "{}"
+packages = ["exact", "prefix-*"]
+"#,
+        key.to_encoded()
+    );
+    let cfg = parse_vaelget_config(&text).unwrap();
+    assert!(cfg.trust.require_signatures);
+    assert_eq!(
+        cfg.trust.keys_for_package("exact").unwrap(),
+        vec![key.clone()]
+    );
+    assert_eq!(cfg.trust.keys_for_package("prefix-app").unwrap(), vec![key]);
+    assert!(cfg.trust.keys_for_package("other").unwrap().is_empty());
+    assert!(parse_vaelget_config(&text.replace("vaelget-ed25519:", "invalid:")).is_err());
+}

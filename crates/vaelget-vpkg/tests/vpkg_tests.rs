@@ -316,3 +316,36 @@ fn packs_single_binary_without_manifest_file() {
     assert!(info.manifest.install.bin.is_some());
     assert!(info.checksums.contains_key("bin/mycli"));
 }
+
+#[test]
+fn declared_payload_and_signature_sidecar() {
+    use vaelget_core::SigningKeyPair;
+    use vaelget_vpkg::{sign_artifact_file, verify_artifact_signature};
+    let mut builder = VpkgBuilder::from_toml(
+        r#"
+[package]
+id = "signed"
+version = "1.0.0"
+[install]
+bin = "bin/app"
+"#,
+    )
+    .unwrap();
+    assert!(
+        builder
+            .build_bytes()
+            .unwrap_err()
+            .to_string()
+            .contains("bin/app")
+    );
+    builder.add_bin("app", b"content").unwrap();
+    let dir = tempdir().unwrap();
+    let artifact = dir.path().join("signed.vpkg");
+    builder.write_file(&artifact).unwrap();
+    let key = SigningKeyPair::generate().unwrap();
+    let (sidecar, _) = sign_artifact_file(&artifact, &key, None).unwrap();
+    assert!(sidecar.ends_with("signed.vpkg.sig"));
+    verify_artifact_signature(&artifact, None, &[key.public_key()]).unwrap();
+    fs::write(&artifact, b"tamper").unwrap();
+    assert!(verify_artifact_signature(&artifact, None, &[key.public_key()]).is_err());
+}

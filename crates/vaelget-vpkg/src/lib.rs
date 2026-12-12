@@ -10,13 +10,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufReader, Cursor, Read, Write};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tar::{Archive, Builder, Header};
 use vaelget_core::{
-    Checksum, CoreError, Outcome, PackageId, Sha256Hasher, sha256_hex, validate_filename,
-    validate_relative_path,
+    Checksum, CoreError, Outcome, PackageId, Sha256Hasher, SignatureEnvelope, SigningKeyPair,
+    VerifyingKey, sha256_hex, validate_filename, validate_relative_path,
+    verify_envelope_against_keys,
 };
 use vaelget_manifest::{
     BinEntry, InstallSpec, ManifestDemands, ManifestFormat, PackageKind, PackageMetadata,
@@ -300,6 +301,7 @@ impl VpkgBuilder {
     /// Finalizes and encodes the deterministic `.vpkg` archive into an in-memory buffer.
     pub fn build_bytes(&self) -> Outcome<(Vec<u8>, VpkgMetadata)> {
         self.verify_declared_scripts()?;
+        self.verify_declared_payloads()?;
 
         // +1 accounts for CHECKSUMS.sha256 appended below.
         if self.entries.len() + 1 > MAX_VPKG_ENTRIES {
@@ -392,6 +394,59 @@ impl VpkgBuilder {
         Ok(metadata)
     }
 
+    /// Checks that all declarative package payloads were added to this builder.
+    pub fn verify_declared_payloads(&self) -> Outcome<()> {
+        if self.manifest.package.kind != PackageKind::Package {
+            return Ok(());
+        }
+        let install = &self.manifest.install;
+        for bin in install.bin.iter().chain(&install.bins) {
+            let src = bin.to_spec().src;
+            if src.starts_with("tmp:") {
+                continue;
+            }
+            let key = format!("bin/{}", src.strip_prefix("bin/").unwrap_or(&src));
+            if !self.entries.contains_key(&key) {
+                return Err(CoreError::Archive(format!("missing payload {src:?}")));
+            }
+        }
+        let sources = install
+            .files
+            .iter()
+            .map(|v| &v.src)
+            .chain(install.fonts.iter().map(|v| &v.src))
+            .chain(install.icons.iter().map(|v| &v.src))
+            .chain(install.completions.iter().map(|v| &v.src))
+            .chain(install.man_pages.iter().map(|v| &v.src))
+            .chain(install.extract_archives.iter().map(|v| &v.src));
+        for src in sources {
+            if src.starts_with("tmp:") {
+                continue;
+            }
+            let key = if src.starts_with("bin/") {
+                src.clone()
+            } else {
+                format!("files/{src}")
+            };
+            if !self.entries.contains_key(&key) {
+                return Err(CoreError::Archive(format!("missing payload {src:?}")));
+            }
+        }
+        for dir in &install.copy_dirs {
+            if dir.src.starts_with("tmp:") {
+                continue;
+            }
+            let prefix = format!("files/{}/", dir.src.trim_end_matches('/'));
+            if !self.entries.keys().any(|key| key.starts_with(&prefix)) {
+                return Err(CoreError::Archive(format!(
+                    "missing payload directory {:?}",
+                    dir.src
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn verify_declared_scripts(&self) -> Outcome<()> {
         for script in [
             self.manifest.install.script.as_deref(),
@@ -410,6 +465,61 @@ impl VpkgBuilder {
         }
         Ok(())
     }
+}
+
+/// Returns the artifact path with `.sig` appended.
+pub fn signature_path_for(artifact: &Path) -> PathBuf {
+    let mut path = artifact.as_os_str().to_os_string();
+    path.push(".sig");
+    PathBuf::from(path)
+}
+
+/// Signs a regular artifact and creates a new JSON sidecar without replacing existing files.
+pub fn sign_artifact_file(
+    artifact: &Path,
+    key: &SigningKeyPair,
+    sig_out: Option<&Path>,
+) -> Outcome<(PathBuf, SignatureEnvelope)> {
+    let envelope = key.sign_file(artifact)?;
+    let path = sig_out.map_or_else(|| signature_path_for(artifact), Path::to_path_buf);
+    if path == artifact {
+        return Err(CoreError::Archive(
+            "signature path must differ from artifact".into(),
+        ));
+    }
+    let bytes = serde_json::to_vec_pretty(&envelope)
+        .map_err(|e| CoreError::Archive(format!("signature serialization failed: {e}")))?;
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    output.write_all(&bytes)?;
+    Ok((path, envelope))
+}
+
+/// Reads a JSON signature from a regular non-symlink file, limited to 64 KiB.
+pub fn read_signature_file(sig_path: &Path) -> Outcome<SignatureEnvelope> {
+    let meta = fs::symlink_metadata(sig_path)?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 65536 {
+        return Err(CoreError::Archive("invalid signature file".into()));
+    }
+    let mut bytes = Vec::new();
+    File::open(sig_path)?.take(65537).read_to_end(&mut bytes)?;
+    if bytes.len() > 65536 {
+        return Err(CoreError::Archive("signature file too large".into()));
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|e| CoreError::Archive(format!("invalid signature JSON: {e}")))
+}
+
+/// Verifies an artifact against its sidecar and trusted keys.
+pub fn verify_artifact_signature(
+    artifact: &Path,
+    sig_path: Option<&Path>,
+    trusted_keys: &[VerifyingKey],
+) -> Outcome<VerifyingKey> {
+    let path = sig_path.map_or_else(|| signature_path_for(artifact), Path::to_path_buf);
+    verify_envelope_against_keys(artifact, &read_signature_file(&path)?, trusted_keys)
 }
 
 /// Packs `source_dir` into a deterministic `.vpkg` archive at `output_vpkg`.

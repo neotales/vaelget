@@ -5,6 +5,7 @@
 pub mod checksum;
 pub mod journal;
 pub mod path_safety;
+pub mod signing;
 pub mod target;
 
 use std::{error::Error, fmt, str::FromStr};
@@ -21,6 +22,7 @@ pub use path_safety::{
     validate_extension, validate_filename, validate_mime_type, validate_process_name,
     validate_registry_subkey, validate_relative_path, validate_safe_label, validate_service_name,
 };
+pub use signing::{SignatureEnvelope, SigningKeyPair, VerifyingKey, verify_envelope_against_keys};
 pub use target::{TargetArch, TargetOs, TargetTriple};
 
 /// Stable provider identifier, independent of a user's display label.
