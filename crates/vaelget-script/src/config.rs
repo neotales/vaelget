@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use vaelget_core::{CoreError, Outcome, validate_relative_path};
-use vaelget_manifest::{ManifestFormat, VaelManifest};
+use vaelget_manifest::{ManifestFormat, PackageKind, VaelManifest};
 use vaeljs_lite_core::{HostError, HostModule, HostValue, Runtime, RuntimeOptions};
 
 use crate::{BoundedWriter, ScriptOptions, read_buffer};
@@ -30,6 +30,8 @@ const MAX_CONFIG_SCRIPT_BYTES: usize = 1024 * 1024;
 const MAX_CONFIG_HELPER_FILES: usize = 64;
 const MAX_CONFIG_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HELPER_WALK_DEPTH: usize = 4;
+const MAX_DIR_FILES: usize = 1024;
+const MAX_BUNDLE_PACKAGES: usize = 128;
 
 /// Context passed into `(ctx) => defineConfig(...)` manifest configuration factories.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -37,11 +39,73 @@ const MAX_HELPER_WALK_DEPTH: usize = 4;
 pub struct ConfigEvalContext {
     /// Key-value variables passed from CLI `--var KEY=VALUE` or embedders.
     pub vars: BTreeMap<String, String>,
-    /// Relative payload/script file paths discovered next to the config file (`bin/`, `files/`, `scripts/`).
+    /// Relative payload/script file paths discovered next to the config file (`bin/`, `files/`, `scripts/`, `dist/`, `targets/`).
     pub dir_files: Vec<String>,
 }
 
-/// Evaluated and validated manifest result produced by a `vpkg.ts` / `vpkg.vts` config script.
+/// File mapping for explicit per-target `bins`, `files`, or `scripts` entries in a bundle.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundleFileMapping {
+    /// Relative source path inside the package config's base directory.
+    pub src: String,
+    /// Optional relative destination path inside the archive bucket (`bin/`, `files/`, `scripts/`).
+    #[serde(default)]
+    pub dest: Option<String>,
+    /// Marks a file under `files/` as executable when unpacked (`0o755`).
+    #[serde(default)]
+    pub executable: bool,
+}
+
+/// Concrete OS/arch package entry inside an evaluated multi-package bundle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BundlePackageEntry {
+    /// Parsed and validated `kind = "package"` manifest.
+    pub manifest: VaelManifest,
+    /// Optional relative directory containing executables for `bin/`.
+    pub bin_dir: Option<String>,
+    /// Optional relative directory containing payload files for `files/`.
+    pub files_dir: Option<String>,
+    /// Optional relative directory containing install/uninstall scripts for `scripts/`.
+    pub scripts_dir: Option<String>,
+    /// Explicit binary file mappings to embed under `bin/`.
+    pub bins: Vec<BundleFileMapping>,
+    /// Explicit payload file mappings to embed under `files/`.
+    pub files: Vec<BundleFileMapping>,
+    /// Explicit script file mappings to embed under `scripts/`.
+    pub scripts: Vec<BundleFileMapping>,
+}
+
+/// Multi-target package bundle produced by `defineBundle` or `defineTargetMatrix`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EvaluatedBundle {
+    /// Concrete `kind = "package"` entries to pack into individual `.vpkg` archives.
+    pub packages: Vec<BundlePackageEntry>,
+    /// Optional `kind = "meta"` manifest referencing the concrete target packages.
+    pub meta: Option<VaelManifest>,
+}
+
+/// Kind-tagged evaluation output from a `vpkg.ts` / `vpkg.vts` config script.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConfigOutputKind {
+    /// A single manifest (`kind = "package"`, `"meta"`, or `"external"`).
+    Single(Box<VaelManifest>),
+    /// A multi-package bundle with optional top-level `kind = "meta"` manifest.
+    Bundle(Box<EvaluatedBundle>),
+}
+
+/// Full evaluated configuration output including captured stdout/stderr.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EvaluatedConfigOutput {
+    /// Evaluated single manifest or multi-package bundle.
+    pub kind: ConfigOutputKind,
+    /// Captured stdout from evaluating the config script.
+    pub stdout: String,
+    /// Captured stderr from evaluating the config script.
+    pub stderr: String,
+}
+
+/// Evaluated and validated manifest result produced by a single-manifest `vpkg.ts` / `vpkg.vts` config script.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EvaluatedConfig {
     /// Parsed and strictly validated manifest.
@@ -76,12 +140,49 @@ pub fn find_config_script_in_dir(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Evaluates a manifest config script file (`vpkg.ts`, `vpkg.vts`, `vpkg.mts`, `vpkg.js`, `vpkg.mjs`)
-/// inside a sandboxed `VirtualFs`, loading safe sibling helper modules from the same directory.
+/// inside a sandboxed `VirtualFs`, requiring a single manifest result (`defineConfig`).
 pub fn eval_config_file(
     config_path: &Path,
     vars: BTreeMap<String, String>,
     options: &ScriptOptions,
 ) -> Outcome<EvaluatedConfig> {
+    let out = eval_config_output_file(config_path, vars, options)?;
+    into_single_evaluated_config(out)
+}
+
+/// Evaluates manifest config script bytes in a hermetic `VirtualFs` QuickJS runtime,
+/// requiring a single manifest result (`defineConfig`).
+pub fn eval_config_source(
+    filename: &str,
+    source: &[u8],
+    helper_files: &BTreeMap<String, Vec<u8>>,
+    context: &ConfigEvalContext,
+    options: &ScriptOptions,
+) -> Outcome<EvaluatedConfig> {
+    let out = eval_config_output_source(filename, source, helper_files, context, options)?;
+    into_single_evaluated_config(out)
+}
+
+fn into_single_evaluated_config(out: EvaluatedConfigOutput) -> Outcome<EvaluatedConfig> {
+    match out.kind {
+        ConfigOutputKind::Single(manifest) => Ok(EvaluatedConfig {
+            manifest: *manifest,
+            stdout: out.stdout,
+            stderr: out.stderr,
+        }),
+        ConfigOutputKind::Bundle(_) => Err(CoreError::Manifest(
+            "config script exports a multi-package bundle; use `vget pack --out-dir`, `vget render --out-dir`, `vget validate`, or `vget registry publish`".to_owned(),
+        )),
+    }
+}
+
+/// Evaluates a manifest or multi-package bundle config script file inside a sandboxed `VirtualFs`,
+/// loading safe sibling helper modules from the same directory.
+pub fn eval_config_output_file(
+    config_path: &Path,
+    vars: BTreeMap<String, String>,
+    options: &ScriptOptions,
+) -> Outcome<EvaluatedConfigOutput> {
     let meta = fs::symlink_metadata(config_path)?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(CoreError::Manifest(format!(
@@ -107,7 +208,10 @@ pub fn eval_config_file(
         && parent.is_dir()
     {
         collect_helper_scripts(parent, parent, filename, 0, &mut helpers)?;
-        for sub in ["bin", "files", "scripts"] {
+        for sub in ["bin", "files", "scripts", "dist", "targets"] {
+            if dir_files.len() >= MAX_DIR_FILES {
+                break;
+            }
             let sub_dir = parent.join(sub);
             if let Ok(sub_meta) = fs::symlink_metadata(&sub_dir)
                 && !sub_meta.file_type().is_symlink()
@@ -122,17 +226,18 @@ pub fn eval_config_file(
         vars,
         dir_files: dir_files.into_iter().collect(),
     };
-    eval_config_source(filename, &source, &helpers, &ctx, options)
+    eval_config_output_source(filename, &source, &helpers, &ctx, options)
 }
 
-/// Evaluates manifest config script bytes in a hermetic `VirtualFs` QuickJS runtime.
-pub fn eval_config_source(
+/// Evaluates manifest or multi-package bundle config script bytes in a hermetic `VirtualFs`
+/// QuickJS runtime.
+pub fn eval_config_output_source(
     filename: &str,
     source: &[u8],
     helper_files: &BTreeMap<String, Vec<u8>>,
     context: &ConfigEvalContext,
     options: &ScriptOptions,
-) -> Outcome<EvaluatedConfig> {
+) -> Outcome<EvaluatedConfigOutput> {
     if source.len() > MAX_CONFIG_SCRIPT_BYTES {
         return Err(CoreError::Manifest(
             "config script exceeds 1 MiB size limit".to_owned(),
@@ -230,17 +335,193 @@ pub fn eval_config_source(
 
     let mut root: Value = serde_json::from_str(&raw_json)
         .map_err(|e| CoreError::Manifest(format!("generated config is invalid JSON: {e}")))?;
-    normalize_manifest_json(&mut root)?;
 
-    let normalized_json = serde_json::to_string(&root)
-        .map_err(|e| CoreError::Manifest(format!("failed to serialize normalized config: {e}")))?;
-    let manifest = VaelManifest::parse(&normalized_json, ManifestFormat::Json)?;
+    let is_bundle = root.as_object().is_some_and(|obj| {
+        obj.get("__vaelgetKind").and_then(Value::as_str) == Some("bundle")
+            || (obj.get("packages").is_some() && obj.get("package").is_none())
+    });
 
-    Ok(EvaluatedConfig {
-        manifest,
+    let kind = if is_bundle {
+        ConfigOutputKind::Bundle(Box::new(parse_bundle_json(&mut root)?))
+    } else {
+        ConfigOutputKind::Single(Box::new(parse_manifest_value(root)?))
+    };
+
+    Ok(EvaluatedConfigOutput {
+        kind,
         stdout: read_buffer(&stdout_buf),
         stderr: read_buffer(&stderr_buf),
     })
+}
+
+fn parse_manifest_value(mut root: Value) -> Outcome<VaelManifest> {
+    normalize_manifest_json(&mut root)?;
+    let normalized_json = serde_json::to_string(&root)
+        .map_err(|e| CoreError::Manifest(format!("failed to serialize normalized config: {e}")))?;
+    VaelManifest::parse(&normalized_json, ManifestFormat::Json)
+}
+
+fn parse_bundle_json(root: &mut Value) -> Outcome<EvaluatedBundle> {
+    let Some(obj) = root.as_object_mut() else {
+        return Err(CoreError::Manifest(
+            "bundle config root must evaluate to a JSON object".to_owned(),
+        ));
+    };
+    obj.remove("__vaelgetKind");
+
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "packages" | "meta") {
+            return Err(CoreError::Manifest(format!(
+                "unknown field `{key}` in bundle config (expected `packages` and optional `meta`)"
+            )));
+        }
+    }
+
+    let packages_val = obj.remove("packages").ok_or_else(|| {
+        CoreError::Manifest("bundle config requires a `packages` array".to_owned())
+    })?;
+    let Value::Array(raw_packages) = packages_val else {
+        return Err(CoreError::Manifest(
+            "bundle `packages` must be a non-empty array".to_owned(),
+        ));
+    };
+    if raw_packages.is_empty() {
+        return Err(CoreError::Manifest(
+            "bundle `packages` must contain at least one package".to_owned(),
+        ));
+    }
+    if raw_packages.len() > MAX_BUNDLE_PACKAGES {
+        return Err(CoreError::Manifest(format!(
+            "bundle exceeds {MAX_BUNDLE_PACKAGES} packages limit"
+        )));
+    }
+
+    let mut seen_ids = BTreeSet::new();
+    let mut packages = Vec::with_capacity(raw_packages.len());
+
+    for (idx, mut item) in raw_packages.into_iter().enumerate() {
+        let ctx = format!("bundle.packages[{idx}]");
+        let Some(pobj) = item.as_object_mut() else {
+            return Err(CoreError::Manifest(format!("{ctx} must be an object")));
+        };
+        rename_aliases(
+            pobj,
+            &[
+                ("binDir", "bin_dir"),
+                ("filesDir", "files_dir"),
+                ("scriptsDir", "scripts_dir"),
+            ],
+            &ctx,
+        )?;
+        for key in pobj.keys() {
+            if !matches!(
+                key.as_str(),
+                "manifest" | "bin_dir" | "files_dir" | "scripts_dir" | "bins" | "files" | "scripts"
+            ) {
+                return Err(CoreError::Manifest(format!(
+                    "unknown field `{key}` in {ctx}"
+                )));
+            }
+        }
+
+        let manifest_val = pobj
+            .remove("manifest")
+            .ok_or_else(|| CoreError::Manifest(format!("{ctx} requires a `manifest` object")))?;
+        let manifest = parse_manifest_value(manifest_val)?;
+        if manifest.package.kind != PackageKind::Package {
+            return Err(CoreError::Manifest(format!(
+                "{ctx}.manifest.package.kind must be \"package\" (got {:?})",
+                manifest.package.kind
+            )));
+        }
+        if !seen_ids.insert((
+            manifest.package.id.as_str().to_owned(),
+            manifest.package.version.clone(),
+        )) {
+            return Err(CoreError::Manifest(format!(
+                "duplicate package ({}, {}) in bundle",
+                manifest.package.id, manifest.package.version
+            )));
+        }
+
+        let bin_dir = take_validated_rel_opt(pobj, "bin_dir", &ctx)?;
+        let files_dir = take_validated_rel_opt(pobj, "files_dir", &ctx)?;
+        let scripts_dir = take_validated_rel_opt(pobj, "scripts_dir", &ctx)?;
+        let bins = take_bundle_mappings(pobj, "bins", &ctx)?;
+        let files = take_bundle_mappings(pobj, "files", &ctx)?;
+        let scripts = take_bundle_mappings(pobj, "scripts", &ctx)?;
+
+        packages.push(BundlePackageEntry {
+            manifest,
+            bin_dir,
+            files_dir,
+            scripts_dir,
+            bins,
+            files,
+            scripts,
+        });
+    }
+
+    let meta = match obj.remove("meta") {
+        None | Some(Value::Null) => None,
+        Some(meta_val) => {
+            let parsed_meta = parse_manifest_value(meta_val)?;
+            if parsed_meta.package.kind != PackageKind::Meta {
+                return Err(CoreError::Manifest(format!(
+                    "bundle.meta.package.kind must be \"meta\" (got {:?})",
+                    parsed_meta.package.kind
+                )));
+            }
+            if !seen_ids.insert((
+                parsed_meta.package.id.as_str().to_owned(),
+                parsed_meta.package.version.clone(),
+            )) {
+                return Err(CoreError::Manifest(format!(
+                    "duplicate package ({}, {}) between bundle.packages and bundle.meta",
+                    parsed_meta.package.id, parsed_meta.package.version
+                )));
+            }
+            Some(parsed_meta)
+        }
+    };
+
+    Ok(EvaluatedBundle { packages, meta })
+}
+
+fn take_validated_rel_opt(
+    obj: &mut Map<String, Value>,
+    key: &str,
+    ctx: &str,
+) -> Outcome<Option<String>> {
+    match obj.remove(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            validate_relative_path(&raw)?;
+            Ok(Some(raw))
+        }
+        Some(_) => Err(CoreError::Manifest(format!("{ctx}.{key} must be a string"))),
+    }
+}
+
+fn take_bundle_mappings(
+    obj: &mut Map<String, Value>,
+    key: &str,
+    ctx: &str,
+) -> Outcome<Vec<BundleFileMapping>> {
+    match obj.remove(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(val) => {
+            let mappings: Vec<BundleFileMapping> = serde_json::from_value(val)
+                .map_err(|e| CoreError::Manifest(format!("invalid {ctx}.{key}: {e}")))?;
+            for m in &mappings {
+                validate_relative_path(&m.src)?;
+                if let Some(ref dest) = m.dest {
+                    validate_relative_path(dest)?;
+                }
+            }
+            Ok(mappings)
+        }
+    }
 }
 
 fn normalize_config_vfs_rel(raw: &str) -> Outcome<String> {
@@ -296,7 +577,14 @@ fn collect_helper_scripts(
         if meta.is_dir() {
             if matches!(
                 name_str,
-                "bin" | "files" | "scripts" | "node_modules" | ".git" | "target"
+                "bin"
+                    | "files"
+                    | "scripts"
+                    | "dist"
+                    | "targets"
+                    | "node_modules"
+                    | ".git"
+                    | "target"
             ) || name_str.starts_with('.')
             {
                 continue;
@@ -326,12 +614,18 @@ fn collect_helper_scripts(
 }
 
 fn collect_dir_files(dir: &Path, prefix: &str, out: &mut BTreeSet<String>) -> Outcome<()> {
+    if out.len() >= MAX_DIR_FILES {
+        return Ok(());
+    }
     let mut children = Vec::new();
     for entry in fs::read_dir(dir)? {
         children.push(entry?);
     }
     children.sort_by_key(|e| e.file_name());
     for entry in children {
+        if out.len() >= MAX_DIR_FILES {
+            break;
+        }
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
         if meta.file_type().is_symlink() {
@@ -354,9 +648,11 @@ fn render_config_runner_js(entry_specifier: &str) -> String {
     let escaped = entry_specifier.replace('\\', "\\\\").replace('"', "\\\"");
     format!(
         r#"import {{ getConfigContextJson, submitConfigJson }} from "vaelget:config-internal";
-import {{ defineConfig }} from "vaelget:config";
+import {{ defineConfig, defineBundle, defineTargetMatrix }} from "vaelget:config";
 
 globalThis.defineConfig = defineConfig;
+globalThis.defineBundle = defineBundle;
+globalThis.defineTargetMatrix = defineTargetMatrix;
 
 const ctx = JSON.parse(getConfigContextJson());
 const pkgMod = await import("{escaped}");
@@ -368,7 +664,7 @@ if (typeof value === "function") {{
 
 if (value === null || typeof value !== "object" || Array.isArray(value)) {{
   throw new TypeError(
-    "vpkg config must export default (or named `config`) as a manifest object or factory function"
+    "vpkg config must export default (or named `config`) as a manifest/bundle object or factory function"
   );
 }}
 

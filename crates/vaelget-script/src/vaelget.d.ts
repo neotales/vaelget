@@ -396,6 +396,78 @@ export type ConfigFactory<T extends VaelManifestConfig = VaelManifestConfig> = (
   ctx: ConfigEvalContext,
 ) => T | Promise<T>;
 
+export interface BundleFileMapping {
+  src: string;
+  dest?: string;
+  executable?: boolean;
+}
+
+export interface BundlePackageConfig {
+  manifest: VaelManifestConfig;
+  binDir?: string;
+  bin_dir?: string;
+  filesDir?: string;
+  files_dir?: string;
+  scriptsDir?: string;
+  scripts_dir?: string;
+  bins?: BundleFileMapping[];
+  files?: BundleFileMapping[];
+  scripts?: BundleFileMapping[];
+}
+
+export interface VaelBundleConfig {
+  packages: BundlePackageConfig[];
+  meta?: VaelManifestConfig;
+}
+
+export type BundleFactory<T extends VaelBundleConfig = VaelBundleConfig> = (
+  ctx: ConfigEvalContext,
+) => T | Promise<T>;
+
+export interface TargetMatrixEntry {
+  os: TargetOs;
+  arch: TargetArch;
+  abi?: string;
+  id?: string;
+  name?: string;
+  versionReq?: string;
+  version_req?: string;
+  binDir?: string;
+  bin_dir?: string;
+  filesDir?: string;
+  files_dir?: string;
+  scriptsDir?: string;
+  scripts_dir?: string;
+  bins?: BundleFileMapping[];
+  files?: BundleFileMapping[];
+  scripts?: BundleFileMapping[];
+  install?: InstallSpecConfig;
+  demands?: ManifestDemandsConfig;
+  dependencies?: DependencySpecConfig[];
+}
+
+export interface TargetMatrixConfig {
+  schemaVersion?: 1;
+  schema_version?: 1;
+  package: Omit<PackageMetadataConfig, "kind">;
+  demands?: ManifestDemandsConfig;
+  dependencies?: DependencySpecConfig[];
+  filesDir?: string;
+  files_dir?: string;
+  scriptsDir?: string;
+  scripts_dir?: string;
+  install?: InstallSpecConfig | ((target: TargetMatrixEntry) => InstallSpecConfig);
+  versionReq?: string;
+  version_req?: string;
+  targets: TargetMatrixEntry[];
+  extraMetaTargets?: MetaTargetConfig[];
+  extra_meta_targets?: MetaTargetConfig[];
+}
+
+export type TargetMatrixFactory<T extends TargetMatrixConfig = TargetMatrixConfig> = (
+  ctx: ConfigEvalContext,
+) => T | Promise<T>;
+
 export interface VaelInstallSdk {
   readonly context: {
     readonly packageId: string;
@@ -506,6 +578,12 @@ declare module "vaelget:config" {
     readonly EXTERNAL: "external";
   };
   export function defineConfig<T extends VaelManifestConfig>(config: T | ConfigFactory<T>): T | ConfigFactory<T>;
+  export function defineBundle<T extends VaelBundleConfig>(
+    bundle: T | BundleFactory<T>,
+  ): T | BundleFactory<T>;
+  export function defineTargetMatrix<T extends TargetMatrixConfig>(
+    spec: T | TargetMatrixFactory<T>,
+  ): VaelBundleConfig | TargetMatrixFactory<T>;
   export function matrix<Axes extends Record<string, readonly unknown[]>>(
     axes: Axes,
   ): Array<{ [K in keyof Axes]: Axes[K][number] }>;
@@ -515,6 +593,8 @@ declare module "vaelget:config" {
   ): Out[];
   const _default: {
     defineConfig: typeof defineConfig;
+    defineBundle: typeof defineBundle;
+    defineTargetMatrix: typeof defineTargetMatrix;
     matrix: typeof matrix;
     OS: typeof OS;
     ARCH: typeof ARCH;
@@ -532,4 +612,10 @@ declare global {
   function defineConfig<T extends VaelManifestConfig>(
     config: T | ConfigFactory<T>,
   ): T | ConfigFactory<T>;
+  function defineBundle<T extends VaelBundleConfig>(
+    bundle: T | BundleFactory<T>,
+  ): T | BundleFactory<T>;
+  function defineTargetMatrix<T extends TargetMatrixConfig>(
+    spec: T | TargetMatrixFactory<T>,
+  ): VaelBundleConfig | TargetMatrixFactory<T>;
 }

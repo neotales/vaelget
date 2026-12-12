@@ -41,6 +41,179 @@ export function defineConfig(config) {
   return config;
 }
 
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !isArray(value);
+}
+
+export function defineBundle(bundleOrFactory) {
+  if (typeof bundleOrFactory === "function") {
+    return async function evaluatedBundleFactory(ctx) {
+      const out = await bundleOrFactory(ctx);
+      if (!isPlainObject(out)) {
+        throw new TypeError(
+          "defineBundle factory must return a bundle object with { packages, meta? }",
+        );
+      }
+      return { ...out, __vaelgetKind: "bundle" };
+    };
+  }
+  if (!isPlainObject(bundleOrFactory)) {
+    throw new TypeError(
+      "defineBundle expects a bundle object { packages, meta? } or (ctx) => bundle function",
+    );
+  }
+  return { ...bundleOrFactory, __vaelgetKind: "bundle" };
+}
+
+function buildTargetMatrix(spec) {
+  if (!isPlainObject(spec)) {
+    throw new TypeError(
+      "defineTargetMatrix expects a matrix specification object",
+    );
+  }
+  if (!isPlainObject(spec.package)) {
+    throw new TypeError(
+      "defineTargetMatrix requires a `package` metadata object",
+    );
+  }
+  if (!isArray(spec.targets) || spec.targets.length === 0) {
+    throw new TypeError(
+      "defineTargetMatrix requires a non-empty `targets` array",
+    );
+  }
+
+  const schemaVersion = spec.schemaVersion ?? spec.schema_version ?? 1;
+  const baseId = spec.package.id;
+  if (typeof baseId !== "string" || baseId.length === 0) {
+    throw new TypeError("defineTargetMatrix requires package.id");
+  }
+  const baseName = spec.package.name ?? baseId;
+  const version = spec.package.version;
+  if (typeof version !== "string" || version.length === 0) {
+    throw new TypeError("defineTargetMatrix requires package.version");
+  }
+  const defaultVersionReq =
+    spec.versionReq ?? spec.version_req ?? `=${version}`;
+  const sharedFilesDir = spec.filesDir ?? spec.files_dir;
+  const sharedScriptsDir = spec.scriptsDir ?? spec.scripts_dir;
+
+  const packages = [];
+  const metaTargets = [];
+
+  for (let i = 0; i < spec.targets.length; i += 1) {
+    const entry = spec.targets[i];
+    if (!isPlainObject(entry)) {
+      throw new TypeError(`defineTargetMatrix target[${i}] must be an object`);
+    }
+    if (typeof entry.os !== "string" || typeof entry.arch !== "string") {
+      throw new TypeError(
+        `defineTargetMatrix target[${i}] requires string \`os\` and \`arch\``,
+      );
+    }
+
+    const suffix = entry.abi
+      ? `${entry.os}-${entry.arch}-${entry.abi}`
+      : `${entry.os}-${entry.arch}`;
+    const targetId = entry.id ?? `${baseId}-${suffix}`;
+    const targetName =
+      entry.name ??
+      (entry.abi
+        ? `${baseName} (${entry.os}/${entry.arch}/${entry.abi})`
+        : `${baseName} (${entry.os}/${entry.arch})`);
+
+    let install;
+    if (typeof spec.install === "function") {
+      const fromFn = spec.install(entry);
+      install =
+        entry.install !== undefined
+          ? { ...(fromFn ?? {}), ...entry.install }
+          : fromFn;
+    } else {
+      install = entry.install ?? spec.install;
+    }
+
+    const demands = entry.demands ?? spec.demands;
+    const dependencies = entry.dependencies ?? spec.dependencies;
+
+    const manifest = {
+      schemaVersion,
+      package: {
+        ...spec.package,
+        id: targetId,
+        name: targetName,
+        version,
+        kind: KIND.PACKAGE,
+      },
+      ...(demands !== undefined ? { demands } : {}),
+      ...(dependencies !== undefined ? { dependencies } : {}),
+      ...(install !== undefined ? { install } : {}),
+    };
+
+    const binDir = entry.binDir ?? entry.bin_dir;
+    const filesDir = entry.filesDir ?? entry.files_dir ?? sharedFilesDir;
+    const scriptsDir =
+      entry.scriptsDir ?? entry.scripts_dir ?? sharedScriptsDir;
+
+    pushArray.call(packages, {
+      manifest,
+      ...(binDir !== undefined ? { binDir } : {}),
+      ...(filesDir !== undefined ? { filesDir } : {}),
+      ...(scriptsDir !== undefined ? { scriptsDir } : {}),
+      ...(entry.bins !== undefined ? { bins: entry.bins } : {}),
+      ...(entry.files !== undefined ? { files: entry.files } : {}),
+      ...(entry.scripts !== undefined ? { scripts: entry.scripts } : {}),
+    });
+
+    pushArray.call(metaTargets, {
+      os: entry.os,
+      arch: entry.arch,
+      ...(entry.abi ? { abi: entry.abi } : {}),
+      package: targetId,
+      version: entry.versionReq ?? entry.version_req ?? defaultVersionReq,
+    });
+  }
+
+  const extraMeta = spec.extraMetaTargets ?? spec.extra_meta_targets;
+  if (extraMeta !== undefined) {
+    if (!isArray(extraMeta)) {
+      throw new TypeError(
+        "defineTargetMatrix extraMetaTargets must be an array",
+      );
+    }
+    for (let i = 0; i < extraMeta.length; i += 1) {
+      pushArray.call(metaTargets, extraMeta[i]);
+    }
+  }
+
+  const meta = {
+    schemaVersion,
+    package: {
+      ...spec.package,
+      id: baseId,
+      name: baseName,
+      version,
+      kind: KIND.META,
+    },
+    targets: metaTargets,
+  };
+
+  return {
+    __vaelgetKind: "bundle",
+    packages,
+    meta,
+  };
+}
+
+export function defineTargetMatrix(specOrFactory) {
+  if (typeof specOrFactory === "function") {
+    return async function evaluatedMatrixFactory(ctx) {
+      const spec = await specOrFactory(ctx);
+      return buildTargetMatrix(spec);
+    };
+  }
+  return buildTargetMatrix(specOrFactory);
+}
+
 export function matrix(axes, mapFn) {
   if (axes === null || typeof axes !== "object" || isArray(axes)) {
     throw new TypeError("matrix(axes, mapFn?) expects a plain object of arrays");
@@ -105,6 +278,8 @@ export function matrix(axes, mapFn) {
 
 export default freeze({
   defineConfig,
+  defineBundle,
+  defineTargetMatrix,
   matrix,
   OS,
   ARCH,

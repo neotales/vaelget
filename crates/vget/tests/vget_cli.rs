@@ -1070,3 +1070,258 @@ bin = "offline-ext"
     assert!(!blocked_install.status.success());
     assert!(String::from_utf8_lossy(&blocked_install.stderr).contains("allowed_external_hosts"));
 }
+
+#[test]
+fn multi_target_vpkg_bundle_validate_render_pack_publish_resolve_and_install() {
+    let tmp = tempdir().unwrap();
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+
+    let multi_dir = repo_root.join("examples/multi-target-vpkg");
+    let multi_ts = multi_dir.join("vpkg.ts");
+    let loop_dir = repo_root.join("examples/loop-bundle-vpkg");
+    let loop_ts = loop_dir.join("vpkg.ts");
+    let ext_ts = repo_root.join("examples/matrix-external/vpkg.ts");
+
+    // 1. Validate all three new `vpkg.ts` examples directly via `vget validate`.
+    for path in [&multi_ts, &loop_ts, &ext_ts] {
+        let out = Command::new(vget_bin())
+            .args(["validate"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "vget validate failed for {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 2. Render `multi-target-vpkg/vpkg.ts` manifests into a directory and verify `--check`.
+    let rendered_dir = tmp.path().join("rendered-manifests");
+    let render_out = Command::new(vget_bin())
+        .args(["render"])
+        .arg(&multi_ts)
+        .arg("--out-dir")
+        .arg(&rendered_dir)
+        .output()
+        .unwrap();
+    assert!(
+        render_out.status.success(),
+        "render bundle failed: {}",
+        String::from_utf8_lossy(&render_out.stderr)
+    );
+    for expected_toml in [
+        "vael-cli-linux-x86_64-1.0.0.toml",
+        "vael-cli-linux-x86_64-musl-1.0.0.toml",
+        "vael-cli-linux-aarch64-1.0.0.toml",
+        "vael-cli-macos-aarch64-1.0.0.toml",
+        "vael-cli-windows-x86_64-1.0.0.toml",
+        "vael-cli-1.0.0.toml",
+    ] {
+        assert!(
+            rendered_dir.join(expected_toml).is_file(),
+            "missing rendered manifest {expected_toml}"
+        );
+    }
+    let check_out = Command::new(vget_bin())
+        .args(["render"])
+        .arg(&multi_ts)
+        .arg("--out-dir")
+        .arg(&rendered_dir)
+        .arg("--check")
+        .output()
+        .unwrap();
+    assert!(
+        check_out.status.success(),
+        "render --check failed: {}",
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+
+    // 3. Pack all OS/arch `.vpkg` archives + `meta` manifest from `examples/multi-target-vpkg`.
+    let dist_out = tmp.path().join("packed-multi");
+    let pack_out = Command::new(vget_bin())
+        .args(["pack"])
+        .arg(&multi_dir)
+        .arg("--out-dir")
+        .arg(&dist_out)
+        .output()
+        .unwrap();
+    assert!(
+        pack_out.status.success(),
+        "vget pack bundle failed: {}",
+        String::from_utf8_lossy(&pack_out.stderr)
+    );
+    for expected_vpkg in [
+        "vael-cli-linux-x86_64-1.0.0.vpkg",
+        "vael-cli-linux-x86_64-musl-1.0.0.vpkg",
+        "vael-cli-linux-aarch64-1.0.0.vpkg",
+        "vael-cli-macos-aarch64-1.0.0.vpkg",
+        "vael-cli-windows-x86_64-1.0.0.vpkg",
+    ] {
+        assert!(
+            dist_out.join(expected_vpkg).is_file(),
+            "missing packed archive {expected_vpkg}"
+        );
+    }
+    assert!(dist_out.join("vael-cli-1.0.0.toml").is_file());
+
+    // Inspect Linux and Windows archives to verify distinct payloads + shared `files/`.
+    let inspect_linux = Command::new(vget_bin())
+        .args(["inspect"])
+        .arg(dist_out.join("vael-cli-linux-x86_64-1.0.0.vpkg"))
+        .output()
+        .unwrap();
+    assert!(inspect_linux.status.success());
+    let linux_stdout = String::from_utf8_lossy(&inspect_linux.stdout);
+    assert!(linux_stdout.contains("bin/vael-cli"));
+    assert!(linux_stdout.contains("files/completions/vael-cli.bash"));
+
+    let inspect_win = Command::new(vget_bin())
+        .args(["inspect"])
+        .arg(dist_out.join("vael-cli-windows-x86_64-1.0.0.vpkg"))
+        .output()
+        .unwrap();
+    assert!(inspect_win.status.success());
+    assert!(String::from_utf8_lossy(&inspect_win.stdout).contains("bin/vael-cli.exe"));
+
+    // 4. Publish the whole `vpkg.ts` bundle into a local registry in one command.
+    let reg_dir = tmp.path().join("bundle-registry");
+    assert!(
+        Command::new(vget_bin())
+            .args(["registry", "init"])
+            .arg(&reg_dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let pub_out = Command::new(vget_bin())
+        .args(["registry", "publish"])
+        .arg(&reg_dir)
+        .arg(&multi_ts)
+        .output()
+        .unwrap();
+    assert!(
+        pub_out.status.success(),
+        "registry publish bundle failed: {}",
+        String::from_utf8_lossy(&pub_out.stderr)
+    );
+
+    // 5. Resolve `vael-cli` metapackage across Linux glibc, Linux musl, macOS arm64, Windows x64, and Windows arm64 (ospm).
+    for (os, arch, abi, expected_sub) in [
+        ("linux", "x86_64", Some("gnu"), "vael-cli-linux-x86_64"),
+        (
+            "linux",
+            "x86_64",
+            Some("musl"),
+            "vael-cli-linux-x86_64-musl",
+        ),
+        ("macos", "aarch64", None, "vael-cli-macos-aarch64"),
+        ("windows", "x86_64", None, "vael-cli-windows-x86_64"),
+        ("windows", "aarch64", None, "NeoTales.VaelCli"),
+    ] {
+        let mut cmd = Command::new(vget_bin());
+        cmd.arg("--registry")
+            .arg(&reg_dir)
+            .args(["--os", os, "--arch", arch]);
+        if let Some(abi_val) = abi {
+            cmd.args(["--abi", abi_val]);
+        }
+        let res = cmd
+            .args(["registry", "resolve", "vael-cli"])
+            .output()
+            .unwrap();
+        assert!(
+            res.status.success(),
+            "resolve failed for {os}/{arch}/{abi:?}: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        assert!(
+            stdout.contains(expected_sub),
+            "expected `{expected_sub}` in resolve output for {os}/{arch}/{abi:?}, got:\n{stdout}"
+        );
+    }
+
+    // 6. Install `vael-cli` via metapackage resolution into an isolated --root sandbox.
+    let sandbox_multi = tmp.path().join("sandbox-multi");
+    let inst_multi = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&sandbox_multi)
+        .arg("--registry")
+        .arg(&reg_dir)
+        .args(["--os", "linux", "--arch", "x86_64", "install", "vael-cli"])
+        .output()
+        .unwrap();
+    assert!(
+        inst_multi.status.success(),
+        "install vael-cli failed: {}",
+        String::from_utf8_lossy(&inst_multi.stderr)
+    );
+    assert!(sandbox_multi.join("user/bin/vael-cli").is_file());
+    assert!(
+        sandbox_multi
+            .join("user/completions/bash/vael-cli")
+            .is_file()
+    );
+    assert!(sandbox_multi.join("user/man/man1/vael-cli.1").is_file());
+
+    // 7. Pack, publish, and install `examples/loop-bundle-vpkg` (`forge`) into a sandbox root.
+    let loop_dist = tmp.path().join("packed-loop");
+    let loop_pack = Command::new(vget_bin())
+        .args(["pack"])
+        .arg(&loop_dir)
+        .arg("--out-dir")
+        .arg(&loop_dist)
+        .output()
+        .unwrap();
+    assert!(
+        loop_pack.status.success(),
+        "pack loop-bundle-vpkg failed: {}",
+        String::from_utf8_lossy(&loop_pack.stderr)
+    );
+    for expected in [
+        "forge-linux-x86_64-0.4.0.vpkg",
+        "forge-macos-aarch64-0.4.0.vpkg",
+        "forge-windows-x86_64-0.4.0.vpkg",
+        "forge-0.4.0.toml",
+    ] {
+        assert!(loop_dist.join(expected).is_file(), "missing {expected}");
+    }
+
+    let loop_pub = Command::new(vget_bin())
+        .args(["registry", "publish"])
+        .arg(&reg_dir)
+        .arg(&loop_dir)
+        .output()
+        .unwrap();
+    assert!(
+        loop_pub.status.success(),
+        "publish loop-bundle-vpkg failed: {}",
+        String::from_utf8_lossy(&loop_pub.stderr)
+    );
+
+    let sandbox_loop = tmp.path().join("sandbox-loop");
+    let inst_loop = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&sandbox_loop)
+        .arg("--registry")
+        .arg(&reg_dir)
+        .args(["--os", "linux", "--arch", "x86_64", "install", "forge"])
+        .output()
+        .unwrap();
+    assert!(
+        inst_loop.status.success(),
+        "install forge failed: {}",
+        String::from_utf8_lossy(&inst_loop.stderr)
+    );
+    assert!(sandbox_loop.join("user/bin/forge").is_file());
+    assert!(
+        sandbox_loop
+            .join("user/config/forge-linux-x86_64/forge.toml")
+            .is_file()
+    );
+}
