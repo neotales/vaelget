@@ -249,16 +249,15 @@ fn resolves_platform_roots_for_all_oses_and_sandbox() {
         Path::new("/tmp/vg-sandbox/user/mime")
     );
 
+    let home = std::env::current_dir().unwrap().join("fixture-home");
     let bin = resolve_bin_root(
         InstallScope::User,
         BinRootOverrides::default(),
-        BinRootPlatform::Unix {
-            home: Some(Path::new("/home/alice")),
-        },
-        Path::new("/work"),
+        BinRootPlatform::Unix { home: Some(&home) },
+        &std::env::current_dir().unwrap().join("work"),
     )
     .unwrap();
-    assert_eq!(bin.path(), Path::new("/home/alice/.local/bin"));
+    assert_eq!(bin.path(), home.join(".local/bin"));
 }
 
 #[test]
@@ -334,46 +333,44 @@ fn resolves_versioned_side_by_side_and_extended_roots() {
 
 #[test]
 fn xdg_paths_and_vaelget_policy_config_work() {
-    let home = Path::new("/home/alice");
+    let fixture = std::env::current_dir().unwrap().join("xdg-fixture");
+    let home = fixture.join("home");
+    let config = fixture.join("config");
+    let state = fixture.join("state");
+    let runtime = fixture.join("runtime");
     let custom_desktop = parse_xdg_user_dirs_desktop(
         "# comment\nXDG_DOWNLOAD_DIR=\"$HOME/Downloads\"\nXDG_DESKTOP_DIR=\"$HOME/MyDesktop\"\n",
-        home,
+        &home,
     )
     .unwrap();
-    assert_eq!(custom_desktop, Path::new("/home/alice/MyDesktop"));
+    assert_eq!(custom_desktop, home.join("MyDesktop"));
 
     // Relative XDG_* paths are ignored per Freedesktop XDG Base Directory Specification.
     let bases = PlatformEnvBases {
         home: Some(home.to_path_buf()),
         xdg_data_home: Some("relative/data".into()),
-        xdg_config_home: Some("/xdg/config".into()),
-        xdg_state_home: Some("/xdg/state".into()),
-        xdg_runtime_dir: Some("/run/user/1000".into()),
+        xdg_config_home: Some(config.clone()),
+        xdg_state_home: Some(state.clone()),
+        xdg_runtime_dir: Some(runtime.clone()),
         xdg_desktop_dir: Some(custom_desktop),
         ..Default::default()
     };
     let xdg = bases.xdg_paths().unwrap();
-    assert_eq!(xdg.data_home, Path::new("/home/alice/.local/share"));
-    assert_eq!(xdg.config_home, Path::new("/xdg/config"));
-    assert_eq!(xdg.state_home, Path::new("/xdg/state"));
-    assert_eq!(
-        xdg.runtime_dir.as_deref(),
-        Some(Path::new("/run/user/1000"))
-    );
-    assert_eq!(xdg.desktop_dir, Path::new("/home/alice/MyDesktop"));
-    assert_eq!(
-        xdg.applications_dir,
-        Path::new("/home/alice/.local/share/applications")
-    );
+    assert_eq!(xdg.data_home, home.join(".local/share"));
+    assert_eq!(xdg.config_home, config);
+    assert_eq!(xdg.state_home, state);
+    assert_eq!(xdg.runtime_dir.as_deref(), Some(runtime.as_path()));
+    assert_eq!(xdg.desktop_dir, home.join("MyDesktop"));
+    assert_eq!(xdg.applications_dir, home.join(".local/share/applications"));
 
     let cfg_path =
         PlatformRoots::vaelget_config_path(InstallScope::User, TargetOs::Linux, &bases, None)
             .unwrap();
-    assert_eq!(cfg_path, Path::new("/xdg/config/vaelget/config.toml"));
+    assert_eq!(cfg_path, config.join("vaelget/config.toml"));
     let db_path =
         PlatformRoots::vaelget_state_db_path(InstallScope::User, TargetOs::Linux, &bases, None)
             .unwrap();
-    assert_eq!(db_path, Path::new("/xdg/state/vaelget/state.sqlite"));
+    assert_eq!(db_path, state.join("vaelget/state.sqlite"));
 
     let default_cfg = parse_vaelget_config(&VaelgetConfig::to_default_toml()).unwrap();
     assert!(!default_cfg.demands.auto_accept_all);

@@ -273,6 +273,8 @@ pub fn ensure_removable_permissions(path: &Path) -> Outcome<()> {
     {
         let mut perms = meta.permissions();
         if perms.readonly() {
+            // Clearing Windows' read-only attribute does not make files world-writable.
+            #[allow(clippy::permissions_set_readonly_false)]
             perms.set_readonly(false);
             fs::set_permissions(path, perms)?;
         }

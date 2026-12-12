@@ -1,6 +1,8 @@
 //! Machine profile planning and resumable convergence.
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Stdio;
 use vaelget_core::{CoreError, InstallScope, Outcome, PackageId, TargetTriple, sha256_hex};
 use vaelget_manifest::{

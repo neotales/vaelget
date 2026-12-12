@@ -13,6 +13,7 @@ use vaelget_core::{
     TargetTriple, sha256_hex,
 };
 use vaelget_installer::download::fetch_and_extract_external;
+#[cfg(target_os = "linux")]
 use vaelget_installer::process_kill::kill_matching_processes;
 use vaelget_installer::{
     BinaryInstall, InstallOptions, PackageSource, PrepareOptions, activate_version, execute_plan,
@@ -1120,7 +1121,8 @@ fn project_scope_install_side_by_side_and_strip_dir_from_path() {
         Some(&project),
     )
     .unwrap();
-    assert!(shims.join("hello").exists());
+    let shim = shims.join(if cfg!(windows) { "hello.cmd" } else { "hello" });
+    assert!(shim.exists());
     let unrelated = tmp.path().join("other");
     let path = std::env::join_paths([&unrelated, &shims]).unwrap();
     let stripped = strip_dir_from_path(&path.to_string_lossy(), &shims);
@@ -1139,7 +1141,7 @@ fn project_scope_install_side_by_side_and_strip_dir_from_path() {
         &mut journal,
     )
     .unwrap();
-    assert!(!shims.join("hello").exists());
+    assert!(!shim.exists());
 }
 
 #[test]
@@ -1812,6 +1814,11 @@ src = "bin/hearth-tool"
     let archive_bytes = build_tar_gz(&[("ext/bin/tool", b"#!/bin/sh\necho ext\n", 0o755)]);
     fs::write(&archive_path, &archive_bytes).unwrap();
     let archive_sha = sha256_hex(&archive_bytes);
+    let archive_url = format!(
+        "file://{}{}",
+        if cfg!(windows) { "/" } else { "" },
+        archive_path.display().to_string().replace('\\', "/")
+    );
 
     let ext_toml = format!(
         r#"
@@ -1826,7 +1833,7 @@ kind = "external"
 [[sources]]
 os = "linux"
 arch = "x86_64"
-url = "file://{}"
+url = "{}"
 format = "tar.gz"
 strip_components = 1
 sha256 = "{}"
@@ -1834,8 +1841,7 @@ sha256 = "{}"
 [[install.bins]]
 src = "bin/tool"
 "#,
-        archive_path.display(),
-        archive_sha
+        archive_url, archive_sha
     );
     let (ext_bytes, ext_meta) = VpkgBuilder::from_toml(ext_toml)
         .unwrap()
@@ -1926,6 +1932,7 @@ fn side_by_side_multi_version_installs_switch_shims_and_uninstall_cleanly() {
     assert!(
         fs::read_to_string(&shim_path)
             .unwrap()
+            .replace('\\', "/")
             .contains("mytool/1.0.0/bin/mytool")
     );
 
@@ -1959,6 +1966,7 @@ fn side_by_side_multi_version_installs_switch_shims_and_uninstall_cleanly() {
     assert!(
         fs::read_to_string(&shim_path)
             .unwrap()
+            .replace('\\', "/")
             .contains("mytool/2.0.0/bin/mytool")
     );
 
@@ -1977,6 +1985,7 @@ fn side_by_side_multi_version_installs_switch_shims_and_uninstall_cleanly() {
     assert!(
         fs::read_to_string(&shim_path)
             .unwrap()
+            .replace('\\', "/")
             .contains("mytool/1.0.0/bin/mytool")
     );
 
@@ -1999,6 +2008,7 @@ fn side_by_side_multi_version_installs_switch_shims_and_uninstall_cleanly() {
     assert!(
         fs::read_to_string(&shim_path)
             .unwrap()
+            .replace('\\', "/")
             .contains("mytool/2.0.0/bin/mytool")
     );
 

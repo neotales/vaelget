@@ -1194,7 +1194,12 @@ fn managed_env_actions_are_rendered_for_all_shells() {
         let output = scope_run(&project, &root, &["env", "--shell", shell]);
         assert!(output.contains("SCOPES_TEST"), "{shell}: {output}");
         assert!(output.contains("hello world"), "{shell}: {output}");
-        assert!(output.contains(path.to_str().unwrap()), "{shell}: {output}");
+        let normalized_output = output.replace("\\\\", "/").replace('\\', "/");
+        let normalized_path = path.to_string_lossy().replace('\\', "/");
+        assert!(
+            normalized_output.contains(&normalized_path),
+            "{shell}: {output}"
+        );
     }
 }
 
@@ -1529,6 +1534,11 @@ fn external_manifest_downloads_verifies_sha256_and_installs() {
     let archive_bytes = enc.finish().unwrap();
     fs::write(&archive_path, &archive_bytes).unwrap();
     let sha = sha256_hex(&archive_bytes);
+    let archive_url_path = format!(
+        "{}{}",
+        if cfg!(windows) { "/" } else { "" },
+        archive_path.display().to_string().replace('\\', "/")
+    );
 
     fs::write(
         &manifest_path,
@@ -1553,7 +1563,7 @@ verify_bin = "extbin"
 [[install.bins]]
 src = "extbin"
 "#,
-            url = archive_path.display()
+            url = archive_url_path
         ),
     )
     .unwrap();
@@ -1600,7 +1610,7 @@ strip_components = 1
 [[install.bins]]
 src = "extbin"
 "#,
-            url = archive_path.display(),
+            url = archive_url_path,
             bad_sha = "0".repeat(64)
         ),
     )
@@ -1851,7 +1861,11 @@ fn cli_demands_pack_bin_side_by_side_use_versions_and_machine_scope() {
             .success()
     );
     let shim_after_use = fs::read_to_string(install_root.join("user/bin/tiny")).unwrap();
-    assert!(shim_after_use.contains("tiny/1.0.0/bin/tiny"));
+    assert!(
+        shim_after_use
+            .replace('\\', "/")
+            .contains("tiny/1.0.0/bin/tiny")
+    );
 
     assert!(
         Command::new(vget_bin())
@@ -1877,7 +1891,11 @@ fn cli_demands_pack_bin_side_by_side_use_versions_and_machine_scope() {
             .exists()
     );
     let shim_after_un = fs::read_to_string(install_root.join("user/bin/tiny")).unwrap();
-    assert!(shim_after_un.contains("tiny/2.0.0/bin/tiny"));
+    assert!(
+        shim_after_un
+            .replace('\\', "/")
+            .contains("tiny/2.0.0/bin/tiny")
+    );
 
     // 5. `--scope machine` installs into global/machine sandbox paths.
     assert!(

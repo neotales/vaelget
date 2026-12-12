@@ -2,6 +2,8 @@
 //! `<registry_root>/registry.json` in sandbox/cross-platform mode) with exact
 //! pre-mutation snapshots for rollback and uninstall.
 
+#[cfg(windows)]
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -166,10 +168,12 @@ pub fn revert_registry_value(rec: &RegValueRecord) -> Outcome<()> {
 
     #[cfg(windows)]
     {
-        return revert_live_windows_value(rec);
+        revert_live_windows_value(rec)
     }
     #[cfg(not(windows))]
-    Ok(())
+    {
+        Ok(())
+    }
 }
 
 /// Deletes a newly created subkey ONLY if empty (never deletes non-empty keys).
@@ -197,10 +201,12 @@ pub fn revert_registry_key(rec: &RegKeyRecord) -> Outcome<()> {
 
     #[cfg(windows)]
     {
-        return revert_live_windows_key(rec);
+        revert_live_windows_key(rec)
     }
     #[cfg(not(windows))]
-    Ok(())
+    {
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
@@ -278,7 +284,7 @@ fn write_winreg_value(key: &winreg::RegKey, name: &str, value: &RegistryValueDat
             key.set_raw_value(
                 name,
                 &RegValue {
-                    bytes,
+                    bytes: Cow::Owned(bytes),
                     vtype: REG_EXPAND_SZ,
                 },
             )?;
@@ -290,7 +296,7 @@ fn write_winreg_value(key: &winreg::RegKey, name: &str, value: &RegistryValueDat
             key.set_raw_value(
                 name,
                 &RegValue {
-                    bytes: bytes.clone(),
+                    bytes: Cow::Owned(bytes.clone()),
                     vtype: REG_BINARY,
                 },
             )?;
@@ -320,8 +326,10 @@ fn decode_winreg_raw(
         REG_MULTI_SZ => {
             let words: Vec<u16> = raw
                 .bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[a, b]| u16::from_le_bytes([*a, *b]))
                 .collect();
             let list = words
                 .split(|&w| w == 0)
@@ -330,16 +338,18 @@ fn decode_winreg_raw(
                 .collect();
             Ok(RegistryValueData::MultiString(list))
         }
-        REG_BINARY => Ok(RegistryValueData::Binary(raw.bytes.clone())),
-        _ => Ok(RegistryValueData::Binary(raw.bytes.clone())),
+        REG_BINARY => Ok(RegistryValueData::Binary(raw.bytes.to_vec())),
+        _ => Ok(RegistryValueData::Binary(raw.bytes.to_vec())),
     }
 }
 
 #[cfg(windows)]
 fn decode_utf16_single(bytes: &[u8]) -> String {
     let words: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[a, b]| u16::from_le_bytes([*a, *b]))
         .take_while(|&w| w != 0)
         .collect();
     String::from_utf16_lossy(&words)

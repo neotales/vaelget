@@ -111,6 +111,14 @@ pub fn download_to_path_with_hosts(
                 "file:// source URLs are disabled by policy".to_owned(),
             ));
         }
+        // A local Windows file URL has a leading slash before its drive letter.
+        #[cfg(windows)]
+        let file_path = if file_path.as_bytes().get(2) == Some(&b':') && file_path.starts_with('/')
+        {
+            &file_path[1..]
+        } else {
+            file_path
+        };
         let path = Path::new(file_path);
         let meta = fs::metadata(path)?;
         if meta.len() > MAX_DOWNLOAD_BYTES {
