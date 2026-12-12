@@ -18,17 +18,15 @@ use vaelget_core::{
     CoreError, InstallScope, Outcome, PackageId, SafeRoot, SigningKeyPair, TargetOs, TargetTriple,
     VerifyingKey, sha256_hex, validate_env_key, validate_filename, validate_relative_path,
 };
-use vaelget_installer::download::{
-    download_to_path_with_hosts, fetch_and_extract_external_with_hosts,
-};
+use vaelget_installer::download::download_to_path_with_hosts;
 use vaelget_installer::{
     BinaryInstall, CompiledPackage, PackageSource, PrepareOptions, activate_version_with_project,
-    commit_compiled_side_by_side_with_project, compile_actions, execute_plan,
-    inspect_source_manifest, install_binary, install_binary_side_by_side_with_project,
-    prepare_package, uninstall_package, uninstall_version_with_project, verify_package,
+    commit_compiled_side_by_side_with_project, execute_plan, inspect_source_manifest,
+    install_binary, install_binary_side_by_side_with_project, prepare_package, uninstall_package,
+    uninstall_version_with_project, verify_package,
 };
 use vaelget_manifest::{
-    DemandCategory, DemandRisk, InstallPlan, ManifestFormat, PackageKind, VaelManifest,
+    DemandCategory, DemandRisk, ManifestFormat, PackageKind, VaelManifest,
     privileged_script_modules, validate_script_module,
 };
 use vaelget_registry::{
@@ -559,15 +557,31 @@ fn run(cli: Cli) -> Outcome<()> {
                     )));
                 }
             }
-            for path in [out, &public_path] {
-                if fs::symlink_metadata(path).is_ok() {
-                    fs::remove_file(path)?;
-                }
+            if cli.force && fs::symlink_metadata(out).is_ok() {
+                fs::remove_file(out)?;
             }
             let key = SigningKeyPair::generate()?;
             key.write_private_key_file(out)?;
             let public = key.public_key();
-            fs::write(&public_path, format!("{}\n", public.to_encoded()))?;
+            if let Some(parent) = public_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent)?;
+            }
+            let text = format!("{}\n", public.to_encoded());
+            if cli.force {
+                let parent = public_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+                temp.write_all(text.as_bytes())?;
+                temp.persist(&public_path).map_err(|e| e.error)?;
+            } else {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&public_path)?
+                    .write_all(text.as_bytes())?;
+            }
             if cli.json {
                 println!(
                     "{}",
@@ -627,7 +641,9 @@ fn run(cli: Cli) -> Outcome<()> {
                     keys.extend(cfg.trust.keys_for_package(manifest.package.id.as_str())?);
                 } else {
                     for entry in cfg.trust.trusted_keys {
-                        keys.push(VerifyingKey::parse(&entry.public_key)?);
+                        if entry.packages.is_empty() || entry.packages.iter().any(|p| p == "*") {
+                            keys.push(VerifyingKey::parse(&entry.public_key)?);
+                        }
                     }
                 }
             }
@@ -638,7 +654,16 @@ fn run(cli: Cli) -> Outcome<()> {
                     serde_json::json!({"artifact": artifact, "verified": true, "key_id": key.key_id(), "public_key": key.to_encoded()})
                 );
             } else {
-                println!("verified {} with key {}", artifact.display(), key.key_id());
+                println!(
+                    "verified {} {} with key {}",
+                    if is_package_artifact(artifact) {
+                        "(package artifact)"
+                    } else {
+                        "(unscoped file)"
+                    },
+                    artifact.display(),
+                    key.key_id()
+                );
             }
             Ok(())
         }
@@ -802,6 +827,14 @@ fn run(cli: Cli) -> Outcome<()> {
             side_by_side,
             no_activate,
         } => {
+            if active_config(&cli, scope, project_root.as_deref())?
+                .trust
+                .require_signatures
+            {
+                return Err(CoreError::Installer(
+                    "install-bin installs an unsigned raw binary and is forbidden when [trust].require_signatures = true; pack and sign a .vpkg instead".into(),
+                ));
+            }
             if cli.root.is_none() && target.os != TargetOs::current() && !cli.dry_run {
                 return Err(CoreError::Installer(format!(
                     "refusing cross-OS install for {} on host {} without `--root <sandbox>`",
@@ -973,23 +1006,31 @@ fn run(cli: Cli) -> Outcome<()> {
             pubkey,
         } => {
             let cfg = active_config(&cli, scope, project_root.as_deref())?;
-            if *verify_sig || !pubkey.is_empty() || cfg.trust.require_signatures {
-                verify_target(tgt, &target, cli.registry.as_deref(), &cfg, pubkey)?;
-            }
             let staging = staging_dir(
                 scope,
                 project_root.as_deref(),
                 cli.root.as_deref(),
                 target.os,
             )?;
-            let compiled = prepare_target(
+            let input = prepare_input(
                 tgt,
-                scope,
                 &target,
                 cli.registry.as_deref(),
                 cli.allow_file_urls,
-                &PrepareOptions::default(),
                 staging.path(),
+                &cfg,
+                *verify_sig || !pubkey.is_empty() || cfg.trust.require_signatures,
+                pubkey,
+            )?;
+            let compiled = input.prepare(
+                staging.path(),
+                &PrepareOptions {
+                    scope,
+                    target: target.clone(),
+                    allow_file_urls: cli.allow_file_urls,
+                    allowed_external_hosts: cfg.network.allowed_external_hosts.clone(),
+                    ..PrepareOptions::default()
+                },
             )?;
             if cli.json {
                 println!(
@@ -1050,9 +1091,6 @@ fn run(cli: Cli) -> Outcome<()> {
                 )?,
             };
             let mut cfg = load_vaelget_config(&cfg_path)?;
-            if *verify_sig || !pubkey.is_empty() || cfg.trust.require_signatures {
-                verify_target(tgt, &target, cli.registry.as_deref(), &cfg, pubkey)?;
-            }
             if *no_desktop {
                 cfg.features.desktop_shortcuts = false;
             }
@@ -1080,60 +1118,37 @@ fn run(cli: Cli) -> Outcome<()> {
                 allowed_external_hosts: cfg.network.allowed_external_hosts.clone(),
             };
 
-            let inspected_manifest = inspect_target_manifest(
-                tgt,
-                scope,
-                &target,
-                cli.registry.as_deref(),
-                cli.allow_file_urls,
-            )?;
-
-            if let Some(ref manifest) = inspected_manifest {
-                prep_opts.accepted_script_modules = evaluate_and_confirm_demands(
-                    manifest,
-                    scope,
-                    &target,
-                    cli.root.is_some(),
-                    cli.dry_run,
-                    cli.yes,
-                    accept_script_modules,
-                    *interactive,
-                    &cfg.demands,
-                    &cfg.features,
-                    cli.json,
-                )?;
-            }
-
             let staging = staging_dir(
                 scope,
                 project_root.as_deref(),
                 cli.root.as_deref(),
                 target.os,
             )?;
-            let compiled = prepare_target(
+            let input = prepare_input(
                 tgt,
-                scope,
                 &target,
                 cli.registry.as_deref(),
                 cli.allow_file_urls,
-                &prep_opts,
                 staging.path(),
+                &cfg,
+                *verify_sig || !pubkey.is_empty() || cfg.trust.require_signatures,
+                pubkey,
             )?;
-            if inspected_manifest.is_none() {
-                let _ = evaluate_and_confirm_demands(
-                    &compiled.manifest,
-                    scope,
-                    &target,
-                    cli.root.is_some(),
-                    cli.dry_run,
-                    cli.yes,
-                    accept_script_modules,
-                    *interactive,
-                    &cfg.demands,
-                    &cfg.features,
-                    cli.json,
-                )?;
-            }
+            let manifest = input.manifest()?;
+            prep_opts.accepted_script_modules = evaluate_and_confirm_demands(
+                &manifest,
+                scope,
+                &target,
+                cli.root.is_some(),
+                cli.dry_run,
+                cli.yes,
+                accept_script_modules,
+                *interactive,
+                &cfg.demands,
+                &cfg.features,
+                cli.json,
+            )?;
+            let compiled = input.prepare(staging.path(), &prep_opts)?;
 
             if cli.dry_run {
                 if cli.json {
@@ -1159,16 +1174,6 @@ fn run(cli: Cli) -> Outcome<()> {
                     );
                 }
                 return Ok(());
-            }
-
-            if !cli.json && inspected_manifest.is_none() {
-                print!(
-                    "{}",
-                    compiled
-                        .manifest
-                        .demands_report(scope, &target)
-                        .format_human()
-                );
             }
 
             let db_path =
@@ -1926,58 +1931,6 @@ fn is_package_artifact(path: &Path) -> bool {
         })
 }
 
-fn verify_target(
-    target_arg: &str,
-    target: &TargetTriple,
-    registry: Option<&str>,
-    cfg: &VaelgetConfig,
-    pubkey: &[String],
-) -> Outcome<()> {
-    let path = Path::new(target_arg);
-    let (artifact, manifest) = if path.is_file() {
-        if !is_package_artifact(path) || is_config_script_path(path) {
-            return Err(CoreError::Archive(
-                "signature verification requires a local archive or manifest, not a config script"
-                    .into(),
-            ));
-        }
-        let manifest = if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("vpkg"))
-        {
-            inspect(path)?.manifest
-        } else {
-            VaelManifest::from_file(path)?
-        };
-        (path.to_path_buf(), manifest)
-    } else {
-        let reg = registry.ok_or_else(|| {
-            CoreError::Archive("signature verification requires a local artifact".into())
-        })?;
-        match RegistryClient::open(reg)?.resolve(&PackageId::new(target_arg)?, None, target)? {
-            ResolvedArtifact::Vpkg { location, .. } if !location.contains("://") => {
-                let path = PathBuf::from(location);
-                let manifest = inspect(&path)?.manifest;
-                (path, manifest)
-            }
-            _ => {
-                return Err(CoreError::Archive(
-                    "signature verification requires a local registry archive and sidecar".into(),
-                ));
-            }
-        }
-    };
-    let mut keys = parse_public_keys(pubkey)?;
-    keys.extend(cfg.trust.keys_for_package(manifest.package.id.as_str())?);
-    vaelget_vpkg::verify_artifact_signature(&artifact, None, &keys).map_err(|e| {
-        CoreError::Archive(format!(
-            "signature verification failed for {}: {e}",
-            artifact.display()
-        ))
-    })?;
-    Ok(())
-}
-
 fn inspect_target_manifest(
     target_arg: &str,
     _scope: InstallScope,
@@ -2233,134 +2186,239 @@ fn evaluate_and_confirm_demands(
     )))
 }
 
-fn prepare_target(
+enum PreparedInput {
+    VpkgBytes {
+        bytes: Vec<u8>,
+        expected_sha256: Option<String>,
+        label: String,
+    },
+    Manifest {
+        manifest: Box<VaelManifest>,
+        base: Option<PathBuf>,
+        label: String,
+    },
+}
+
+impl PreparedInput {
+    fn source(&self) -> PackageSource<'_> {
+        match self {
+            Self::VpkgBytes {
+                bytes,
+                expected_sha256,
+                label,
+            } => PackageSource::VpkgBytes {
+                bytes,
+                expected_sha256: expected_sha256.as_deref(),
+                label,
+            },
+            Self::Manifest {
+                manifest,
+                base,
+                label,
+            } => {
+                // Keep directory paths alive in self; the base itself is the fallback script root.
+                PackageSource::Manifest {
+                    manifest: manifest.clone(),
+                    bin_dir: base.as_deref(),
+                    files_dir: base.as_deref(),
+                    scripts_dir: base.as_deref(),
+                    source_label: label.clone(),
+                }
+            }
+        }
+    }
+
+    fn manifest(&self) -> Outcome<VaelManifest> {
+        inspect_source_manifest(self.source(), &PrepareOptions::default())
+    }
+
+    fn prepare(&self, staging: &Path, options: &PrepareOptions) -> Outcome<CompiledPackage> {
+        match self {
+            Self::Manifest {
+                manifest,
+                base: Some(base),
+                label,
+            } => {
+                let bin = base.join("bin");
+                let files = base.join("files");
+                let scripts = base.join("scripts");
+                prepare_package(
+                    PackageSource::Manifest {
+                        manifest: manifest.clone(),
+                        bin_dir: bin.is_dir().then_some(bin.as_path()),
+                        files_dir: files.is_dir().then_some(files.as_path()),
+                        scripts_dir: Some(if scripts.is_dir() { &scripts } else { base }),
+                        source_label: label.clone(),
+                    },
+                    staging,
+                    options,
+                )
+            }
+            _ => prepare_package(self.source(), staging, options),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_input(
     target_arg: &str,
-    scope: InstallScope,
     target: &TargetTriple,
     registry: Option<&str>,
     allow_file_urls: bool,
-    prep_opts: &PrepareOptions,
-    staging_dir: &Path,
-) -> Outcome<CompiledPackage> {
-    let as_path = Path::new(target_arg);
-    if as_path.is_file() {
-        let is_vpkg = as_path
+    staging: &Path,
+    cfg: &VaelgetConfig,
+    verify: bool,
+    pubkey: &[String],
+) -> Outcome<PreparedInput> {
+    let path = Path::new(target_arg);
+    if path.is_file() {
+        if is_config_script_path(path) {
+            if verify {
+                return Err(CoreError::Archive("signature verification cannot authenticate config scripts; pack and sign a .vpkg archive instead".into()));
+            }
+            let manifest =
+                eval_config_file(path, BTreeMap::new(), &ScriptOptions::default())?.manifest;
+            return Ok(PreparedInput::Manifest {
+                manifest: Box::new(manifest),
+                base: Some(
+                    path.parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .to_path_buf(),
+                ),
+                label: format!("config:{}", path.display()),
+            });
+        }
+        let bytes = fs::read(path)?;
+        let vpkg = path
             .extension()
-            .and_then(|s| s.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("vpkg"));
-        if is_vpkg {
-            return prepare_package(PackageSource::VpkgFile(as_path), staging_dir, prep_opts);
+        let manifest = if vpkg {
+            vaelget_vpkg::inspect_bytes(&bytes)?.manifest
+        } else {
+            let text =
+                std::str::from_utf8(&bytes).map_err(|e| CoreError::Manifest(e.to_string()))?;
+            VaelManifest::parse(text, ManifestFormat::from_path(path)?)?
+        };
+        if verify {
+            if !vpkg
+                && (manifest.package.kind != PackageKind::External
+                    || manifest.install.script.is_some()
+                    || manifest.install.uninstall_script.is_some())
+            {
+                return Err(CoreError::Archive("standalone manifests cannot authenticate local payloads; pack and sign a .vpkg archive instead".into()));
+            }
+            verify_input_signature(&bytes, path, &manifest, cfg, pubkey)?;
         }
-        if is_config_script_path(as_path) {
-            let eval = eval_config_file(as_path, BTreeMap::new(), &ScriptOptions::default())?;
-            let base_dir = as_path.parent().unwrap_or_else(|| Path::new("."));
-            let bin_dir = base_dir.join("bin");
-            let files_dir = base_dir.join("files");
-            let scripts_dir = base_dir.join("scripts");
-            let source = PackageSource::Manifest {
-                manifest: Box::new(eval.manifest),
-                bin_dir: if bin_dir.is_dir() {
-                    Some(bin_dir.as_path())
-                } else {
-                    None
-                },
-                files_dir: if files_dir.is_dir() {
-                    Some(files_dir.as_path())
-                } else {
-                    None
-                },
-                scripts_dir: if scripts_dir.is_dir() {
-                    Some(scripts_dir.as_path())
-                } else {
-                    None
-                },
-                source_label: format!("config:{}", as_path.display()),
-            };
-            return prepare_package(source, staging_dir, prep_opts);
-        }
-        return prepare_package(PackageSource::ManifestFile(as_path), staging_dir, prep_opts);
+        return Ok(if vpkg {
+            PreparedInput::VpkgBytes {
+                bytes,
+                expected_sha256: None,
+                label: format!("file:{}", path.display()),
+            }
+        } else {
+            PreparedInput::Manifest {
+                manifest: Box::new(manifest),
+                base: (!verify).then(|| {
+                    path.parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .to_path_buf()
+                }),
+                label: format!("file:{}", path.display()),
+            }
+        });
     }
-
-    let reg_loc = registry.ok_or_else(|| {
+    let reg = registry.ok_or_else(|| {
         CoreError::Registry(format!(
             "{target_arg:?} is not a local file and --registry was not supplied"
         ))
     })?;
-    let client = RegistryClient::open(reg_loc)?;
     let pkg_id = PackageId::new(target_arg)?;
-    let resolved = client.resolve(&pkg_id, None, target)?;
-    match resolved {
+    let resolved = RegistryClient::open(reg)?.resolve(&pkg_id, None, target)?;
+    let (location, sha256, indexed) = match resolved {
         ResolvedArtifact::Vpkg {
-            location, sha256, ..
-        } => {
-            let mut vpkg_opts = prep_opts.clone();
-            vpkg_opts.expected_sha256 = Some(sha256);
-            if location.starts_with("https://") || location.starts_with("file://") {
-                let downloaded = staging_dir.join(".downloaded.vpkg");
-                download_to_path_with_hosts(
-                    &location,
-                    &downloaded,
-                    allow_file_urls,
-                    &prep_opts.allowed_external_hosts,
-                )?;
-                prepare_package(
-                    PackageSource::VpkgFile(&downloaded),
-                    staging_dir,
-                    &vpkg_opts,
-                )
-            } else {
-                prepare_package(
-                    PackageSource::VpkgFile(Path::new(&location)),
-                    staging_dir,
-                    &vpkg_opts,
-                )
+            location,
+            sha256,
+            id,
+            version,
+            manifest,
+        } => (location, sha256, Some((id, version, manifest))),
+        ResolvedArtifact::VpkgUrl { url, sha256, .. } => (url, sha256, None),
+        ResolvedArtifact::External { manifest, .. } => {
+            if verify {
+                return Err(CoreError::Archive(
+                    "signature verification requires a local registry archive and sidecar".into(),
+                ));
             }
+            return Ok(PreparedInput::Manifest {
+                manifest: Box::new(manifest),
+                base: None,
+                label: format!("registry-external:{reg}"),
+            });
         }
-        ResolvedArtifact::VpkgUrl { url, sha256, .. } => {
-            let downloaded = staging_dir.join(".downloaded.vpkg");
-            download_to_path_with_hosts(
-                &url,
-                &downloaded,
-                allow_file_urls,
-                &prep_opts.allowed_external_hosts,
-            )?;
-            let mut vpkg_opts = prep_opts.clone();
-            vpkg_opts.expected_sha256 = Some(sha256);
-            prepare_package(
-                PackageSource::VpkgFile(&downloaded),
-                staging_dir,
-                &vpkg_opts,
-            )
+        ResolvedArtifact::Ospm { ospm, .. } => {
+            return Err(CoreError::Registry(format!(
+                "package {} resolves to OS package manager {}:{} — run `vpm install {}:{}`",
+                pkg_id, ospm.provider, ospm.package, ospm.provider, ospm.package
+            )));
         }
-        ResolvedArtifact::External {
-            manifest, source, ..
-        } => {
-            let archive_sha = fetch_and_extract_external_with_hosts(
-                &source,
-                staging_dir,
-                allow_file_urls,
-                &prep_opts.allowed_external_hosts,
-            )?;
-            let actions = compile_actions(&manifest, None, &BTreeMap::new(), &[], scope, target)?;
-            Ok(CompiledPackage {
-                plan: InstallPlan {
-                    package_id: manifest.package.id.clone(),
-                    version: manifest.package.version.clone(),
-                    target: target.clone(),
-                    scope,
-                    demands: manifest.demands.clone(),
-                    actions,
-                },
-                manifest,
-                source_label: format!("registry-external:{reg_loc}"),
-                manifest_sha256: archive_sha,
-            })
-        }
-        ResolvedArtifact::Ospm { ospm, .. } => Err(CoreError::Registry(format!(
-            "package {} resolves to OS package manager {}:{} — run `vpm install {}:{}`",
-            pkg_id, ospm.provider, ospm.package, ospm.provider, ospm.package
-        ))),
+    };
+    let remote = location.contains("://");
+    if verify && remote {
+        return Err(CoreError::Archive(
+            "signature verification requires a local registry archive and sidecar".into(),
+        ));
     }
+    let artifact = if remote {
+        let downloaded = staging.join(".downloaded.vpkg");
+        download_to_path_with_hosts(
+            &location,
+            &downloaded,
+            allow_file_urls,
+            &cfg.network.allowed_external_hosts,
+        )?;
+        downloaded
+    } else {
+        PathBuf::from(&location)
+    };
+    let bytes = fs::read(&artifact)?;
+    vaelget_core::Checksum::sha256(&sha256)?.verify_bytes(&bytes)?;
+    let embedded = vaelget_vpkg::inspect_bytes(&bytes)?.manifest;
+    if let Some((id, version, manifest)) = indexed
+        && (embedded.package.id != id
+            || embedded.package.version != version
+            || embedded != manifest)
+    {
+        return Err(CoreError::Registry(
+            "registry index manifest does not match embedded archive manifest".into(),
+        ));
+    }
+    if verify {
+        verify_input_signature(&bytes, &artifact, &embedded, cfg, pubkey)?;
+    }
+    Ok(PreparedInput::VpkgBytes {
+        bytes,
+        expected_sha256: Some(sha256),
+        label: location,
+    })
+}
+
+fn verify_input_signature(
+    bytes: &[u8],
+    path: &Path,
+    manifest: &VaelManifest,
+    cfg: &VaelgetConfig,
+    pubkey: &[String],
+) -> Outcome<()> {
+    let mut keys = parse_public_keys(pubkey)?;
+    keys.extend(cfg.trust.keys_for_package(manifest.package.id.as_str())?);
+    vaelget_vpkg::verify_bytes_signature(bytes, &vaelget_vpkg::signature_path_for(path), &keys)
+        .map_err(|e| {
+            CoreError::Archive(format!(
+                "signature verification failed for {}: {e}",
+                path.display()
+            ))
+        })?;
+    Ok(())
 }
 
 fn resolve_target(
@@ -2870,15 +2928,12 @@ fn print_single_pack_result(
         let mut value =
             serde_json::to_value(meta).map_err(|e| CoreError::Archive(e.to_string()))?;
         if let Some(path) = &signature {
-            value["signature_path"] = serde_json::json!(path);
+            value["signature"] = serde_json::json!(path);
         }
         println!(
             "{}",
             serde_json::to_string_pretty(&value).map_err(|e| CoreError::Archive(e.to_string()))?
         );
-        if let Some(path) = signature {
-            println!("signature: {}", path.display());
-        }
     } else {
         println!(
             "packed {} {} -> {} (sha256: {})",
@@ -2887,6 +2942,9 @@ fn print_single_pack_result(
             out_path.display(),
             meta.sha256
         );
+        if let Some(path) = signature {
+            println!("signature: {}", path.display());
+        }
     }
     Ok(())
 }

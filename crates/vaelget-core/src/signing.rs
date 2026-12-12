@@ -1,4 +1,15 @@
 //! Domain-separated Ed25519 signatures for package artifacts.
+//!
+//! The JSON envelope contains the lowercase SHA-256 digest and an Ed25519
+//! signature over `vaelget-ed25519-v1\n` followed by that digest. A signature
+//! authenticates only the signed bytes, not adjacent files.
+//!
+//! ```
+//! use vaelget_core::signing::SigningKeyPair;
+//! let key = SigningKeyPair::generate().unwrap();
+//! let signature = key.sign_bytes(b"artifact").unwrap();
+//! key.public_key().verify_bytes(b"artifact", &signature).unwrap();
+//! ```
 use crate::{CoreError, Outcome, Sha256Hasher, sha256_hex};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::{
@@ -158,7 +169,11 @@ impl SigningKeyPair {
         Zeroizing::new(format!("{BEGIN}\n{}\n{END}\n", encoded.as_str()))
     }
     /// Creates a new private key file; on Unix its mode is 0600.
+    /// On Windows the file inherits its parent directory's ACL.
     pub fn write_private_key_file(&self, path: &Path) -> Outcome<()> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -171,10 +186,20 @@ impl SigningKeyPair {
         Ok(())
     }
     /// Reads a non-symlink private key file of at most 16 KiB.
+    /// Unix files must not grant group or other access; Windows ACLs are not checked.
     pub fn read_private_key_file(path: &Path) -> Outcome<Self> {
         let meta = fs::symlink_metadata(path)?;
         if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 16384 {
             return Err(error("invalid private key file"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err(error(
+                    "private key file must not be accessible by group or others",
+                ));
+            }
         }
         let mut text = Zeroizing::new(String::new());
         File::open(path)?.take(16385).read_to_string(&mut text)?;

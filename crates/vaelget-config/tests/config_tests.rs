@@ -442,3 +442,26 @@ packages = ["exact", "prefix-*"]
     assert!(cfg.trust.keys_for_package("other").unwrap().is_empty());
     assert!(parse_vaelget_config(&text.replace("vaelget-ed25519:", "invalid:")).is_err());
 }
+
+#[test]
+fn empty_trust_scope_is_unrestricted_but_patterns_are_scoped() {
+    let key = vaelget_core::SigningKeyPair::generate()
+        .unwrap()
+        .public_key();
+    for (scope, package, allowed) in [
+        ("[]", "unrelated", true),
+        ("[]", "my-org.tool", true),
+        ("[\"my-org.*\"]", "my-org.tool", true),
+        ("[\"my-org.*\"]", "unrelated", false),
+    ] {
+        let config = parse_vaelget_config(&format!(
+            "[trust]\ntrusted_keys = [{{ name = \"test\", public_key = {:?}, packages = {scope} }}]",
+            key.to_encoded()
+        ))
+        .unwrap();
+        assert_eq!(
+            !config.trust.keys_for_package(package).unwrap().is_empty(),
+            allowed
+        );
+    }
+}
