@@ -14,6 +14,249 @@ fn vget_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_vget"))
 }
 
+struct DependencyFixture {
+    tmp: tempfile::TempDir,
+    root: PathBuf,
+    registry: PathBuf,
+}
+
+impl DependencyFixture {
+    fn new() -> Self {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let registry = tmp.path().join("registry");
+        let result = Self {
+            tmp,
+            root,
+            registry,
+        };
+        result.ok(&["registry", "init", result.registry.to_str().unwrap()]);
+        result
+    }
+
+    fn run(&self, args: &[&str]) -> std::process::Output {
+        Command::new(vget_bin())
+            .arg("--root")
+            .arg(&self.root)
+            .arg("--registry")
+            .arg(&self.registry)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn publish(&self, id: &str, version: &str, deps: &[(&str, &str)], extra: &str) {
+        let dir = self.tmp.path().join(format!("{id}-{version}"));
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::create_dir_all(dir.join("files")).unwrap();
+        fs::write(dir.join("bin").join(id), format!("{id}-{version}")).unwrap();
+        fs::write(dir.join("files/old"), b"old file").unwrap();
+        let mut text = format!("[package]\nid = \"{id}\"\nversion = \"{version}\"\n");
+        for (dep, req) in deps {
+            text.push_str(&format!(
+                "\n[[dependencies]]\nid = \"{dep}\"\nversion_req = \"{req}\"\n"
+            ));
+        }
+        let second = if id == "tool" && version == "1.1.0" {
+            fs::write(dir.join("bin/new-tool"), b"new").unwrap();
+            ", { src = \"bin/new-tool\", name = \"new-tool\" }"
+        } else if id == "tool" && version == "1.2.0" {
+            fs::write(dir.join("bin/blocked"), b"blocked").unwrap();
+            ", { src = \"bin/blocked\", name = \"blocked\" }"
+        } else {
+            ""
+        };
+        text.push_str(&format!(
+            "\n[install]\nbins = [{{ src = \"bin/{id}\", name = \"{id}\" }}{second}]\n{extra}\n"
+        ));
+        fs::write(dir.join("vpkg.toml"), text).unwrap();
+        let archive = self.tmp.path().join(format!("{id}-{version}.vpkg"));
+        self.ok(&[
+            "pack",
+            dir.to_str().unwrap(),
+            "-o",
+            archive.to_str().unwrap(),
+        ]);
+        self.ok(&[
+            "registry",
+            "publish",
+            self.registry.to_str().unwrap(),
+            archive.to_str().unwrap(),
+        ]);
+    }
+
+    fn dag(&self) {
+        self.publish("base", "1.0.0", &[], "");
+        self.publish("mid", "1.0.0", &[("base", "^1.0")], "");
+        self.publish("app", "1.0.0", &[("mid", "^1.0")], "");
+        self.ok(&["-y", "install", "app"]);
+    }
+}
+
+#[test]
+fn dependency_dag_install_and_removal() {
+    use vaelget_core::{InstallJournal, InstallScope, PackageId};
+    use vaelget_state::StateStore;
+    let f = DependencyFixture::new();
+    f.dag();
+    let store = StateStore::open(f.root.join("user/state.sqlite")).unwrap();
+    for (id, explicit) in [("base", false), ("mid", false), ("app", true)] {
+        assert!(f.root.join("user/bin").join(id).is_file());
+        f.ok(&["verify", id]);
+        assert_eq!(
+            store
+                .is_package_explicit(&PackageId::new(id).unwrap(), InstallScope::User)
+                .unwrap(),
+            explicit
+        );
+    }
+    assert!(!f.run(&["uninstall", "base"]).status.success());
+    f.ok(&["uninstall", "app"]);
+    let dry = f.ok(&["autoremove", "--dry-run"]);
+    assert!(dry.contains("base") && dry.contains("mid"), "{dry}");
+    f.ok(&["-y", "autoremove"]);
+    for id in ["app", "mid", "base"] {
+        assert!(!f.root.join("user/bin").join(id).exists());
+    }
+}
+
+#[test]
+fn dependency_cascade_removes_dependents() {
+    let f = DependencyFixture::new();
+    f.dag();
+    f.ok(&["uninstall", "base", "--cascade"]);
+    for id in ["app", "mid", "base"] {
+        assert!(!f.root.join("user/bin").join(id).exists());
+    }
+}
+
+#[test]
+fn dependency_cycles_and_conflicts_fail_closed() {
+    let f = DependencyFixture::new();
+    f.publish("a", "1.0.0", &[("b", "^1.0")], "");
+    f.publish("b", "1.0.0", &[("a", "^1.0")], "");
+    assert!(!f.run(&["-y", "install", "a"]).status.success());
+    f.publish("base", "1.0.0", &[], "");
+    f.publish("base", "2.0.0", &[], "");
+    f.publish("left", "1.0.0", &[("base", "^1.0")], "");
+    f.publish("right", "1.0.0", &[("base", "^2.0")], "");
+    f.publish(
+        "diamond",
+        "1.0.0",
+        &[("left", "^1.0"), ("right", "^1.0")],
+        "",
+    );
+    assert!(!f.run(&["-y", "install", "diamond"]).status.success());
+    let list = f.ok(&["list"]);
+    for id in ["a", "b", "base", "left", "right", "diamond"] {
+        assert!(!f.root.join("user/bin").join(id).exists());
+        assert!(
+            !list.lines().any(|line| line.starts_with(&format!("{id} "))),
+            "{list}"
+        );
+    }
+}
+
+#[test]
+fn uninstall_script_is_denied_then_executed() {
+    let f = DependencyFixture::new();
+    let dir = f.tmp.path().join("script-package");
+    fs::create_dir_all(dir.join("scripts")).unwrap();
+    fs::create_dir_all(dir.join("bin")).unwrap();
+    fs::write(dir.join("bin/tool"), b"portable payload").unwrap();
+    let marker = f.tmp.path().join("uninstalled");
+    let marker_json = serde_json::to_string(&marker.to_string_lossy()).unwrap();
+    fs::write(dir.join("scripts/uninstall.ts"), format!("import {{ writeTextFile }} from 'vael:fs'; export function uninstall(vg) {{ writeTextFile({marker_json}, 'ran'); }}")).unwrap();
+    fs::write(dir.join("vpkg.toml"), "[package]\nid = \"script-tool\"\nversion = \"1.0.0\"\n[demands]\nscript = true\nscript_modules = [\"vael:fs\"]\n[install]\nuninstall_script = \"scripts/uninstall.ts\"\nbins = [{ src = \"bin/tool\", name = \"script-tool\" }]\n").unwrap();
+    let archive = f.tmp.path().join("script.vpkg");
+    f.ok(&[
+        "pack",
+        dir.to_str().unwrap(),
+        "-o",
+        archive.to_str().unwrap(),
+    ]);
+    f.ok(&[
+        "-y",
+        "install",
+        "--accept-script-module",
+        "vael:fs",
+        archive.to_str().unwrap(),
+    ]);
+    let denied = f.run(&["uninstall", "script-tool", "--deny-scripts"]);
+    assert!(!denied.status.success());
+    assert!(!marker.exists());
+    assert!(f.root.join("user/bin/script-tool").is_file());
+    f.ok(&["verify", "script-tool"]);
+    f.ok(&[
+        "uninstall",
+        "script-tool",
+        "--accept-script-module",
+        "vael:fs",
+    ]);
+    assert_eq!(fs::read_to_string(marker).unwrap(), "ran");
+    assert!(!f.root.join("user/bin/script-tool").exists());
+}
+
+#[test]
+fn outdated_and_upgrade_demand_gate() {
+    let f = DependencyFixture::new();
+    f.publish(
+        "tool",
+        "1.0.0",
+        &[],
+        "\n[[install.files]]\nsrc = \"old\"\nroot = \"data\"\ndest = \"old\"",
+    );
+    f.ok(&["-y", "install", "tool"]);
+    let old = f.root.join("user/data/tool/old");
+    assert!(old.is_file());
+    f.publish("tool", "1.1.0", &[], "reboot_required = true");
+    let output = f.ok(&["--json", "outdated"]);
+    let json: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert!(json.to_string().contains("1.1.0"), "{json}");
+    let blocked = f.run(&["upgrade", "tool"]);
+    assert!(!blocked.status.success());
+    assert_eq!(
+        fs::read_to_string(f.root.join("user/bin/tool")).unwrap(),
+        "tool-1.0.0"
+    );
+    f.ok(&["-y", "upgrade", "tool"]);
+    f.ok(&["verify", "tool"]);
+    assert_eq!(
+        fs::read_to_string(f.root.join("user/bin/tool")).unwrap(),
+        "tool-1.1.0"
+    );
+    assert!(f.root.join("user/bin/new-tool").is_file());
+    assert!(!old.exists());
+    f.publish("tool", "1.2.0", &[], "");
+    let blocker = f.root.join("user/bin/blocked");
+    fs::create_dir(&blocker).unwrap();
+    assert!(!f.run(&["-y", "upgrade", "tool"]).status.success());
+    assert_eq!(
+        fs::read_to_string(f.root.join("user/bin/tool")).unwrap(),
+        "tool-1.1.0"
+    );
+    assert!(f.root.join("user/bin/new-tool").is_file());
+    f.ok(&["verify", "tool"]);
+    fs::remove_dir(blocker).unwrap();
+    f.publish("tool", "2.0.0", &[], "");
+    assert!(!f.ok(&["--json", "outdated"]).contains("2.0.0"));
+    assert!(
+        f.ok(&["--json", "outdated", "--allow-major"])
+            .contains("2.0.0")
+    );
+}
+
 #[test]
 fn signed_standalone_package_and_unsigned_install_bin_fail_closed() {
     let tmp = tempdir().unwrap();

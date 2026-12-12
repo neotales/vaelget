@@ -15,18 +15,20 @@ use vaelget_config::{
     load_vaelget_config,
 };
 use vaelget_core::{
-    CoreError, InstallScope, Outcome, PackageId, SafeRoot, SigningKeyPair, TargetOs, TargetTriple,
-    VerifyingKey, sha256_hex, validate_env_key, validate_filename, validate_relative_path,
+    CoreError, InstallJournal, InstallScope, InstalledDependency, Outcome, PackageId, SafeRoot,
+    SigningKeyPair, TargetOs, TargetTriple, VerifyingKey, sha256_hex, validate_env_key,
+    validate_filename, validate_relative_path,
 };
 use vaelget_installer::download::download_to_path_with_hosts;
 use vaelget_installer::{
-    BinaryInstall, CompiledPackage, PackageSource, PrepareOptions, activate_version_with_project,
-    commit_compiled_side_by_side_with_project, execute_plan, inspect_source_manifest,
-    install_binary, install_binary_side_by_side_with_project, prepare_package, uninstall_package,
-    uninstall_version_with_project, verify_package,
+    BinaryInstall, CompiledPackage, PackageSource, PrepareOptions, UninstallOptions,
+    activate_version_with_project, commit_compiled_side_by_side_with_project,
+    execute_compiled_install, inspect_source_manifest, install_binary,
+    install_binary_side_by_side_with_project, prepare_package, uninstall_package_with_options,
+    uninstall_version_with_project, upgrade_package, verify_package,
 };
 use vaelget_manifest::{
-    DemandCategory, DemandRisk, ManifestFormat, PackageKind, VaelManifest,
+    DemandCategory, DemandRisk, ManifestFormat, PackageKind, VaelManifest, diff_demands,
     privileged_script_modules, validate_script_module,
 };
 use vaelget_registry::{
@@ -325,6 +327,9 @@ enum Commands {
         /// Install isolated under `<installs>/<id>/<version>/` (`mise`/`vaelhearth` layout).
         #[arg(long, alias = "sbs")]
         side_by_side: bool,
+        /// Install only the requested package.
+        #[arg(long)]
+        no_deps: bool,
         /// With `--side-by-side`, do not switch shared shims to this version.
         #[arg(long)]
         no_activate: bool,
@@ -383,6 +388,43 @@ enum Commands {
         /// Uninstall only this specific side-by-side version.
         #[arg(long)]
         version: Option<String>,
+        #[arg(long)]
+        cascade: bool,
+        #[arg(long)]
+        deny_scripts: bool,
+        #[arg(long = "accept-script-module")]
+        accept_script_modules: Vec<String>,
+    },
+    /// Remove automatically installed packages no longer needed by explicit packages.
+    Autoremove {
+        #[arg(long)]
+        deny_scripts: bool,
+        #[arg(long = "accept-script-module")]
+        accept_script_modules: Vec<String>,
+    },
+    /// List installed packages with newer compatible versions.
+    Outdated {
+        #[arg(long)]
+        allow_major: bool,
+    },
+    /// Upgrade an installed package or all outdated packages.
+    Upgrade {
+        #[arg(conflicts_with = "all", required_unless_present = "all")]
+        package_id: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        allow_major: bool,
+        #[arg(long)]
+        deny_scripts: bool,
+        #[arg(long = "accept-script-module")]
+        accept_script_modules: Vec<String>,
+        #[arg(long)]
+        verify_sig: bool,
+        #[arg(long)]
+        pub_key: Option<PathBuf>,
+        #[arg(long)]
+        no_deps: bool,
     },
     /// List installed Vaelget packages.
     List,
@@ -1060,6 +1102,7 @@ fn run(cli: Cli) -> Outcome<()> {
             verify_sig,
             pubkey,
             side_by_side,
+            no_deps,
             no_activate,
             deny_scripts,
             deny_services,
@@ -1124,16 +1167,177 @@ fn run(cli: Cli) -> Outcome<()> {
                 cli.root.as_deref(),
                 target.os,
             )?;
-            let input = prepare_input(
-                tgt,
-                &target,
-                cli.registry.as_deref(),
-                cli.allow_file_urls,
-                staging.path(),
-                &cfg,
-                *verify_sig || !pubkey.is_empty() || cfg.trust.require_signatures,
-                pubkey,
-            )?;
+            let db_path =
+                resolve_state_db_path(scope, &bases, cli.root.as_deref(), project_root.as_deref())?;
+            if !cli.dry_run
+                && let Some(parent) = db_path.parent()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            let mut store = if cli.dry_run && !db_path.is_file() {
+                StateStore::open(":memory:")?
+            } else {
+                StateStore::open(&db_path)?
+            };
+            let installed: BTreeMap<PackageId, String> = store
+                .list_installed_packages(Some(scope))?
+                .into_iter()
+                .map(|p| Ok((PackageId::new(&p.id)?, p.version)))
+                .collect::<Outcome<_>>()?;
+            let verify = *verify_sig || !pubkey.is_empty() || cfg.trust.require_signatures;
+            let local = Path::new(tgt).is_file() || Path::new(tgt).is_dir();
+            let mut root_input = if local || *no_deps || *side_by_side || cli.registry.is_none() {
+                Some(prepare_input(
+                    tgt,
+                    &target,
+                    cli.registry.as_deref(),
+                    cli.allow_file_urls,
+                    staging.path(),
+                    &cfg,
+                    verify,
+                    pubkey,
+                )?)
+            } else {
+                None
+            };
+            if !*no_deps && !*side_by_side {
+                let resolution = if let Some(reg) = cli.registry.as_deref() {
+                    let client = RegistryClient::open(reg)?;
+                    Some(if let Some(input) = &root_input {
+                        client.resolve_manifest_dependencies(
+                            &input.manifest()?,
+                            &target,
+                            &installed,
+                        )?
+                    } else {
+                        client.resolve_dependency_graph(
+                            &PackageId::new(tgt)?,
+                            None,
+                            &target,
+                            &installed,
+                        )?
+                    })
+                } else {
+                    let manifest = root_input.as_ref().expect("local input").manifest()?;
+                    for dep in manifest
+                        .active_dependencies(&target)
+                        .into_iter()
+                        .filter(|dep| !dep.optional)
+                    {
+                        let req =
+                            semver::VersionReq::parse(dep.version_req.as_deref().unwrap_or("*"))
+                                .map_err(|e| CoreError::Manifest(e.to_string()))?;
+                        if !installed
+                            .get(&dep.id)
+                            .and_then(|v| semver::Version::parse(v).ok())
+                            .is_some_and(|v| req.matches(&v))
+                        {
+                            return Err(CoreError::Installer(format!(
+                                "required dependency {} is not satisfied; provide --registry to install dependencies",
+                                dep.id
+                            )));
+                        }
+                    }
+                    None
+                };
+                if let Some(resolution) = resolution {
+                    let reg = cli
+                        .registry
+                        .as_deref()
+                        .expect("resolution requires registry");
+                    for node in resolution.install_order {
+                        if !node.is_root && node.already_installed_version.is_some() {
+                            continue;
+                        }
+                        let dep_staging = staging_dir(
+                            scope,
+                            project_root.as_deref(),
+                            cli.root.as_deref(),
+                            target.os,
+                        )?;
+                        let input = prepare_registry_artifact(
+                            node.artifact,
+                            &node.id,
+                            reg,
+                            cli.allow_file_urls,
+                            dep_staging.path(),
+                            &cfg,
+                            verify,
+                            pubkey,
+                        )?;
+                        let manifest = input.manifest()?;
+                        let meta_root = node.is_root
+                            && node
+                                .manifest
+                                .as_ref()
+                                .is_some_and(|expected| expected.package.kind == PackageKind::Meta);
+                        if !meta_root
+                            && (manifest.package.id != node.id
+                                || manifest.package.version != node.version
+                                || node
+                                    .manifest
+                                    .as_ref()
+                                    .is_some_and(|expected| expected != &manifest))
+                        {
+                            return Err(CoreError::Registry(
+                                "resolved manifest does not match embedded archive manifest".into(),
+                            ));
+                        }
+                        if node.is_root {
+                            root_input = Some(input);
+                            continue;
+                        }
+                        let was_explicit = installed.contains_key(&node.id)
+                            && store.is_package_explicit(&node.id, scope)?;
+                        prep_opts.accepted_script_modules = evaluate_and_confirm_demands(
+                            &manifest,
+                            scope,
+                            &target,
+                            cli.root.is_some(),
+                            cli.dry_run,
+                            cli.yes,
+                            accept_script_modules,
+                            *interactive,
+                            &cfg.demands,
+                            &cfg.features,
+                            cli.json,
+                        )?;
+                        let compiled = input.prepare(dep_staging.path(), &prep_opts)?;
+                        if !cli.dry_run {
+                            let roots = PlatformRoots::resolve_with_project(
+                                scope,
+                                target.os,
+                                &bases,
+                                &node.id,
+                                cli.root.as_deref(),
+                                project_root.as_deref(),
+                            )?;
+                            let opts = compiled.install_options_with_features(
+                                cli.force,
+                                cli.root.is_some(),
+                                cfg.features.clone(),
+                            );
+                            execute_compiled_install(
+                                &compiled,
+                                dep_staging.path(),
+                                &roots,
+                                &mut store,
+                                &opts,
+                            )?;
+                            record_install_dependencies(
+                                &mut store,
+                                &manifest,
+                                scope,
+                                &target,
+                                was_explicit,
+                            )?;
+                        }
+                    }
+                }
+            }
+            let input = root_input.ok_or_else(|| {
+                CoreError::Registry("dependency resolution omitted root package".into())
+            })?;
             let manifest = input.manifest()?;
             prep_opts.accepted_script_modules = evaluate_and_confirm_demands(
                 &manifest,
@@ -1176,13 +1380,6 @@ fn run(cli: Cli) -> Outcome<()> {
                 return Ok(());
             }
 
-            let db_path =
-                resolve_state_db_path(scope, &bases, cli.root.as_deref(), project_root.as_deref())?;
-            if let Some(parent) = db_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let mut store = StateStore::open(&db_path)?;
-
             if *side_by_side {
                 let sbs = commit_compiled_side_by_side_with_project(
                     compiled,
@@ -1221,15 +1418,16 @@ fn run(cli: Cli) -> Outcome<()> {
                 let install_opts = compiled.install_options_with_features(
                     cli.force,
                     cli.root.is_some(),
-                    cfg.features,
+                    cfg.features.clone(),
                 );
-                let report = execute_plan(
-                    &compiled.plan,
+                let report = execute_compiled_install(
+                    &compiled,
                     staging.path(),
                     &roots,
                     &mut store,
                     &install_opts,
                 )?;
+                record_install_dependencies(&mut store, &compiled.manifest, scope, &target, true)?;
                 if cli.json {
                     println!(
                         "{}",
@@ -1400,6 +1598,9 @@ fn run(cli: Cli) -> Outcome<()> {
         Commands::Uninstall {
             package_id,
             version,
+            cascade,
+            deny_scripts,
+            accept_script_modules,
         } => {
             let id = PackageId::new(package_id)?;
             let bases = PlatformEnvBases::from_env();
@@ -1417,7 +1618,49 @@ fn run(cli: Cli) -> Outcome<()> {
                     project_root.as_deref(),
                     &mut store,
                 )?,
-                None => uninstall_package(&id, scope, &mut store)?,
+                None => {
+                    let dependents = store.get_dependents(&id, scope)?;
+                    if !dependents.is_empty() && !cli.force && !cascade {
+                        return Err(CoreError::Installer(format!(
+                            "cannot uninstall {id}: required by [{}]; pass --cascade to remove dependents or --force to override",
+                            dependents
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )));
+                    }
+                    let cfg = active_config(&cli, scope, project_root.as_deref())?;
+                    let mut order = Vec::new();
+                    if *cascade {
+                        collect_dependents(
+                            &store,
+                            &id,
+                            scope,
+                            &mut BTreeSet::new(),
+                            &mut BTreeSet::new(),
+                            &mut order,
+                        )?;
+                    } else {
+                        order.push(id.clone());
+                    }
+                    let mut count = 0;
+                    for package in order {
+                        let opts = uninstall_options(
+                            &cli,
+                            scope,
+                            &target,
+                            project_root.as_deref(),
+                            &package,
+                            &cfg,
+                            *deny_scripts,
+                            accept_script_modules,
+                        )?;
+                        count +=
+                            uninstall_package_with_options(&package, scope, &mut store, &opts)?;
+                    }
+                    count
+                }
             };
             if cli.json {
                 println!(
@@ -1431,6 +1674,100 @@ fn run(cli: Cli) -> Outcome<()> {
             }
             Ok(())
         }
+        Commands::Autoremove {
+            deny_scripts,
+            accept_script_modules,
+        } => {
+            let bases = PlatformEnvBases::from_env();
+            let db_path =
+                resolve_state_db_path(scope, &bases, cli.root.as_deref(), project_root.as_deref())?;
+            if !db_path.is_file() {
+                if cli.json {
+                    println!("[]");
+                } else {
+                    println!("no orphaned packages");
+                }
+                return Ok(());
+            }
+            let mut store = StateStore::open(&db_path)?;
+            let orphans = store.find_orphaned_packages(scope)?;
+            if !cli.dry_run && !orphans.is_empty() {
+                if !cli.yes {
+                    if !io::stdin().is_terminal() {
+                        return Err(CoreError::Installer(
+                            "autoremove requires --yes in non-interactive mode".into(),
+                        ));
+                    }
+                    eprint!(
+                        "Remove {}? [y/N] ",
+                        orphans
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                    io::stderr().flush()?;
+                    let mut answer = String::new();
+                    io::stdin().read_line(&mut answer)?;
+                    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                        return Err(CoreError::Installer("autoremove declined".into()));
+                    }
+                }
+                let cfg = active_config(&cli, scope, project_root.as_deref())?;
+                for id in &orphans {
+                    let opts = uninstall_options(
+                        &cli,
+                        scope,
+                        &target,
+                        project_root.as_deref(),
+                        id,
+                        &cfg,
+                        *deny_scripts,
+                        accept_script_modules,
+                    )?;
+                    uninstall_package_with_options(id, scope, &mut store, &opts)?;
+                }
+            }
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&orphans)
+                        .map_err(|e| CoreError::Installer(e.to_string()))?
+                );
+            } else if orphans.is_empty() {
+                println!("no orphaned packages");
+            } else {
+                for id in &orphans {
+                    println!("{id}");
+                }
+            }
+            Ok(())
+        }
+        Commands::Outdated { allow_major } => {
+            handle_outdated(&cli, scope, project_root.as_deref(), &target, *allow_major)
+        }
+        Commands::Upgrade {
+            package_id,
+            all: _,
+            allow_major,
+            deny_scripts,
+            accept_script_modules,
+            verify_sig,
+            pub_key,
+            no_deps,
+        } => handle_upgrade(
+            &cli,
+            scope,
+            project_root.as_deref(),
+            &target,
+            package_id.as_deref(),
+            *allow_major,
+            *deny_scripts,
+            accept_script_modules,
+            *verify_sig,
+            pub_key.as_deref(),
+            *no_deps,
+        ),
         Commands::List => {
             let bases = PlatformEnvBases::from_env();
             let db_path =
@@ -2186,6 +2523,395 @@ fn evaluate_and_confirm_demands(
     )))
 }
 
+fn installed_manifest(
+    client: &RegistryClient,
+    store: &StateStore,
+    id: &PackageId,
+    version: &str,
+    scope: InstallScope,
+) -> Outcome<VaelManifest> {
+    let text = if let Some(script) = store.get_uninstall_script(id, scope)? {
+        script.manifest_toml
+    } else {
+        client
+            .show(id)?
+            .versions
+            .into_iter()
+            .find(|v| v.version == version)
+            .ok_or_else(|| {
+                CoreError::Registry(format!("installed manifest unavailable for {id} {version}"))
+            })?
+            .manifest_toml
+    };
+    let manifest = VaelManifest::parse(&text, ManifestFormat::Toml)?;
+    if manifest.package.id != *id || manifest.package.version != version {
+        return Err(CoreError::Registry(format!(
+            "installed manifest identity mismatch for {id} {version}"
+        )));
+    }
+    Ok(manifest)
+}
+
+fn demand_changes(diff: &vaelget_manifest::DemandsDiff) -> Vec<String> {
+    diff.added
+        .iter()
+        .map(|item| format!("NEW {}: {}", item.category.label(), item.summary))
+        .chain(diff.escalated.iter().map(|item| {
+            format!(
+                "ESCALATED {}: {}",
+                item.current.category.label(),
+                item.current.summary
+            )
+        }))
+        .collect()
+}
+
+fn open_command_store(
+    cli: &Cli,
+    scope: InstallScope,
+    project: Option<&Path>,
+) -> Outcome<StateStore> {
+    let path = resolve_state_db_path(
+        scope,
+        &PlatformEnvBases::from_env(),
+        cli.root.as_deref(),
+        project,
+    )?;
+    if !path.exists() {
+        return StateStore::open(":memory:");
+    }
+    StateStore::open(&path)
+}
+
+fn handle_outdated(
+    cli: &Cli,
+    scope: InstallScope,
+    project: Option<&Path>,
+    target: &TargetTriple,
+    allow_major: bool,
+) -> Outcome<()> {
+    let registry = cli
+        .registry
+        .as_deref()
+        .ok_or_else(|| CoreError::Registry("--registry is required".into()))?;
+    let client = RegistryClient::open(registry)?;
+    let store = open_command_store(cli, scope, project)?;
+    let mut results = Vec::new();
+    for pkg in store.list_installed_packages(Some(scope))? {
+        let id = PackageId::new(&pkg.id)?;
+        let Some(candidate) = client.latest_compatible_version(&id, &pkg.version, allow_major)?
+        else {
+            continue;
+        };
+        let old = installed_manifest(&client, &store, &id, &pkg.version, scope)?;
+        let new = VaelManifest::parse(&candidate.manifest_toml, ManifestFormat::Toml)?;
+        if new.package.id != id || new.package.version != candidate.version {
+            return Err(CoreError::Registry(format!(
+                "candidate manifest identity mismatch for {id}"
+            )));
+        }
+        let diff = diff_demands(
+            &old.demands_report(scope, target),
+            &new.demands_report(scope, target),
+        );
+        let current =
+            semver::Version::parse(&pkg.version).map_err(|e| CoreError::Registry(e.to_string()))?;
+        let available = semver::Version::parse(&candidate.version)
+            .map_err(|e| CoreError::Registry(e.to_string()))?;
+        results.push(
+            serde_json::json!({"id": pkg.id, "installed_version": pkg.version,
+            "available_version": candidate.version, "is_major": available.major != current.major,
+            "new_demands": demand_changes(&diff), "reboot_required": new.install.reboot_required}),
+        );
+    }
+    if cli.json {
+        println!("{}", serde_json::Value::Array(results));
+    } else if results.is_empty() {
+        println!("all packages up to date");
+    } else {
+        for item in results {
+            println!(
+                "{} {} -> {}{}",
+                item["id"].as_str().unwrap_or_default(),
+                item["installed_version"].as_str().unwrap_or_default(),
+                item["available_version"].as_str().unwrap_or_default(),
+                if item["reboot_required"] == true {
+                    " (reboot required)"
+                } else {
+                    ""
+                }
+            );
+            for demand in item["new_demands"].as_array().into_iter().flatten() {
+                println!("  {}", demand.as_str().unwrap_or_default());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_upgrade(
+    cli: &Cli,
+    scope: InstallScope,
+    project: Option<&Path>,
+    target: &TargetTriple,
+    requested: Option<&str>,
+    allow_major: bool,
+    deny_scripts: bool,
+    modules: &[String],
+    verify_sig: bool,
+    pub_key: Option<&Path>,
+    no_deps: bool,
+) -> Outcome<()> {
+    if cli.root.is_none() && target.os != TargetOs::current() && !cli.dry_run {
+        return Err(CoreError::Installer(
+            "refusing cross-OS upgrade without --root <sandbox>".into(),
+        ));
+    }
+    let registry = cli
+        .registry
+        .as_deref()
+        .ok_or_else(|| CoreError::Registry("--registry is required".into()))?;
+    let client = RegistryClient::open(registry)?;
+    let cfg = active_config(cli, scope, project)?;
+    let bases = PlatformEnvBases::from_env();
+    let mut store = open_command_store(cli, scope, project)?;
+    let packages = store.list_installed_packages(Some(scope))?;
+    if let Some(id) = requested
+        && !packages.iter().any(|p| p.id == id)
+    {
+        return Err(CoreError::Installer(format!(
+            "package {id} is not installed"
+        )));
+    }
+    let keys: Vec<String> = pub_key
+        .map(|p| p.to_string_lossy().into_owned())
+        .into_iter()
+        .collect();
+    let verify = verify_sig || !keys.is_empty() || cfg.trust.require_signatures;
+    let mut results = Vec::new();
+    for pkg in packages
+        .into_iter()
+        .filter(|p| requested.is_none_or(|id| p.id == id))
+    {
+        let id = PackageId::new(&pkg.id)?;
+        let Some(candidate) = client.latest_compatible_version(&id, &pkg.version, allow_major)?
+        else {
+            continue;
+        };
+        let old = installed_manifest(&client, &store, &id, &pkg.version, scope)?;
+        let expected = VaelManifest::parse(&candidate.manifest_toml, ManifestFormat::Toml)?;
+        if expected.package.id != id || expected.package.version != candidate.version {
+            return Err(CoreError::Registry(format!(
+                "candidate manifest identity mismatch for {id}"
+            )));
+        }
+        let staging = staging_dir(scope, project, cli.root.as_deref(), target.os)?;
+        let artifact = client.resolve(&id, Some(&format!("={}", candidate.version)), target)?;
+        let input = prepare_registry_artifact(
+            artifact,
+            &id,
+            registry,
+            cli.allow_file_urls,
+            staging.path(),
+            &cfg,
+            verify,
+            &keys,
+        )?;
+        let manifest = input.manifest()?;
+        if manifest != expected {
+            return Err(CoreError::Registry(
+                "candidate manifest does not match embedded archive manifest".into(),
+            ));
+        }
+        let diff = diff_demands(
+            &old.demands_report(scope, target),
+            &manifest.demands_report(scope, target),
+        );
+        let changes = demand_changes(&diff);
+        let mut approved = cli.yes;
+        if diff.requires_reapproval() && !cli.yes {
+            for change in &changes {
+                eprintln!("{change}");
+            }
+            let accepted = cfg.demands.auto_accept_all
+                || diff
+                    .added
+                    .iter()
+                    .chain(diff.escalated.iter().map(|e| &e.current))
+                    .all(|item| {
+                        if item.category == DemandCategory::ScriptModules {
+                            privileged_script_modules(&manifest.demands.script_modules)
+                                .iter()
+                                .all(|module| {
+                                    modules
+                                        .iter()
+                                        .chain(&cfg.demands.auto_accept_script_modules)
+                                        .any(|allowed| {
+                                            allowed == "*"
+                                                || validate_script_module(allowed).ok()
+                                                    == Some(module.as_str())
+                                        })
+                                })
+                        } else {
+                            cfg.demands
+                                .auto_accept
+                                .iter()
+                                .any(|c| c == "*" || c == item.category.label())
+                                || (item.risk == DemandRisk::Low
+                                    && cfg.demands.auto_accept_low_risk)
+                        }
+                    });
+            if !accepted && !cli.dry_run {
+                if !io::stdin().is_terminal() {
+                    return Err(CoreError::Installer(
+                        "new or escalated demands require approval; pass --yes".into(),
+                    ));
+                }
+                eprint!("Accept these changes? [y/N]: ");
+                io::stderr().flush()?;
+                let mut answer = String::new();
+                io::stdin().lock().read_line(&mut answer)?;
+                if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                    return Err(CoreError::Installer("upgrade declined".into()));
+                }
+                approved = true;
+            }
+        }
+        let mut opts = PrepareOptions {
+            scope,
+            target: target.clone(),
+            allow_file_urls: cli.allow_file_urls,
+            deny_scripts,
+            features: cfg.features.clone(),
+            allowed_external_hosts: cfg.network.allowed_external_hosts.clone(),
+            ..Default::default()
+        };
+        opts.accepted_script_modules = evaluate_and_confirm_demands(
+            &manifest,
+            scope,
+            target,
+            cli.root.is_some(),
+            cli.dry_run,
+            approved,
+            modules,
+            false,
+            &cfg.demands,
+            &cfg.features,
+            true,
+        )?;
+        let compiled = input.prepare(staging.path(), &opts)?;
+        if !no_deps {
+            let installed: BTreeMap<PackageId, String> = store
+                .list_installed_packages(Some(scope))?
+                .into_iter()
+                .map(|p| Ok((PackageId::new(&p.id)?, p.version)))
+                .collect::<Outcome<_>>()?;
+            let resolution = client.resolve_manifest_dependencies(&manifest, target, &installed)?;
+            for node in resolution.install_order {
+                if node.is_root || node.already_installed_version.is_some() {
+                    continue;
+                }
+                if installed.contains_key(&node.id) {
+                    return Err(CoreError::Installer(format!(
+                        "dependency {} requires an upgrade; upgrade it separately first",
+                        node.id
+                    )));
+                }
+                let dep_staging = staging_dir(scope, project, cli.root.as_deref(), target.os)?;
+                let dep_input = prepare_registry_artifact(
+                    node.artifact,
+                    &node.id,
+                    registry,
+                    cli.allow_file_urls,
+                    dep_staging.path(),
+                    &cfg,
+                    verify,
+                    &keys,
+                )?;
+                let dep = dep_input.manifest()?;
+                if dep.package.id != node.id
+                    || dep.package.version != node.version
+                    || node.manifest.as_ref().is_some_and(|m| m != &dep)
+                {
+                    return Err(CoreError::Registry("dependency manifest mismatch".into()));
+                }
+                opts.accepted_script_modules = evaluate_and_confirm_demands(
+                    &dep,
+                    scope,
+                    target,
+                    cli.root.is_some(),
+                    cli.dry_run,
+                    cli.yes,
+                    modules,
+                    false,
+                    &cfg.demands,
+                    &cfg.features,
+                    true,
+                )?;
+                let dep_compiled = dep_input.prepare(dep_staging.path(), &opts)?;
+                if !cli.dry_run {
+                    let roots = PlatformRoots::resolve_with_project(
+                        scope,
+                        target.os,
+                        &bases,
+                        &node.id,
+                        cli.root.as_deref(),
+                        project,
+                    )?;
+                    let install_opts = dep_compiled.install_options_with_features(
+                        cli.force,
+                        cli.root.is_some(),
+                        cfg.features.clone(),
+                    );
+                    execute_compiled_install(
+                        &dep_compiled,
+                        dep_staging.path(),
+                        &roots,
+                        &mut store,
+                        &install_opts,
+                    )?;
+                    record_install_dependencies(&mut store, &dep, scope, target, false)?;
+                }
+            }
+        }
+        if !cli.dry_run {
+            let explicit = store.is_package_explicit(&id, scope)?;
+            let roots = PlatformRoots::resolve_with_project(
+                scope,
+                target.os,
+                &bases,
+                &id,
+                cli.root.as_deref(),
+                project,
+            )?;
+            let install_opts = compiled.install_options_with_features(
+                cli.force,
+                cli.root.is_some(),
+                cfg.features.clone(),
+            );
+            upgrade_package(&compiled, staging.path(), &roots, &mut store, &install_opts)?;
+            record_install_dependencies(&mut store, &manifest, scope, target, explicit)?;
+        }
+        results.push(serde_json::json!({"id": id.as_str(), "installed_version": pkg.version, "available_version": candidate.version, "new_demands": changes}));
+    }
+    if cli.json {
+        println!("{}", serde_json::Value::Array(results));
+    } else if results.is_empty() {
+        println!("all packages up to date");
+    } else {
+        for item in results {
+            println!(
+                "{} {} -> {}",
+                item["id"].as_str().unwrap_or_default(),
+                item["installed_version"].as_str().unwrap_or_default(),
+                item["available_version"].as_str().unwrap_or_default()
+            );
+        }
+    }
+    Ok(())
+}
+
 enum PreparedInput {
     VpkgBytes {
         bytes: Vec<u8>,
@@ -2197,6 +2923,29 @@ enum PreparedInput {
         base: Option<PathBuf>,
         label: String,
     },
+}
+
+fn record_install_dependencies(
+    store: &mut StateStore,
+    manifest: &VaelManifest,
+    scope: InstallScope,
+    target: &TargetTriple,
+    explicit: bool,
+) -> Outcome<()> {
+    let id = &manifest.package.id;
+    let deps: Vec<_> = manifest
+        .active_dependencies(target)
+        .into_iter()
+        .map(|dep| InstalledDependency {
+            package_id: id.to_string(),
+            scope,
+            dep_id: dep.id.to_string(),
+            version_req: dep.version_req.clone(),
+            optional: dep.optional,
+        })
+        .collect();
+    store.record_dependencies(id, scope, &deps)?;
+    store.set_package_explicit(id, scope, explicit)
 }
 
 impl PreparedInput {
@@ -2271,6 +3020,26 @@ fn prepare_input(
     pubkey: &[String],
 ) -> Outcome<PreparedInput> {
     let path = Path::new(target_arg);
+    if path.is_dir() {
+        let manifest = ["vpkg.toml", "vpkg.yaml", "vpkg.yml", "vpkg.json"]
+            .iter()
+            .map(|name| path.join(name))
+            .find(|candidate| candidate.is_file())
+            .or_else(|| find_config_script_in_dir(path))
+            .ok_or_else(|| {
+                CoreError::Manifest(format!("no package manifest in {}", path.display()))
+            })?;
+        return prepare_input(
+            &manifest.to_string_lossy(),
+            target,
+            registry,
+            allow_file_urls,
+            staging,
+            cfg,
+            verify,
+            pubkey,
+        );
+    }
     if path.is_file() {
         if is_config_script_path(path) {
             if verify {
@@ -2334,6 +3103,29 @@ fn prepare_input(
     })?;
     let pkg_id = PackageId::new(target_arg)?;
     let resolved = RegistryClient::open(reg)?.resolve(&pkg_id, None, target)?;
+    prepare_registry_artifact(
+        resolved,
+        &pkg_id,
+        reg,
+        allow_file_urls,
+        staging,
+        cfg,
+        verify,
+        pubkey,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_registry_artifact(
+    resolved: ResolvedArtifact,
+    pkg_id: &PackageId,
+    reg: &str,
+    allow_file_urls: bool,
+    staging: &Path,
+    cfg: &VaelgetConfig,
+    verify: bool,
+    pubkey: &[String],
+) -> Outcome<PreparedInput> {
     let (location, sha256, indexed) = match resolved {
         ResolvedArtifact::Vpkg {
             location,
@@ -3511,19 +4303,81 @@ export default defineConfig({{
     }
 }
 
+fn collect_dependents(
+    store: &StateStore,
+    id: &PackageId,
+    scope: InstallScope,
+    visiting: &mut BTreeSet<PackageId>,
+    visited: &mut BTreeSet<PackageId>,
+    order: &mut Vec<PackageId>,
+) -> Outcome<()> {
+    if visited.contains(id) {
+        return Ok(());
+    }
+    if !visiting.insert(id.clone()) {
+        return Err(CoreError::Installer("cyclic dependent graph".into()));
+    }
+    for dependent in store.get_dependents(id, scope)? {
+        collect_dependents(store, &dependent, scope, visiting, visited, order)?;
+    }
+    visiting.remove(id);
+    visited.insert(id.clone());
+    order.push(id.clone());
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn uninstall_options(
+    cli: &Cli,
+    scope: InstallScope,
+    target: &TargetTriple,
+    project: Option<&Path>,
+    id: &PackageId,
+    cfg: &VaelgetConfig,
+    deny_scripts: bool,
+    accepted: &[String],
+) -> Outcome<UninstallOptions> {
+    let mut modules: BTreeSet<String> = cfg
+        .demands
+        .auto_accept_script_modules
+        .iter()
+        .cloned()
+        .collect();
+    for module in accepted {
+        validate_script_module(module)?;
+        modules.insert(module.clone());
+    }
+    Ok(UninstallOptions {
+        roots: Some(PlatformRoots::resolve_with_project(
+            scope,
+            target.os,
+            &PlatformEnvBases::from_env(),
+            id,
+            cli.root.as_deref(),
+            project,
+        )?),
+        deny_scripts,
+        accepted_script_modules: modules,
+        features: cfg.features.clone(),
+        sandboxed: cli.root.is_some(),
+        target_os: target.os,
+        target_arch: target.arch,
+    })
+}
+
 fn completion_text(shell: ShellArg) -> &'static str {
     match shell {
         ShellArg::Bash => {
-            "complete -W \"init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install use versions uninstall list verify which exec env registry config completion\" vget"
+            "complete -W \"init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install use versions uninstall autoremove outdated upgrade list verify which exec env registry config completion\" vget"
         }
         ShellArg::Zsh => {
-            "#compdef vget\n_arguments '1:command:(init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install use versions uninstall list verify which exec env registry config completion)'"
+            "#compdef vget\n_arguments '1:command:(init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install use versions uninstall autoremove outdated upgrade list verify which exec env registry config completion)'"
         }
         ShellArg::Fish => {
-            "complete -c vget -f -a 'init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install use versions uninstall list verify which exec env registry config completion'"
+            "complete -c vget -f -a 'init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install use versions uninstall autoremove outdated upgrade list verify which exec env registry config completion'"
         }
         ShellArg::Powershell => {
-            "Register-ArgumentCompleter -Native -CommandName vget -ScriptBlock { param($w) 'init','render','types','keygen','sign','verify-sig','pack','pack-bin','install-bin','demands','inspect','validate','plan','install','use','versions','uninstall','list','verify','which','exec','env','registry','config','completion' }"
+            "Register-ArgumentCompleter -Native -CommandName vget -ScriptBlock { param($w) 'init','render','types','keygen','sign','verify-sig','pack','pack-bin','install-bin','demands','inspect','validate','plan','install','use','versions','uninstall','autoremove','outdated','upgrade','list','verify','which','exec','env','registry','config','completion' }"
         }
         ShellArg::Nushell => "export extern \"vget\" [ command: string ]",
     }
