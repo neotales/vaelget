@@ -430,3 +430,70 @@ fn config_script_supports_reboot_fields() {
         Some("Driver update")
     );
 }
+#[test]
+fn machine_config_factory_and_constants() {
+    use std::collections::BTreeMap;
+    use vaelget_core::InstallScope;
+    use vaelget_script::{
+        ConfigEvalContext, ScriptOptions, eval_config_source, eval_machine_config_source,
+    };
+    let source = br#"
+import { defineMachineConfig, ENSURE, REBOOT_POLICY, REBOOT } from "vaelget:config";
+export default defineMachineConfig(ctx => {
+  const packages = [];
+  for (const id of ["git", "editor"]) {
+    if (id === "editor" && ctx.vars.editor !== "yes") continue;
+    packages.push({ id, ensure: ENSURE.PRESENT, reboot: REBOOT.NONE,
+      dependsOn: id === "editor" ? ["git"] : [], sideBySide: true });
+  }
+  return { schemaVersion: 1, machine: { id: "desktop" },
+    defaults: { scope: "project", rebootPolicy: REBOOT_POLICY.DEFER, allowMajorUpgrades: true }, packages };
+});
+"#;
+    let ctx = ConfigEvalContext {
+        vars: BTreeMap::from([("editor".into(), "yes".into())]),
+        ..Default::default()
+    };
+    let profile = eval_machine_config_source(
+        "machine.js",
+        source,
+        &BTreeMap::new(),
+        &ctx,
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(profile.packages.len(), 2);
+    assert_eq!(profile.defaults.scope, InstallScope::Project);
+    assert!(profile.defaults.allow_major_upgrades);
+    assert_eq!(profile.packages[1].depends_on[0].as_str(), "git");
+    assert!(
+        eval_config_source(
+            "machine.js",
+            source,
+            &BTreeMap::new(),
+            &ctx,
+            &ScriptOptions::default()
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("vget apply")
+    );
+}
+
+#[test]
+fn machine_config_plain_object_and_file() {
+    use std::collections::BTreeMap;
+    use vaelget_script::{ScriptOptions, eval_config_file, eval_machine_config_file};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("machine.js");
+    std::fs::write(&path, r#"export default defineMachineConfig({ machine: { id: "desktop" }, packages: [{ id: "git", source: { type: "ospm", provider: "winget", package: "Git.Git" } }] });"#).unwrap();
+    let profile =
+        eval_machine_config_file(&path, BTreeMap::new(), &ScriptOptions::default()).unwrap();
+    assert_eq!(profile.packages.len(), 1);
+    assert!(
+        eval_config_file(&path, BTreeMap::new(), &ScriptOptions::default())
+            .unwrap_err()
+            .to_string()
+            .contains("vget apply")
+    );
+}

@@ -872,3 +872,87 @@ fn reboot_requirement_round_trip_and_validation() {
         .is_err()
     );
 }
+#[test]
+fn machine_profile_roundtrip_and_order() {
+    use vaelget_core::{InstallScope, TargetTriple};
+    use vaelget_manifest::{MachineProfile, ManifestFormat};
+    let raw = r#"
+[machine]
+id = "workstation"
+[defaults]
+scope = "machine"
+[[packages]]
+id = "editor"
+depends_on = ["git"]
+scope = "project"
+[[packages]]
+id = "git"
+scope = "user"
+[[packages]]
+id = "other"
+"#;
+    let p = MachineProfile::parse(raw, ManifestFormat::Toml).unwrap();
+    assert_eq!(p.machine.name, "workstation");
+    assert_eq!(p.defaults.scope, InstallScope::Global);
+    assert_eq!(
+        p.ordered_packages_for_target(&TargetTriple::current())
+            .unwrap()
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        ["git", "editor", "other"]
+    );
+    for (raw, format) in [
+        (p.to_toml_string().unwrap(), ManifestFormat::Toml),
+        (p.to_yaml_string().unwrap(), ManifestFormat::Yaml),
+        (p.to_json_string().unwrap(), ManifestFormat::Json),
+    ] {
+        assert_eq!(MachineProfile::parse(&raw, format).unwrap(), p);
+    }
+}
+
+#[test]
+fn machine_profile_rejects_invalid_graph_and_paths() {
+    use vaelget_manifest::{MachineProfile, ManifestFormat};
+    let parse = |packages: &str| {
+        MachineProfile::parse(
+            &format!(r#"{{"machine":{{"id":"test"}},"packages":{packages}}}"#),
+            ManifestFormat::Json,
+        )
+        .unwrap_err()
+        .to_string()
+    };
+    assert!(parse(r#"[{"id":"a"},{"id":"a"}]"#).contains("duplicate"));
+    assert!(parse(r#"[{"id":"a","depends_on":["b"]}]"#).contains("unknown"));
+    assert!(
+        parse(r#"[{"id":"a","depends_on":["b"]},{"id":"b","depends_on":["a"]}]"#)
+            .contains("a -> b -> a")
+    );
+    assert!(parse(r#"[{"id":"a","source":{"type":"vpkg","path":"../escape"}}]"#).contains("path"));
+    assert!(parse(r#"[{"id":"a","version":"invalid"}]"#).contains("version"));
+}
+
+#[test]
+fn machine_profile_validates_schema_and_filters_targets() {
+    use vaelget_core::{TargetArch, TargetOs, TargetTriple};
+    use vaelget_manifest::{MachineProfile, ManifestFormat, RebootPolicy};
+    let invalid = [
+        r#"{"schema_version":2,"machine":{"id":"test"}}"#,
+        r#"{"machine":{"id":"test","extra":true}}"#,
+        r#"{"machine":{"id":"test"},"packages":[{"id":"a","source":{"type":"vpkg","path":"a\nb"}}]}"#,
+    ];
+    for raw in invalid {
+        assert!(MachineProfile::parse(raw, ManifestFormat::Json).is_err());
+    }
+    let raw = r#"{"machine":{"id":"test"},"packages":[{"id":"first","os":["windows"]},{"id":"second","depends_on":["first"],"arch":["x86_64"]},{"id":"third","arch":["arm"]}]}"#;
+    let profile = MachineProfile::parse(raw, ManifestFormat::Json).unwrap();
+    let target = TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap();
+    let ordered = profile.ordered_packages_for_target(&target).unwrap();
+    assert_eq!(
+        ordered.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+        ["second"]
+    );
+    for policy in ["defer", "prompt", "auto", "never"] {
+        assert_eq!(policy.parse::<RebootPolicy>().unwrap().to_string(), policy);
+    }
+}

@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use vaelget_core::{CoreError, Outcome, validate_relative_path};
-use vaelget_manifest::{ManifestFormat, PackageKind, VaelManifest};
+use vaelget_manifest::{MachineProfile, ManifestFormat, PackageKind, VaelManifest};
 use vaeljs_lite_core::{HostError, HostModule, HostValue, Runtime, RuntimeOptions};
 
 use crate::{BoundedWriter, ScriptOptions, read_buffer};
@@ -92,6 +92,8 @@ pub enum ConfigOutputKind {
     Single(Box<VaelManifest>),
     /// A multi-package bundle with optional top-level `kind = "meta"` manifest.
     Bundle(Box<EvaluatedBundle>),
+    /// A desired machine profile.
+    MachineProfile(Box<MachineProfile>),
 }
 
 /// Full evaluated configuration output including captured stdout/stderr.
@@ -172,6 +174,44 @@ fn into_single_evaluated_config(out: EvaluatedConfigOutput) -> Outcome<Evaluated
         }),
         ConfigOutputKind::Bundle(_) => Err(CoreError::Manifest(
             "config script exports a multi-package bundle; use `vget pack --out-dir`, `vget render --out-dir`, `vget validate`, or `vget registry publish`".to_owned(),
+        )),
+        ConfigOutputKind::MachineProfile(_) => Err(CoreError::Manifest(
+            "config script exports a machine profile; use `vget apply`, `vget render`, or `vget validate`".to_owned(),
+        )),
+    }
+}
+
+/// Evaluates a file and requires a machine profile.
+pub fn eval_machine_config_file(
+    config_path: &Path,
+    vars: BTreeMap<String, String>,
+    options: &ScriptOptions,
+) -> Outcome<MachineProfile> {
+    into_machine_profile(eval_config_output_file(config_path, vars, options)?)
+}
+
+/// Evaluates source and requires a machine profile.
+pub fn eval_machine_config_source(
+    filename: &str,
+    source: &[u8],
+    helper_files: &BTreeMap<String, Vec<u8>>,
+    context: &ConfigEvalContext,
+    options: &ScriptOptions,
+) -> Outcome<MachineProfile> {
+    into_machine_profile(eval_config_output_source(
+        filename,
+        source,
+        helper_files,
+        context,
+        options,
+    )?)
+}
+
+fn into_machine_profile(out: EvaluatedConfigOutput) -> Outcome<MachineProfile> {
+    match out.kind {
+        ConfigOutputKind::MachineProfile(profile) => Ok(*profile),
+        _ => Err(CoreError::Manifest(
+            "config script does not export a machine profile".to_owned(),
         )),
     }
 }
@@ -336,12 +376,20 @@ pub fn eval_config_output_source(
     let mut root: Value = serde_json::from_str(&raw_json)
         .map_err(|e| CoreError::Manifest(format!("generated config is invalid JSON: {e}")))?;
 
+    let is_machine = root.get("__vaelgetKind").and_then(Value::as_str) == Some("machine_profile");
     let is_bundle = root.as_object().is_some_and(|obj| {
         obj.get("__vaelgetKind").and_then(Value::as_str) == Some("bundle")
             || (obj.get("packages").is_some() && obj.get("package").is_none())
     });
 
-    let kind = if is_bundle {
+    let kind = if is_machine {
+        normalize_machine_json(&mut root)?;
+        let json = serde_json::to_string(&root).map_err(|e| CoreError::Manifest(e.to_string()))?;
+        ConfigOutputKind::MachineProfile(Box::new(MachineProfile::parse(
+            &json,
+            ManifestFormat::Json,
+        )?))
+    } else if is_bundle {
         ConfigOutputKind::Bundle(Box::new(parse_bundle_json(&mut root)?))
     } else {
         ConfigOutputKind::Single(Box::new(parse_manifest_value(root)?))
@@ -352,6 +400,41 @@ pub fn eval_config_output_source(
         stdout: read_buffer(&stdout_buf),
         stderr: read_buffer(&stderr_buf),
     })
+}
+
+fn normalize_machine_json(root: &mut Value) -> Outcome<()> {
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| CoreError::Manifest("machine profile must be an object".into()))?;
+    obj.remove("__vaelgetKind");
+    rename_aliases(obj, &[("schemaVersion", "schema_version")], "root")?;
+    if let Some(defaults) = obj.get_mut("defaults").and_then(Value::as_object_mut) {
+        rename_aliases(
+            defaults,
+            &[
+                ("rebootPolicy", "reboot_policy"),
+                ("allowMajorUpgrades", "allow_major_upgrades"),
+            ],
+            "defaults",
+        )?;
+    }
+    if let Some(packages) = obj.get_mut("packages").and_then(Value::as_array_mut) {
+        for (i, package) in packages.iter_mut().enumerate() {
+            if let Some(package) = package.as_object_mut() {
+                rename_aliases(
+                    package,
+                    &[
+                        ("dependsOn", "depends_on"),
+                        ("rebootReason", "reboot_reason"),
+                        ("acceptDemands", "accept_demands"),
+                        ("sideBySide", "side_by_side"),
+                    ],
+                    &format!("packages[{i}]"),
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse_manifest_value(mut root: Value) -> Outcome<VaelManifest> {
@@ -648,11 +731,12 @@ fn render_config_runner_js(entry_specifier: &str) -> String {
     let escaped = entry_specifier.replace('\\', "\\\\").replace('"', "\\\"");
     format!(
         r#"import {{ getConfigContextJson, submitConfigJson }} from "vaelget:config-internal";
-import {{ defineConfig, defineBundle, defineTargetMatrix }} from "vaelget:config";
+import {{ defineConfig, defineBundle, defineTargetMatrix, defineMachineConfig }} from "vaelget:config";
 
 globalThis.defineConfig = defineConfig;
 globalThis.defineBundle = defineBundle;
 globalThis.defineTargetMatrix = defineTargetMatrix;
+globalThis.defineMachineConfig = defineMachineConfig;
 
 const ctx = JSON.parse(getConfigContextJson());
 const pkgMod = await import("{escaped}");

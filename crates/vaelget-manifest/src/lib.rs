@@ -5,6 +5,7 @@
 pub mod action;
 pub mod compiler;
 pub mod demands;
+pub mod machine;
 pub mod resolve;
 pub mod schema;
 pub mod script_modules;
@@ -21,6 +22,10 @@ pub use compiler::{
 pub use demands::{
     DemandCategory, DemandItem, DemandRisk, DemandsDiff, DemandsReport, EscalatedDemand,
     diff_demands,
+};
+pub use machine::{
+    DesiredPackageSource, DesiredPackageSpec, EnsureState, MachineDefaults, MachineMetadata,
+    MachineProfile, MachineRegistryEntry, RebootBehavior, RebootPolicy,
 };
 pub use schema::{
     ArchiveFormat, BinEntry, BinSpec, CompletionSpec, ConfigFileSpec, DependencySpec,
