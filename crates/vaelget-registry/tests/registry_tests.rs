@@ -162,7 +162,7 @@ fn dag_linear_filter_optional_and_installed() {
     );
     publish(tmp.path(), "a", "1.0.0", &deps);
     let client = RegistryClient::open(tmp.path().to_str().unwrap()).unwrap();
-    let installed = BTreeMap::from([(id("b"), "1.0.2".to_owned()), (id("a"), "1.0.0".to_owned())]);
+    let installed = BTreeMap::from([(id("b"), "1.0.0".to_owned()), (id("a"), "1.0.0".to_owned())]);
     let result = client
         .resolve_dependency_graph(&id("a"), None, &linux(), &installed)
         .unwrap();
@@ -176,7 +176,7 @@ fn dag_linear_filter_optional_and_installed() {
     );
     assert_eq!(
         result.install_order[1].already_installed_version.as_deref(),
-        Some("1.0.2")
+        Some("1.0.0")
     );
     assert!(result.install_order[2].is_root);
     assert!(result.install_order[2].already_installed_version.is_none());
@@ -223,18 +223,18 @@ fn diamond_intersection_and_conflict() {
     );
     assert_eq!(result.install_order[0].version, "1.5.0");
     publish(tmp.path(), "c", "2.0.0", &dep("d", "^2.0"));
-    let error = client
+    let result = client
         .resolve_dependency_graph(&id("a"), None, &linux(), &BTreeMap::new())
-        .unwrap_err();
-    assert!(matches!(error, CoreError::Registry(_)));
-    assert!(error.to_string().contains("^2.0"));
-    publish(tmp.path(), "b", "2.0.0", &dep("d", "^1.0"));
-    let error = client
-        .resolve_dependency_graph(&id("a"), None, &linux(), &BTreeMap::new())
-        .unwrap_err();
-    assert!(matches!(error, CoreError::Registry(_)));
-    assert!(error.to_string().contains("^1.0"));
-    assert!(error.to_string().contains("^2.0"));
+        .unwrap();
+    assert_eq!(
+        result
+            .install_order
+            .iter()
+            .find(|n| n.id == id("c"))
+            .unwrap()
+            .version,
+        "1.0.0"
+    );
 }
 
 #[test]
@@ -329,4 +329,147 @@ fn latest_compatible_version_respects_zero_major_and_yanks() {
             .latest_compatible_version(&id, "invalid", true)
             .is_err()
     );
+}
+
+#[test]
+fn installed_version_drives_transitive_graph() {
+    let tmp = tempdir().unwrap();
+    init_registry(tmp.path(), "test", None).unwrap();
+    publish(tmp.path(), "old", "1.0.0", "");
+    publish(tmp.path(), "new", "1.0.0", "");
+    publish(tmp.path(), "b", "1.0.0", &dep("old", "*"));
+    publish(tmp.path(), "b", "2.0.0", &dep("new", "*"));
+    publish(tmp.path(), "a", "1.0.0", &dep("b", "*"));
+    let client = RegistryClient::open(tmp.path().to_str().unwrap()).unwrap();
+    let graph = client
+        .resolve_dependency_graph(
+            &id("a"),
+            None,
+            &linux(),
+            &BTreeMap::from([(id("b"), "1.0.0".to_owned())]),
+        )
+        .unwrap();
+    assert_eq!(
+        graph
+            .install_order
+            .iter()
+            .map(|n| n.id.as_str())
+            .collect::<Vec<_>>(),
+        ["old", "b", "a"]
+    );
+    assert_eq!(graph.install_order[1].version, "1.0.0");
+    assert_eq!(
+        graph.install_order[1].already_installed_version.as_deref(),
+        Some("1.0.0")
+    );
+}
+
+#[test]
+fn backtracks_parent_and_removes_stale_requirements() {
+    let tmp = tempdir().unwrap();
+    init_registry(tmp.path(), "test", None).unwrap();
+    publish(tmp.path(), "c", "1.0.0", "");
+    publish(tmp.path(), "c", "2.0.0", "");
+    publish(tmp.path(), "b", "1.0.0", &dep("c", "^1"));
+    publish(tmp.path(), "b", "2.0.0", &dep("c", "^2"));
+    publish(tmp.path(), "d", "1.0.0", &dep("c", "^1"));
+    publish(
+        tmp.path(),
+        "a",
+        "1.0.0",
+        &format!("{}{}", dep("b", "*"), dep("d", "*")),
+    );
+    let client = RegistryClient::open(tmp.path().to_str().unwrap()).unwrap();
+    let graph = client
+        .resolve_dependency_graph(&id("a"), None, &linux(), &BTreeMap::new())
+        .unwrap();
+    assert_eq!(
+        graph
+            .install_order
+            .iter()
+            .find(|n| n.id == id("b"))
+            .unwrap()
+            .version,
+        "1.0.0"
+    );
+    assert_eq!(
+        graph
+            .install_order
+            .iter()
+            .find(|n| n.id == id("c"))
+            .unwrap()
+            .version,
+        "1.0.0"
+    );
+}
+
+#[test]
+fn root_and_transitive_meta_include_concrete_dependencies_and_identity() {
+    let tmp = tempdir().unwrap();
+    init_registry(tmp.path(), "test", None).unwrap();
+    for name in ["meta-dep", "concrete-dep"] {
+        publish(tmp.path(), name, "1.0.0", "");
+    }
+    let concrete = VaelManifest::parse(
+        &format!(
+            r#"schema_version = 1
+[package]
+id = "concrete"
+name = "concrete"
+version = "1.0.0"
+kind = "external"
+{}
+[[sources]]
+os = "linux"
+arch = "x86_64"
+url = "https://example.com/file"
+sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+"#,
+            dep("concrete-dep", "*")
+        ),
+        ManifestFormat::Toml,
+    )
+    .unwrap();
+    publish_manifest_value(tmp.path(), &concrete, false).unwrap();
+    let meta = VaelManifest::parse(
+        &format!(
+            r#"schema_version = 1
+[package]
+id = "alias"
+name = "alias"
+version = "1.0.0"
+kind = "meta"
+{}
+[[targets]]
+os = "linux"
+arch = "x86_64"
+package = "concrete"
+"#,
+            dep("meta-dep", "*")
+        ),
+        ManifestFormat::Toml,
+    )
+    .unwrap();
+    publish_manifest_value(tmp.path(), &meta, false).unwrap();
+    publish(tmp.path(), "root", "1.0.0", &dep("alias", "*"));
+    let client = RegistryClient::open(tmp.path().to_str().unwrap()).unwrap();
+    for root in ["alias", "root"] {
+        let graph = client
+            .resolve_dependency_graph(&id(root), None, &linux(), &BTreeMap::new())
+            .unwrap();
+        let names: Vec<_> = graph.install_order.iter().map(|n| n.id.as_str()).collect();
+        assert!(names.contains(&"meta-dep") && names.contains(&"concrete-dep"));
+        let alias = graph
+            .install_order
+            .iter()
+            .find(|n| n.id == id("alias"))
+            .unwrap();
+        assert_eq!(alias.resolved_id, id("concrete"));
+        assert_eq!(alias.manifest.as_ref().unwrap().package.id, id("alias"));
+        assert_eq!(
+            alias.concrete_manifest.as_ref().unwrap().package.id,
+            id("concrete")
+        );
+        assert_eq!(alias.dependencies.len(), 2);
+    }
 }
