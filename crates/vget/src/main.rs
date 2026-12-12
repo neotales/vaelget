@@ -2,6 +2,8 @@
 //! registry, and constrained `vaeljs-lite` installer CLI.
 #![forbid(unsafe_code)]
 
+mod dsc;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -28,16 +30,16 @@ use vaelget_installer::{
     uninstall_version_with_project, upgrade_package_with_metadata, verify_package,
 };
 use vaelget_manifest::{
-    DemandCategory, DemandRisk, ManifestFormat, PackageKind, VaelManifest, diff_demands,
-    privileged_script_modules, validate_script_module,
+    DemandCategory, DemandRisk, MachineProfile, ManifestFormat, PackageKind, VaelManifest,
+    diff_demands, privileged_script_modules, validate_script_module,
 };
 use vaelget_registry::{
     RegistryClient, ResolvedArtifact, init_registry, publish_manifest, publish_manifest_value,
     publish_vpkg,
 };
 use vaelget_script::{
-    BundlePackageEntry, CONFIG_TYPES_DTS, ConfigOutputKind, ScriptOptions, eval_config_file,
-    eval_config_output_file, find_config_script_in_dir, is_config_script_path,
+    BundlePackageEntry, CONFIG_TYPES_DTS, ConfigOutputKind, ScriptOptions, eval_config_output_file,
+    find_config_script_in_dir, is_config_script_path,
 };
 use vaelget_state::StateStore;
 use vaelget_vpkg::{VpkgBuilder, VpkgMetadata, inspect, pack, pack_binary};
@@ -166,6 +168,30 @@ impl From<RenderFormatArg> for ManifestFormat {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Apply a desired machine profile.
+    Apply {
+        profile: Option<PathBuf>,
+        #[arg(long)]
+        diff: bool,
+        #[arg(long, value_parser = ["defer", "prompt", "auto", "never"])]
+        reboot_policy: Option<String>,
+        #[arg(long, num_args = 0..=1)]
+        resume: Option<Option<String>>,
+        #[arg(long)]
+        resume_on_boot: bool,
+        #[arg(long, num_args = 0..=1)]
+        status: Option<Option<String>>,
+        #[arg(long = "var", value_name = "KEY=VALUE")]
+        vars: Vec<String>,
+        #[arg(long)]
+        deny_scripts: bool,
+        #[arg(long = "accept-script-module")]
+        accept_script_modules: Vec<String>,
+        #[arg(long)]
+        verify_sig: bool,
+        #[arg(long)]
+        pub_key: Option<PathBuf>,
+    },
     /// Generate a signing key pair.
     Keygen {
         #[arg(short, long)]
@@ -522,7 +548,7 @@ enum RegistryCmd {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("error: {err}");
             ExitCode::FAILURE
@@ -557,7 +583,7 @@ fn staging_dir(
         .tempdir_in(root)?)
 }
 
-fn run(cli: Cli) -> Outcome<()> {
+fn run(cli: Cli) -> Outcome<ExitCode> {
     let scope: InstallScope = cli.scope.map(Into::into).unwrap_or_else(|| {
         if cli.project.is_some() {
             InstallScope::Project
@@ -582,6 +608,24 @@ fn run(cli: Cli) -> Outcome<()> {
     let target = resolve_target(cli.os.as_deref(), cli.arch.as_deref(), cli.abi.as_deref())?;
 
     match &cli.command {
+        Commands::Apply {
+            status: Some(run_id),
+            ..
+        } => dsc::show_status(&cli, scope, project_root.as_deref(), run_id.as_deref())
+            .map(|()| ExitCode::SUCCESS),
+        Commands::Apply { .. } => dsc::handle_apply(&cli, scope, project_root.as_deref(), &target),
+        _ => run_inner(cli, scope, project_root, target).map(|()| ExitCode::SUCCESS),
+    }
+}
+
+fn run_inner(
+    cli: Cli,
+    scope: InstallScope,
+    project_root: Option<PathBuf>,
+    target: TargetTriple,
+) -> Outcome<()> {
+    match &cli.command {
+        Commands::Apply { .. } => unreachable!("apply is handled by run"),
         Commands::Keygen { out, pub_out } => {
             let public_path = pub_out.clone().unwrap_or_else(|| {
                 let mut name = out.as_os_str().to_os_string();
@@ -2222,7 +2266,11 @@ fn find_binary(
     )))
 }
 
-fn active_config(cli: &Cli, scope: InstallScope, project: Option<&Path>) -> Outcome<VaelgetConfig> {
+pub(crate) fn active_config(
+    cli: &Cli,
+    scope: InstallScope,
+    project: Option<&Path>,
+) -> Outcome<VaelgetConfig> {
     let path = match &cli.config {
         Some(path) => path.clone(),
         None => PlatformRoots::vaelget_config_path_with_project(
@@ -2312,7 +2360,7 @@ fn inspect_target_manifest(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn evaluate_and_confirm_demands(
+pub(crate) fn evaluate_and_confirm_demands(
     manifest: &VaelManifest,
     scope: InstallScope,
     target: &TargetTriple,
@@ -2557,7 +2605,88 @@ fn demand_changes(diff: &vaelget_manifest::DemandsDiff) -> Vec<String> {
         .collect()
 }
 
-fn open_command_store(
+fn approve_demand_changes(
+    cli: &Cli,
+    diff: &vaelget_manifest::DemandsDiff,
+    manifest: &VaelManifest,
+    modules: &[String],
+    policy: &DemandsPolicy,
+) -> Outcome<bool> {
+    if cli.yes || !diff.requires_reapproval() {
+        return Ok(cli.yes);
+    }
+    for change in demand_changes(diff) {
+        eprintln!("{change}");
+    }
+    let accepted = policy.auto_accept_all
+        || diff
+            .added
+            .iter()
+            .chain(diff.escalated.iter().map(|e| &e.current))
+            .all(|item| {
+                if item.category == DemandCategory::ScriptModules {
+                    privileged_script_modules(&manifest.demands.script_modules)
+                        .iter()
+                        .all(|module| {
+                            modules
+                                .iter()
+                                .chain(&policy.auto_accept_script_modules)
+                                .any(|allowed| {
+                                    allowed == "*"
+                                        || validate_script_module(allowed).ok()
+                                            == Some(module.as_str())
+                                })
+                        })
+                } else {
+                    policy
+                        .auto_accept
+                        .iter()
+                        .any(|c| c == "*" || c == item.category.label())
+                        || (item.risk == DemandRisk::Low && policy.auto_accept_low_risk)
+                }
+            });
+    if accepted || cli.dry_run {
+        return Ok(false);
+    }
+    if !io::stdin().is_terminal() {
+        return Err(CoreError::Installer(
+            "new or escalated demands require approval; pass --yes".into(),
+        ));
+    }
+    eprint!("Accept these changes? [y/N]: ");
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    io::stdin().lock().read_line(&mut answer)?;
+    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        return Err(CoreError::Installer("upgrade declined".into()));
+    }
+    Ok(true)
+}
+
+fn check_upgrade_dependents(
+    store: &StateStore,
+    id: &PackageId,
+    scope: InstallScope,
+    version: &semver::Version,
+) -> Outcome<()> {
+    for dependent in store.get_dependents(id, scope)? {
+        for dep in store.get_dependencies(&dependent, scope)? {
+            if dep.dep_id == id.as_str() {
+                let requirement = dep.version_req.as_deref().unwrap_or("*");
+                let req = semver::VersionReq::parse(requirement)
+                    .map_err(|e| CoreError::Registry(e.to_string()))?;
+                if !req.matches(version) {
+                    return Err(CoreError::Installer(format!(
+                        "cannot upgrade {id} to {version}: dependent {dependent} requires {requirement}",
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn open_command_store(
     cli: &Cli,
     scope: InstallScope,
     project: Option<&Path>,
@@ -2725,21 +2854,7 @@ fn handle_upgrade(
         };
         let candidate_version = semver::Version::parse(&candidate.version)
             .map_err(|e| CoreError::Registry(e.to_string()))?;
-        for dependent in store.get_dependents(&id, scope)? {
-            for dep in store.get_dependencies(&dependent, scope)? {
-                if dep.dep_id == id.as_str() {
-                    let requirement = dep.version_req.as_deref().unwrap_or("*");
-                    let req = semver::VersionReq::parse(requirement)
-                        .map_err(|e| CoreError::Registry(e.to_string()))?;
-                    if !req.matches(&candidate_version) {
-                        return Err(CoreError::Installer(format!(
-                            "cannot upgrade {id} to {}: dependent {dependent} requires {requirement}",
-                            candidate.version
-                        )));
-                    }
-                }
-            }
-        }
+        check_upgrade_dependents(&store, &id, scope, &candidate_version)?;
         let staging = staging_dir(scope, project, cli.root.as_deref(), target.os)?;
         let artifact = client.resolve(&id, Some(&format!("={}", candidate.version)), target)?;
         let input = prepare_registry_artifact(
@@ -2763,55 +2878,7 @@ fn handle_upgrade(
             &manifest.demands_report(scope, target),
         );
         let changes = demand_changes(&diff);
-        let mut approved = cli.yes;
-        if diff.requires_reapproval() && !cli.yes {
-            for change in &changes {
-                eprintln!("{change}");
-            }
-            let accepted = cfg.demands.auto_accept_all
-                || diff
-                    .added
-                    .iter()
-                    .chain(diff.escalated.iter().map(|e| &e.current))
-                    .all(|item| {
-                        if item.category == DemandCategory::ScriptModules {
-                            privileged_script_modules(&manifest.demands.script_modules)
-                                .iter()
-                                .all(|module| {
-                                    modules
-                                        .iter()
-                                        .chain(&cfg.demands.auto_accept_script_modules)
-                                        .any(|allowed| {
-                                            allowed == "*"
-                                                || validate_script_module(allowed).ok()
-                                                    == Some(module.as_str())
-                                        })
-                                })
-                        } else {
-                            cfg.demands
-                                .auto_accept
-                                .iter()
-                                .any(|c| c == "*" || c == item.category.label())
-                                || (item.risk == DemandRisk::Low
-                                    && cfg.demands.auto_accept_low_risk)
-                        }
-                    });
-            if !accepted && !cli.dry_run {
-                if !io::stdin().is_terminal() {
-                    return Err(CoreError::Installer(
-                        "new or escalated demands require approval; pass --yes".into(),
-                    ));
-                }
-                eprint!("Accept these changes? [y/N]: ");
-                io::stderr().flush()?;
-                let mut answer = String::new();
-                io::stdin().lock().read_line(&mut answer)?;
-                if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-                    return Err(CoreError::Installer("upgrade declined".into()));
-                }
-                approved = true;
-            }
-        }
+        let approved = approve_demand_changes(cli, &diff, &manifest, modules, &cfg.demands)?;
         let mut opts = PrepareOptions {
             scope,
             target: target.clone(),
@@ -3057,7 +3124,7 @@ impl PreparedInput {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_input(
+pub(crate) fn prepare_input(
     target_arg: &str,
     target: &TargetTriple,
     registry: Option<&str>,
@@ -3093,8 +3160,7 @@ fn prepare_input(
             if verify {
                 return Err(CoreError::Archive("signature verification cannot authenticate config scripts; pack and sign a .vpkg archive instead".into()));
             }
-            let manifest =
-                eval_config_file(path, BTreeMap::new(), &ScriptOptions::default())?.manifest;
+            let manifest = load_manifest_from_path(path)?;
             return Ok(PreparedInput::Manifest {
                 manifest: Box::new(manifest),
                 base: Some(
@@ -3114,7 +3180,13 @@ fn prepare_input(
         } else {
             let text =
                 std::str::from_utf8(&bytes).map_err(|e| CoreError::Manifest(e.to_string()))?;
-            VaelManifest::parse(text, ManifestFormat::from_path(path)?)?
+            let format = ManifestFormat::from_path(path)?;
+            if MachineProfile::parse(text, format).is_ok() {
+                return Err(CoreError::Manifest(
+                    "machine profiles require `vget apply`".into(),
+                ));
+            }
+            VaelManifest::parse(text, format)?
         };
         if verify {
             if !vpkg
@@ -3164,7 +3236,7 @@ fn prepare_input(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_registry_artifact(
+pub(crate) fn prepare_registry_artifact(
     resolved: ResolvedArtifact,
     pkg_id: &PackageId,
     reg: &str,
@@ -3300,8 +3372,22 @@ fn resolve_state_db_path(
 
 fn load_manifest_from_path(path: &Path) -> Outcome<VaelManifest> {
     if is_config_script_path(path) {
-        Ok(eval_config_file(path, BTreeMap::new(), &ScriptOptions::default())?.manifest)
+        match eval_config_output_file(path, BTreeMap::new(), &ScriptOptions::default())?.kind {
+            ConfigOutputKind::Single(manifest) => Ok(*manifest),
+            ConfigOutputKind::MachineProfile(_) => Err(CoreError::Manifest(
+                "machine profiles require `vget apply`".into(),
+            )),
+            ConfigOutputKind::Bundle(_) => Err(CoreError::Manifest(
+                "expected a single package, found a bundle".into(),
+            )),
+        }
     } else {
+        let raw = fs::read_to_string(path)?;
+        if MachineProfile::parse(&raw, ManifestFormat::from_path(path)?).is_ok() {
+            return Err(CoreError::Manifest(
+                "machine profiles require `vget apply`".into(),
+            ));
+        }
         VaelManifest::from_file(path)
     }
 }
@@ -3350,6 +3436,51 @@ fn handle_render(
     let base_dir = cfg_path.parent().unwrap_or_else(|| Path::new("."));
 
     match eval.kind {
+        ConfigOutputKind::MachineProfile(profile) => {
+            let rendered = match out_fmt {
+                ManifestFormat::Toml => profile.to_toml_string()?,
+                ManifestFormat::Yaml => profile.to_yaml_string()?,
+                ManifestFormat::Json => profile.to_json_string()?,
+            };
+            let dest = output
+                .map(Path::to_path_buf)
+                .or_else(|| out_dir.map(|dir| dir.join(format!("machine.{ext}"))))
+                .or_else(|| (write || check).then(|| base_dir.join(format!("machine.{ext}"))));
+            if check {
+                let path = dest.as_ref().expect("check sets destination");
+                check_rendered_file(path, &rendered, &cfg_path)?;
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status": "up_to_date", "target": path})
+                    );
+                } else {
+                    println!("up-to-date: {}", path.display());
+                }
+            } else if let Some(path) = dest {
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&path, rendered)?;
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::json!({"output": path, "profile_id": profile.machine.id})
+                    );
+                } else {
+                    println!(
+                        "rendered machine profile {} -> {}",
+                        profile.machine.id,
+                        path.display()
+                    );
+                }
+            } else if json_mode {
+                println!("{}", profile.to_json_string()?);
+            } else {
+                print!("{rendered}");
+            }
+            Ok(())
+        }
         ConfigOutputKind::Single(manifest) => {
             let rendered = manifest.to_format_string(out_fmt)?;
             let dest_path = if let Some(out) = output {
@@ -3581,6 +3712,7 @@ fn handle_validate(target_path: &Path, json_mode: bool) -> Outcome<()> {
     if let Some(cfg_path) = config_script {
         let eval = eval_config_output_file(&cfg_path, BTreeMap::new(), &ScriptOptions::default())?;
         match eval.kind {
+            ConfigOutputKind::MachineProfile(profile) => print_valid_machine(&profile, json_mode)?,
             ConfigOutputKind::Single(parsed) => {
                 print_valid_single(&parsed, json_mode)?;
             }
@@ -3639,8 +3771,26 @@ fn handle_validate(target_path: &Path, json_mode: bool) -> Outcome<()> {
     } else {
         target_path.to_path_buf()
     };
+    let raw = fs::read_to_string(&manifest_path)?;
+    let format = ManifestFormat::from_path(&manifest_path)?;
+    if let Ok(profile) = MachineProfile::parse(&raw, format) {
+        return print_valid_machine(&profile, json_mode);
+    }
     let parsed = load_manifest_from_path(&manifest_path)?;
     print_valid_single(&parsed, json_mode)
+}
+
+fn print_valid_machine(profile: &MachineProfile, json_mode: bool) -> Outcome<()> {
+    if json_mode {
+        println!("{}", profile.to_json_string()?);
+    } else {
+        println!(
+            "valid machine profile {} ({} packages)",
+            profile.machine.id,
+            profile.packages.len()
+        );
+    }
+    Ok(())
 }
 
 fn print_valid_single(parsed: &VaelManifest, json_mode: bool) -> Outcome<()> {
@@ -3800,6 +3950,9 @@ fn pack_from_config_script(
 ) -> Outcome<()> {
     let eval = eval_config_output_file(config_path, vars, &ScriptOptions::default())?;
     match eval.kind {
+        ConfigOutputKind::MachineProfile(_) => Err(CoreError::Manifest(
+            "machine profiles cannot be packed; use `vget apply`".into(),
+        )),
         ConfigOutputKind::Single(manifest) => {
             let mut builder = VpkgBuilder::from_toml(manifest.to_toml_string()?)?;
             attach_default_dirs(&mut builder, base_dir)?;
@@ -4068,6 +4221,11 @@ fn handle_registry_publish(
         let base_dir = cfg_path.parent().unwrap_or_else(|| Path::new("."));
         let eval = eval_config_output_file(&cfg_path, var_map, &ScriptOptions::default())?;
         match eval.kind {
+            ConfigOutputKind::MachineProfile(_) => {
+                return Err(CoreError::Manifest(
+                    "machine profiles cannot be published; use `vget apply`".into(),
+                ));
+            }
             ConfigOutputKind::Single(manifest) => {
                 let pub_ver = if manifest.package.kind == PackageKind::Package {
                     let stage = tempdir()?;
@@ -4375,7 +4533,7 @@ fn collect_dependents(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn uninstall_options(
+pub(crate) fn uninstall_options(
     cli: &Cli,
     scope: InstallScope,
     target: &TargetTriple,
@@ -4425,16 +4583,16 @@ fn uninstall_options(
 fn completion_text(shell: ShellArg) -> &'static str {
     match shell {
         ShellArg::Bash => {
-            "complete -W \"init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install use versions uninstall autoremove outdated upgrade list verify which exec env registry config completion\" vget"
+            "complete -W \"init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install apply use versions uninstall autoremove outdated upgrade list verify which exec env registry config completion\" vget"
         }
         ShellArg::Zsh => {
-            "#compdef vget\n_arguments '1:command:(init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install use versions uninstall autoremove outdated upgrade list verify which exec env registry config completion)'"
+            "#compdef vget\n_arguments '1:command:(init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install apply use versions uninstall autoremove outdated upgrade list verify which exec env registry config completion)'"
         }
         ShellArg::Fish => {
-            "complete -c vget -f -a 'init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install use versions uninstall autoremove outdated upgrade list verify which exec env registry config completion'"
+            "complete -c vget -f -a 'init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install apply use versions uninstall autoremove outdated upgrade list verify which exec env registry config completion'"
         }
         ShellArg::Powershell => {
-            "Register-ArgumentCompleter -Native -CommandName vget -ScriptBlock { param($w) 'init','render','types','keygen','sign','verify-sig','pack','pack-bin','install-bin','demands','inspect','validate','plan','install','use','versions','uninstall','autoremove','outdated','upgrade','list','verify','which','exec','env','registry','config','completion' }"
+            "Register-ArgumentCompleter -Native -CommandName vget -ScriptBlock { param($w) 'init','render','types','keygen','sign','verify-sig','pack','pack-bin','install-bin','demands','inspect','validate','plan','install','apply','use','versions','uninstall','autoremove','outdated','upgrade','list','verify','which','exec','env','registry','config','completion' }"
         }
         ShellArg::Nushell => "export extern \"vget\" [ command: string ]",
     }

@@ -1,0 +1,43 @@
+schema_version = 1
+
+[machine]
+id = "developer-workstation"
+name = "Developer workstation"
+description = "Illustrative workstation packages; publish these IDs to your registry first."
+
+[defaults]
+scope = "user"
+reboot_policy = "defer"
+
+[[registries]]
+name = "workstation"
+location = "./registry"
+
+[[packages]]
+id = "git"
+ensure = "present"
+scope = "machine"
+reboot = "if_required"
+
+[[packages]]
+id = "editor"
+ensure = "latest"
+scope = "user"
+depends_on = ["git"]
+
+[[packages]]
+id = "project-toolchain"
+ensure = "present"
+scope = "project"
+depends_on = ["git"]
+
+[[packages]]
+id = "windows-driver"
+scope = "machine"
+os = ["windows"]
+reboot = "required"
+
+[[packages]]
+id = "legacy-editor"
+ensure = "absent"
+scope = "user"

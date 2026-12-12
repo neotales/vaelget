@@ -239,6 +239,11 @@ pub fn install_service(
     }
 }
 
+fn service_deactivation_command(program: &str) -> Command {
+    // Keep native service diagnostics out of the CLI's machine-readable stdout.
+    Command::new(program).stdout(Stdio::from(std::io::stderr()))
+}
+
 /// Deactivates a previously activated service unit/task during rollback or uninstall.
 pub fn deactivate_service(record: &ServiceUnitRecord) -> Outcome<()> {
     if !record.activated {
@@ -253,29 +258,35 @@ pub fn deactivate_service(record: &ServiceUnitRecord) -> Outcome<()> {
             if let Some(ref timer) = record.timer_unit_id {
                 let mut args = base_args.clone();
                 args.extend(["disable", "--now", timer]);
-                let _ = Command::new("systemctl").args(&args).status();
+                let _ = service_deactivation_command("systemctl")
+                    .args(&args)
+                    .status();
             }
             let mut args = base_args.clone();
             args.extend(["disable", "--now", &record.unit_id]);
-            let _ = Command::new("systemctl").args(&args).status();
+            let _ = service_deactivation_command("systemctl")
+                .args(&args)
+                .status();
             let mut reload = base_args;
             reload.push("daemon-reload");
-            let _ = Command::new("systemctl").args(&reload).status();
+            let _ = service_deactivation_command("systemctl")
+                .args(&reload)
+                .status();
         }
         TargetOs::Macos => {
             let domain = launchd_domain(record.scope);
             let target = format!("{domain}/{}", record.unit_id);
-            let _ = Command::new("launchctl")
+            let _ = service_deactivation_command("launchctl")
                 .args(["bootout", &target])
                 .status();
         }
         TargetOs::Windows => {
             if record.backend.as_deref() == Some("windows_service") {
-                let _ = Command::new("sc.exe")
+                let _ = service_deactivation_command("sc.exe")
                     .args(["stop", &record.unit_id])
                     .stdin(Stdio::null())
                     .status();
-                let status = Command::new("sc.exe")
+                let status = service_deactivation_command("sc.exe")
                     .args(["delete", &record.unit_id])
                     .stdin(Stdio::null())
                     .status()
@@ -293,10 +304,10 @@ pub fn deactivate_service(record: &ServiceUnitRecord) -> Outcome<()> {
                 }
                 return Ok(());
             }
-            let _ = Command::new("schtasks")
+            let _ = service_deactivation_command("schtasks")
                 .args(["/End", "/TN", &record.unit_id])
                 .status();
-            let status = Command::new("schtasks")
+            let status = service_deactivation_command("schtasks")
                 .args(["/Delete", "/TN", &record.unit_id, "/F"])
                 .status()
                 .map_err(|e| {

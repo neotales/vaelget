@@ -1,6 +1,7 @@
 //! Machine profile planning and resumable convergence.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use vaelget_core::{CoreError, InstallScope, Outcome, PackageId, TargetTriple, sha256_hex};
 use vaelget_manifest::{
     DesiredPackageSpec, EnsureState, MachineProfile, RebootBehavior, RebootPolicy,
@@ -257,10 +258,12 @@ impl RebootDriver for PlatformRebootDriver {
         #[cfg(windows)]
         let status = std::process::Command::new("shutdown")
             .args(["/r", "/t", "0"])
+            .stdout(Stdio::from(std::io::stderr()))
             .status()?;
         #[cfg(not(windows))]
         let status = std::process::Command::new("shutdown")
             .args(["-r", "now"])
+            .stdout(Stdio::from(std::io::stderr()))
             .status()?;
         if status.success() {
             Ok(())
@@ -552,7 +555,14 @@ pub fn execute_machine_profile(
         let (saved, statuses) = store
             .load_run(&options.run_id)?
             .ok_or_else(|| CoreError::Installer("DSC run not found".into()))?;
-        if saved != *plan {
+        if saved.profile_id != plan.profile_id
+            || saved.profile_sha256 != plan.profile_sha256
+            || saved.steps.len() != plan.steps.len()
+            || saved.steps.iter().zip(&plan.steps).any(|(saved, planned)| {
+                (saved.seq, &saved.id, saved.scope, saved.ensure)
+                    != (planned.seq, &planned.id, planned.scope, planned.ensure)
+            })
+        {
             return Err(CoreError::Installer(
                 "DSC checkpoint does not match plan".into(),
             ));

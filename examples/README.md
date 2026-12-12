@@ -14,8 +14,27 @@ Runnable example manifests and `vpkg.ts` bundles for `vget`.
 | [multi-target-vpkg](multi-target-vpkg/vpkg.ts) | Bundle (`defineTargetMatrix`) | Single `vpkg.ts` packing 5 OS/arch `.vpkg` archives + shared `files/` + `vael-cli` `meta` manifest (with `ospm` fallback) |
 | [loop-bundle-vpkg](loop-bundle-vpkg/vpkg.ts) | Bundle (`defineBundle` + `for`) | Explicit `for` loop with per-artifact `bins` remapping (`dist/...` -> `bin/forge`), per-OS generated config, and `meta` manifest |
 | [matrix-external](matrix-external/vpkg.ts) | `external` (`vpkg.ts`) | `defineConfig` + `for` loop generating a GitHub release matrix across Linux/macOS/Windows |
+| [machine-dsc](machine-dsc/machine.toml) | Machine DSC (TOML and TypeScript) | Workstation scopes, dependencies, OS filters, reboots, and variable-driven configuration |
 
 ## Common Workflows
+
+### Machine profiles
+
+The [TOML](machine-dsc/machine.toml) and [TypeScript](machine-dsc/machine.ts)
+profiles illustrate desired workstation state. Their package IDs and `./registry`
+are examples: publish appropriate packages there or adapt the profile before applying.
+The registry path is relative to the profile; project-scoped packages need a project.
+Review the plan before changing a machine:
+
+```sh
+vget validate examples/machine-dsc/machine.toml
+vget validate examples/machine-dsc/machine.ts
+vget render examples/machine-dsc/machine.ts --format toml
+vget apply examples/machine-dsc/machine.ts --var profile=dev --diff --project .
+```
+
+Remove `--diff` to converge. A deferred reboot returns exit code 3; use the
+reported run ID with `vget apply --resume <run_id>` after restarting.
 
 ### 1. Validate & render `vpkg.ts` into `.toml` / `.yaml`
 
