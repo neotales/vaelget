@@ -147,3 +147,44 @@ fn path_safety_rejects_traversal_and_reserved_names() {
     );
     assert!(validate_safe_label("ok\nbad", "name", 64).is_err());
 }
+
+#[test]
+fn signing_round_trip_and_tamper_rejection() {
+    use vaelget_core::{SigningKeyPair, VerifyingKey, verify_envelope_against_keys};
+    let key = SigningKeyPair::generate().unwrap();
+    let pem = key.to_pkcs8_pem();
+    let restored = SigningKeyPair::from_pkcs8_pem(&pem).unwrap();
+    let public = restored.public_key();
+    assert_eq!(VerifyingKey::parse(&public.to_encoded()).unwrap(), public);
+    let env = key.sign_bytes(b"hello").unwrap();
+    public.verify_bytes(b"hello", &env).unwrap();
+    assert!(public.verify_bytes(b"other", &env).is_err());
+    assert!(
+        SigningKeyPair::generate()
+            .unwrap()
+            .public_key()
+            .verify_bytes(b"hello", &env)
+            .is_err()
+    );
+    assert!(!format!("{key:?}").contains(pem.as_str()));
+    assert!(!format!("{public:?}").contains(&public.to_encoded()));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("payload");
+    std::fs::write(&path, b"hello").unwrap();
+    let file_env = key.sign_file(&path).unwrap();
+    assert_eq!(file_env, env);
+    assert_eq!(
+        verify_envelope_against_keys(&path, &env, std::slice::from_ref(&public)).unwrap(),
+        public
+    );
+    let key_path = dir.path().join("private");
+    key.write_private_key_file(&key_path).unwrap();
+    assert_eq!(
+        SigningKeyPair::read_private_key_file(&key_path)
+            .unwrap()
+            .public_key(),
+        public
+    );
+    std::fs::write(&path, b"tampered").unwrap();
+    assert!(public.verify_file(&path, &env).is_err());
+}

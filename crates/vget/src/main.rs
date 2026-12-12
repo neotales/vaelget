@@ -15,8 +15,8 @@ use vaelget_config::{
     load_vaelget_config,
 };
 use vaelget_core::{
-    CoreError, InstallScope, Outcome, PackageId, SafeRoot, TargetOs, TargetTriple, sha256_hex,
-    validate_env_key, validate_filename, validate_relative_path,
+    CoreError, InstallScope, Outcome, PackageId, SafeRoot, SigningKeyPair, TargetOs, TargetTriple,
+    VerifyingKey, sha256_hex, validate_env_key, validate_filename, validate_relative_path,
 };
 use vaelget_installer::download::{
     download_to_path_with_hosts, fetch_and_extract_external_with_hosts,
@@ -166,6 +166,29 @@ impl From<RenderFormatArg> for ManifestFormat {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Generate a signing key pair.
+    Keygen {
+        #[arg(short, long)]
+        out: PathBuf,
+        #[arg(long)]
+        pub_out: Option<PathBuf>,
+    },
+    /// Sign an artifact.
+    Sign {
+        artifact: PathBuf,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Verify a detached artifact signature.
+    VerifySig {
+        artifact: PathBuf,
+        #[arg(long)]
+        sig: Option<PathBuf>,
+        #[arg(long)]
+        pubkey: Vec<String>,
+    },
     /// Initialize a new package config (`vpkg.ts`, `vpkg.vts`, `vpkg.toml`, or `vpkg.yaml`).
     Init {
         /// Target package directory (defaults to current directory).
@@ -229,6 +252,8 @@ enum Commands {
         /// Variable passed to factory configs as `ctx.vars` (`--var KEY=VALUE`).
         #[arg(long = "var", value_name = "KEY=VALUE")]
         vars: Vec<String>,
+        #[arg(long)]
+        sign_key: Option<PathBuf>,
     },
     /// Pack a single standalone executable into a `.vpkg` without writing a manifest file.
     PackBin {
@@ -286,11 +311,19 @@ enum Commands {
     Plan {
         /// `.vpkg` path, manifest path, or registry package ID.
         target: String,
+        #[arg(long)]
+        verify_sig: bool,
+        #[arg(long)]
+        pubkey: Vec<String>,
     },
     /// Install a `.vpkg`, manifest, or registry package (including metapackages).
     Install {
         /// `.vpkg` path, manifest path, or registry package ID.
         target: String,
+        #[arg(long)]
+        verify_sig: bool,
+        #[arg(long)]
+        pubkey: Vec<String>,
         /// Install isolated under `<installs>/<id>/<version>/` (`mise`/`vaelhearth` layout).
         #[arg(long, alias = "sbs")]
         side_by_side: bool,
@@ -509,6 +542,106 @@ fn run(cli: Cli) -> Outcome<()> {
     let target = resolve_target(cli.os.as_deref(), cli.arch.as_deref(), cli.abi.as_deref())?;
 
     match &cli.command {
+        Commands::Keygen { out, pub_out } => {
+            let public_path = pub_out.clone().unwrap_or_else(|| {
+                let mut name = out.as_os_str().to_os_string();
+                name.push(".pub");
+                PathBuf::from(name)
+            });
+            if *out == public_path {
+                return Err(CoreError::Archive("key paths must differ".into()));
+            }
+            for path in [out, &public_path] {
+                if fs::symlink_metadata(path).is_ok() && !cli.force {
+                    return Err(CoreError::Archive(format!(
+                        "{} exists; use --force",
+                        path.display()
+                    )));
+                }
+            }
+            for path in [out, &public_path] {
+                if fs::symlink_metadata(path).is_ok() {
+                    fs::remove_file(path)?;
+                }
+            }
+            let key = SigningKeyPair::generate()?;
+            key.write_private_key_file(out)?;
+            let public = key.public_key();
+            fs::write(&public_path, format!("{}\n", public.to_encoded()))?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({"key_id": public.key_id(), "public_key": public.to_encoded(), "private_key_path": out, "public_key_path": public_path})
+                );
+            } else {
+                println!(
+                    "generated key {}: {} and {}",
+                    public.key_id(),
+                    out.display(),
+                    public_path.display()
+                );
+            }
+            Ok(())
+        }
+        Commands::Sign {
+            artifact,
+            key,
+            output,
+        } => {
+            let key = SigningKeyPair::read_private_key_file(key)?;
+            let (path, envelope) =
+                vaelget_vpkg::sign_artifact_file(artifact, &key, output.as_deref())?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({"artifact": artifact, "signature_path": path, "key_id": envelope.key_id, "sha256": envelope.sha256})
+                );
+            } else {
+                println!(
+                    "signed {} -> {} (key {}, sha256 {})",
+                    artifact.display(),
+                    path.display(),
+                    envelope.key_id,
+                    envelope.sha256
+                );
+            }
+            Ok(())
+        }
+        Commands::VerifySig {
+            artifact,
+            sig,
+            pubkey,
+        } => {
+            let mut keys = parse_public_keys(pubkey)?;
+            if pubkey.is_empty() {
+                let cfg = active_config(&cli, scope, project_root.as_deref())?;
+                if is_package_artifact(artifact) {
+                    let manifest = inspect_target_manifest(
+                        &artifact.to_string_lossy(),
+                        scope,
+                        &target,
+                        None,
+                        false,
+                    )?
+                    .ok_or_else(|| CoreError::Archive("manifest unavailable".into()))?;
+                    keys.extend(cfg.trust.keys_for_package(manifest.package.id.as_str())?);
+                } else {
+                    for entry in cfg.trust.trusted_keys {
+                        keys.push(VerifyingKey::parse(&entry.public_key)?);
+                    }
+                }
+            }
+            let key = vaelget_vpkg::verify_artifact_signature(artifact, sig.as_deref(), &keys)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({"artifact": artifact, "verified": true, "key_id": key.key_id(), "public_key": key.to_encoded()})
+                );
+            } else {
+                println!("verified {} with key {}", artifact.display(), key.key_id());
+            }
+            Ok(())
+        }
         Commands::Init {
             dir,
             id,
@@ -623,11 +756,13 @@ fn run(cli: Cli) -> Outcome<()> {
             output,
             out_dir,
             vars,
+            sign_key,
         } => handle_pack(
             source,
             output.as_deref(),
             out_dir.as_deref(),
             vars,
+            sign_key.as_deref(),
             cli.json,
         ),
         Commands::PackBin {
@@ -832,7 +967,15 @@ fn run(cli: Cli) -> Outcome<()> {
             Ok(())
         }
         Commands::Validate { manifest } => handle_validate(manifest, cli.json),
-        Commands::Plan { target: tgt } => {
+        Commands::Plan {
+            target: tgt,
+            verify_sig,
+            pubkey,
+        } => {
+            let cfg = active_config(&cli, scope, project_root.as_deref())?;
+            if *verify_sig || !pubkey.is_empty() || cfg.trust.require_signatures {
+                verify_target(tgt, &target, cli.registry.as_deref(), &cfg, pubkey)?;
+            }
             let staging = staging_dir(
                 scope,
                 project_root.as_deref(),
@@ -873,6 +1016,8 @@ fn run(cli: Cli) -> Outcome<()> {
         }
         Commands::Install {
             target: tgt,
+            verify_sig,
+            pubkey,
             side_by_side,
             no_activate,
             deny_scripts,
@@ -905,6 +1050,9 @@ fn run(cli: Cli) -> Outcome<()> {
                 )?,
             };
             let mut cfg = load_vaelget_config(&cfg_path)?;
+            if *verify_sig || !pubkey.is_empty() || cfg.trust.require_signatures {
+                verify_target(tgt, &target, cli.registry.as_deref(), &cfg, pubkey)?;
+            }
             if *no_desktop {
                 cfg.features.desktop_shortcuts = false;
             }
@@ -1730,6 +1878,106 @@ fn find_binary(
     )))
 }
 
+fn active_config(cli: &Cli, scope: InstallScope, project: Option<&Path>) -> Outcome<VaelgetConfig> {
+    let path = match &cli.config {
+        Some(path) => path.clone(),
+        None => PlatformRoots::vaelget_config_path_with_project(
+            scope,
+            TargetOs::current(),
+            &PlatformEnvBases::from_env(),
+            cli.root.as_deref(),
+            project,
+        )?,
+    };
+    load_vaelget_config(&path)
+}
+
+fn parse_public_keys(values: &[String]) -> Outcome<Vec<VerifyingKey>> {
+    values
+        .iter()
+        .map(|value| {
+            if value.starts_with("vaelget-ed25519:") {
+                VerifyingKey::parse(value)
+            } else {
+                let path = Path::new(value);
+                let meta = fs::symlink_metadata(path)?;
+                if path.extension().is_none_or(|ext| ext != "pub")
+                    || !meta.is_file()
+                    || meta.file_type().is_symlink()
+                    || meta.len() > 16384
+                {
+                    return Err(CoreError::Archive(
+                        "public key must be a regular non-symlink .pub file".into(),
+                    ));
+                }
+                VerifyingKey::parse(fs::read_to_string(path)?.trim())
+            }
+        })
+        .collect()
+}
+
+fn is_package_artifact(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| {
+            ["vpkg", "toml", "yaml", "yml", "json"]
+                .iter()
+                .any(|e| ext.eq_ignore_ascii_case(e))
+        })
+}
+
+fn verify_target(
+    target_arg: &str,
+    target: &TargetTriple,
+    registry: Option<&str>,
+    cfg: &VaelgetConfig,
+    pubkey: &[String],
+) -> Outcome<()> {
+    let path = Path::new(target_arg);
+    let (artifact, manifest) = if path.is_file() {
+        if !is_package_artifact(path) || is_config_script_path(path) {
+            return Err(CoreError::Archive(
+                "signature verification requires a local archive or manifest, not a config script"
+                    .into(),
+            ));
+        }
+        let manifest = if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("vpkg"))
+        {
+            inspect(path)?.manifest
+        } else {
+            VaelManifest::from_file(path)?
+        };
+        (path.to_path_buf(), manifest)
+    } else {
+        let reg = registry.ok_or_else(|| {
+            CoreError::Archive("signature verification requires a local artifact".into())
+        })?;
+        match RegistryClient::open(reg)?.resolve(&PackageId::new(target_arg)?, None, target)? {
+            ResolvedArtifact::Vpkg { location, .. } if !location.contains("://") => {
+                let path = PathBuf::from(location);
+                let manifest = inspect(&path)?.manifest;
+                (path, manifest)
+            }
+            _ => {
+                return Err(CoreError::Archive(
+                    "signature verification requires a local registry archive and sidecar".into(),
+                ));
+            }
+        }
+    };
+    let mut keys = parse_public_keys(pubkey)?;
+    keys.extend(cfg.trust.keys_for_package(manifest.package.id.as_str())?);
+    vaelget_vpkg::verify_artifact_signature(&artifact, None, &keys).map_err(|e| {
+        CoreError::Archive(format!(
+            "signature verification failed for {}: {e}",
+            artifact.display()
+        ))
+    })?;
+    Ok(())
+}
+
 fn inspect_target_manifest(
     target_arg: &str,
     _scope: InstallScope,
@@ -2519,8 +2767,12 @@ fn handle_pack(
     output: Option<&Path>,
     out_dir: Option<&Path>,
     vars: &[String],
+    sign_key: Option<&Path>,
     json_mode: bool,
 ) -> Outcome<()> {
+    let key = sign_key
+        .map(SigningKeyPair::read_private_key_file)
+        .transpose()?;
     if output.is_some() && out_dir.is_some() {
         return Err(CoreError::Archive(
             "pass either `--output <path>` or `--out-dir <dir>`, not both".to_owned(),
@@ -2536,7 +2788,15 @@ fn handle_pack(
             )));
         }
         let base_dir = source.parent().unwrap_or_else(|| Path::new("."));
-        return pack_from_config_script(source, base_dir, output, out_dir, var_map, json_mode);
+        return pack_from_config_script(
+            source,
+            base_dir,
+            output,
+            out_dir,
+            var_map,
+            key.as_ref(),
+            json_mode,
+        );
     }
 
     if !source.is_dir() {
@@ -2556,12 +2816,20 @@ fn handle_pack(
             out_dir,
         )?;
         let meta = pack(source, &out_path)?;
-        print_single_pack_result(&out_path, &meta, json_mode)?;
+        print_single_pack_result(&out_path, &meta, key.as_ref(), json_mode)?;
         return Ok(());
     }
 
     if let Some(cfg_path) = find_config_script_in_dir(source) {
-        return pack_from_config_script(&cfg_path, source, output, out_dir, var_map, json_mode);
+        return pack_from_config_script(
+            &cfg_path,
+            source,
+            output,
+            out_dir,
+            var_map,
+            key.as_ref(),
+            json_mode,
+        );
     }
 
     Err(CoreError::Archive(format!(
@@ -2589,12 +2857,28 @@ fn resolve_single_pack_output(
     }
 }
 
-fn print_single_pack_result(out_path: &Path, meta: &VpkgMetadata, json_mode: bool) -> Outcome<()> {
+fn print_single_pack_result(
+    out_path: &Path,
+    meta: &VpkgMetadata,
+    key: Option<&SigningKeyPair>,
+    json_mode: bool,
+) -> Outcome<()> {
+    let signature = key
+        .map(|key| vaelget_vpkg::sign_artifact_file(out_path, key, None).map(|v| v.0))
+        .transpose()?;
     if json_mode {
+        let mut value =
+            serde_json::to_value(meta).map_err(|e| CoreError::Archive(e.to_string()))?;
+        if let Some(path) = &signature {
+            value["signature_path"] = serde_json::json!(path);
+        }
         println!(
             "{}",
-            serde_json::to_string_pretty(meta).map_err(|e| CoreError::Archive(e.to_string()))?
+            serde_json::to_string_pretty(&value).map_err(|e| CoreError::Archive(e.to_string()))?
         );
+        if let Some(path) = signature {
+            println!("signature: {}", path.display());
+        }
     } else {
         println!(
             "packed {} {} -> {} (sha256: {})",
@@ -2613,6 +2897,7 @@ fn pack_from_config_script(
     output: Option<&Path>,
     out_dir: Option<&Path>,
     vars: BTreeMap<String, String>,
+    key: Option<&SigningKeyPair>,
     json_mode: bool,
 ) -> Outcome<()> {
     let eval = eval_config_output_file(config_path, vars, &ScriptOptions::default())?;
@@ -2627,7 +2912,7 @@ fn pack_from_config_script(
                 out_dir,
             )?;
             let meta = builder.write_file(&out_path)?;
-            print_single_pack_result(&out_path, &meta, json_mode)
+            print_single_pack_result(&out_path, &meta, key, json_mode)
         }
         ConfigOutputKind::Bundle(bundle) => {
             if output.is_some() {
@@ -2662,6 +2947,17 @@ fn pack_from_config_script(
             } else {
                 None
             };
+            let mut signatures = BTreeMap::new();
+            if let Some(key) = key {
+                for path in packed_records
+                    .iter()
+                    .map(|(path, _)| path)
+                    .chain(meta_record.iter().map(|(_, path, _)| path))
+                {
+                    let (signature, _) = vaelget_vpkg::sign_artifact_file(path, key, None)?;
+                    signatures.insert(path.clone(), signature);
+                }
+            }
 
             if json_mode {
                 let pkgs_json: Vec<_> = packed_records
@@ -2674,6 +2970,7 @@ fn pack_from_config_script(
                             "sha256": meta.sha256,
                             "archive_bytes": meta.archive_bytes,
                             "file_count": meta.file_count,
+                            "signature_path": signatures.get(path),
                         })
                     })
                     .collect();
@@ -2683,6 +2980,7 @@ fn pack_from_config_script(
                         "version": m.package.version,
                         "path": p.to_string_lossy(),
                         "sha256": sha,
+                        "signature_path": signatures.get(p),
                     })
                 });
                 println!(
@@ -2711,6 +3009,9 @@ fn pack_from_config_script(
                         p.display(),
                         sha
                     );
+                }
+                for path in signatures.values() {
+                    println!("signature: {}", path.display());
                 }
             }
             Ok(())
@@ -3155,16 +3456,16 @@ export default defineConfig({{
 fn completion_text(shell: ShellArg) -> &'static str {
     match shell {
         ShellArg::Bash => {
-            "complete -W \"init render types pack pack-bin install-bin demands inspect validate plan install use versions uninstall list verify which exec env registry config completion\" vget"
+            "complete -W \"init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install use versions uninstall list verify which exec env registry config completion\" vget"
         }
         ShellArg::Zsh => {
-            "#compdef vget\n_arguments '1:command:(init render types pack pack-bin install-bin demands inspect validate plan install use versions uninstall list verify which exec env registry config completion)'"
+            "#compdef vget\n_arguments '1:command:(init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install use versions uninstall list verify which exec env registry config completion)'"
         }
         ShellArg::Fish => {
-            "complete -c vget -f -a 'init render types pack pack-bin install-bin demands inspect validate plan install use versions uninstall list verify which exec env registry config completion'"
+            "complete -c vget -f -a 'init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install use versions uninstall list verify which exec env registry config completion'"
         }
         ShellArg::Powershell => {
-            "Register-ArgumentCompleter -Native -CommandName vget -ScriptBlock { param($w) 'init','render','types','pack','pack-bin','install-bin','demands','inspect','validate','plan','install','use','versions','uninstall','list','verify','which','exec','env','registry','config','completion' }"
+            "Register-ArgumentCompleter -Native -CommandName vget -ScriptBlock { param($w) 'init','render','types','keygen','sign','verify-sig','pack','pack-bin','install-bin','demands','inspect','validate','plan','install','use','versions','uninstall','list','verify','which','exec','env','registry','config','completion' }"
         }
         ShellArg::Nushell => "export extern \"vget\" [ command: string ]",
     }

@@ -14,6 +14,149 @@ fn vget_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_vget"))
 }
 
+#[test]
+fn signing_trust_policy_and_reboot_demands_work_end_to_end() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("sandbox");
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let key = tmp.path().join("release.key");
+    let public = tmp.path().join("release.key.pub");
+    let artifact = tmp.path().join("hello.vpkg");
+    let sig = tmp.path().join("hello.vpkg.sig");
+    let run = |args: &[&std::ffi::OsStr]| Command::new(vget_bin()).args(args).output().unwrap();
+    let ok = |output: std::process::Output| {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    ok(run(&["keygen".as_ref(), "--out".as_ref(), key.as_os_str()]));
+    assert!(key.is_file() && public.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    ok(run(&[
+        "pack".as_ref(),
+        repo.join("examples/hello-vpkg").as_os_str(),
+        "-o".as_ref(),
+        artifact.as_os_str(),
+        "--sign-key".as_ref(),
+        key.as_os_str(),
+    ]));
+    assert!(sig.is_file());
+    let bundle = tmp.path().join("bundle");
+    ok(run(&[
+        "pack".as_ref(),
+        repo.join("examples/multi-target-vpkg").as_os_str(),
+        "--out-dir".as_ref(),
+        bundle.as_os_str(),
+        "--sign-key".as_ref(),
+        key.as_os_str(),
+    ]));
+    let archives: Vec<_> = fs::read_dir(&bundle)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "vpkg"))
+        .collect();
+    assert_eq!(archives.len(), 5);
+    for archive in archives {
+        assert!(vaelget_vpkg::signature_path_for(&archive).is_file());
+    }
+    assert!(bundle.join("vael-cli-1.0.0.toml.sig").is_file());
+    ok(run(&[
+        "verify-sig".as_ref(),
+        artifact.as_os_str(),
+        "--pubkey".as_ref(),
+        public.as_os_str(),
+    ]));
+    let other = tmp.path().join("other.key");
+    ok(run(&[
+        "keygen".as_ref(),
+        "--out".as_ref(),
+        other.as_os_str(),
+    ]));
+    assert!(
+        !run(&[
+            "verify-sig".as_ref(),
+            artifact.as_os_str(),
+            "--pubkey".as_ref(),
+            tmp.path().join("other.key.pub").as_os_str()
+        ])
+        .status
+        .success()
+    );
+    let original = fs::read(&artifact).unwrap();
+    let signature = fs::read(&sig).unwrap();
+    let mut altered = original.clone();
+    let last = altered.len() - 1;
+    altered[last] ^= 1;
+    fs::write(&artifact, &altered).unwrap();
+    assert!(
+        !run(&[
+            "verify-sig".as_ref(),
+            artifact.as_os_str(),
+            "--pubkey".as_ref(),
+            public.as_os_str()
+        ])
+        .status
+        .success()
+    );
+    fs::write(&artifact, &original).unwrap();
+    fs::create_dir_all(root.join("user")).unwrap();
+    fs::write(root.join("user/config.toml"), format!("[trust]\nrequire_signatures = true\ntrusted_keys = [{{ name = \"release\", public_key = {:?}, packages = [\"hello-*\"] }}]\n", fs::read_to_string(&public).unwrap().trim())).unwrap();
+    let install = || {
+        run(&[
+            "--root".as_ref(),
+            root.as_os_str(),
+            "-y".as_ref(),
+            "install".as_ref(),
+            artifact.as_os_str(),
+        ])
+    };
+    ok(install());
+    fs::remove_file(&sig).unwrap();
+    assert!(!install().status.success());
+    fs::write(&sig, signature).unwrap();
+    fs::write(&artifact, altered).unwrap();
+    assert!(!install().status.success());
+    let outside = scope_fixture(&tmp.path().join("outside"), "1.0.0", "", "");
+    ok(run(&[
+        "sign".as_ref(),
+        outside.as_os_str(),
+        "--key".as_ref(),
+        key.as_os_str(),
+    ]));
+    assert!(
+        !run(&[
+            "--root".as_ref(),
+            root.as_os_str(),
+            "install".as_ref(),
+            outside.as_os_str()
+        ])
+        .status
+        .success()
+    );
+    let manifest = tmp.path().join("reboot.toml");
+    fs::write(&manifest, "schema_version = 1\n[package]\nid = \"reboot-test\"\nname = \"Reboot test\"\nversion = \"1.0.0\"\nkind = \"package\"\n[install]\nreboot_required = true\nreboot_reason = \"driver update\"\n").unwrap();
+    let result = run(&["demands".as_ref(), manifest.as_os_str()]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let text = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        text.contains("reboot") && text.contains("driver update"),
+        "{text}"
+    );
+}
+
 fn scope_fixture(dir: &std::path::Path, version: &str, install: &str, demands: &str) -> PathBuf {
     fs::create_dir_all(dir).unwrap();
     fs::create_dir_all(dir.join("files")).unwrap();

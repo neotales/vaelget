@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use vaelget_core::Outcome;
+use vaelget_core::{Outcome, PackageId, VerifyingKey, validate_safe_label};
 
 use super::invalid;
 
@@ -19,6 +19,7 @@ const fn default_true() -> bool {
 
 const KNOWN_CATEGORIES: &[&str] = &[
     "*",
+    "reboot",
     "scope",
     "service",
     "scheduler",
@@ -50,6 +51,9 @@ pub struct VaelgetConfig {
     /// Network download policies for external upstream sources.
     #[serde(default)]
     pub network: NetworkPolicy,
+    /// Signature requirements and trusted signing keys.
+    #[serde(default)]
+    pub trust: TrustPolicy,
 }
 
 impl Default for VaelgetConfig {
@@ -59,8 +63,71 @@ impl Default for VaelgetConfig {
             demands: DemandsPolicy::default(),
             features: FeatureFlags::default(),
             network: NetworkPolicy::default(),
+            trust: TrustPolicy::default(),
         }
     }
+}
+
+/// Package signature trust policy.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustPolicy {
+    /// Whether unsigned packages are forbidden.
+    #[serde(default)]
+    pub require_signatures: bool,
+    /// Trusted public keys and their package scopes.
+    #[serde(default)]
+    pub trusted_keys: Vec<TrustedKeyEntry>,
+}
+
+/// Named public key with exact or trailing-wildcard package scopes.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedKeyEntry {
+    /// Safe descriptive key name.
+    pub name: String,
+    /// Encoded Ed25519 public key.
+    pub public_key: String,
+    /// Exact package IDs or prefixes ending in `*`.
+    #[serde(default)]
+    pub packages: Vec<String>,
+}
+
+impl TrustPolicy {
+    /// Returns keys whose scopes match a valid package ID.
+    pub fn keys_for_package(&self, package_id: &str) -> Outcome<Vec<VerifyingKey>> {
+        PackageId::new(package_id)?;
+        let mut keys = Vec::new();
+        for entry in &self.trusted_keys {
+            validate_trusted_key(entry)?;
+            if entry
+                .packages
+                .iter()
+                .any(|pattern| match pattern.strip_suffix('*') {
+                    Some(prefix) => package_id.starts_with(prefix),
+                    None => package_id == pattern,
+                })
+            {
+                keys.push(VerifyingKey::parse(&entry.public_key)?);
+            }
+        }
+        Ok(keys)
+    }
+}
+
+fn validate_trusted_key(entry: &TrustedKeyEntry) -> Outcome<()> {
+    validate_safe_label(&entry.name, "trusted key name", 128)?;
+    VerifyingKey::parse(&entry.public_key)?;
+    for pattern in &entry.packages {
+        if let Some(prefix) = pattern.strip_suffix('*') {
+            if !prefix.is_empty() {
+                PackageId::new(format!("{prefix}x"))?;
+            }
+        } else {
+            PackageId::new(pattern)?;
+        }
+    }
+    Ok(())
 }
 
 /// Network security policies governing external software downloads.
@@ -160,6 +227,9 @@ impl Default for FeatureFlags {
 impl VaelgetConfig {
     /// Validates configuration version, category names, and script module entries.
     pub fn validate(&self) -> Outcome<()> {
+        for entry in &self.trust.trusted_keys {
+            validate_trusted_key(entry)?;
+        }
         if self.version != 1 {
             return Err(invalid("vaelget config version must equal 1"));
         }
@@ -225,6 +295,10 @@ menu_entries = true
 [network]
 # allowed_external_hosts = ["github.com", "objects.githubusercontent.com"]
 allowed_external_hosts = []
+
+# [trust]
+# require_signatures = false
+# trusted_keys = []
 "#
         .to_owned()
     }
