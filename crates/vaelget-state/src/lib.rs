@@ -74,6 +74,18 @@ const V4_TABLE_DDL: &[(&str, &str)] = &[
 const V4_INDEX_DDL: &str =
     "CREATE INDEX idx_package_dependencies_dep ON package_dependencies(dep_id,scope)";
 
+const V5_TABLE_DDL: &[(&str, &str)] = &[
+    (
+        "dsc_runs",
+        "CREATE TABLE dsc_runs(run_id TEXT NOT NULL PRIMARY KEY,profile_id TEXT NOT NULL,profile_sha256 TEXT NOT NULL,profile_path TEXT,status TEXT NOT NULL,reboot_policy TEXT NOT NULL,reboot_reason TEXT,started_at TEXT NOT NULL,updated_at TEXT NOT NULL)",
+    ),
+    (
+        "dsc_run_steps",
+        "CREATE TABLE dsc_run_steps(run_id TEXT NOT NULL,seq INTEGER NOT NULL,step_id TEXT NOT NULL,scope TEXT NOT NULL,ensure TEXT NOT NULL,status TEXT NOT NULL,action TEXT NOT NULL,detail TEXT,reboot_triggered INTEGER NOT NULL DEFAULT 0,updated_at TEXT NOT NULL,PRIMARY KEY(run_id,step_id))",
+    ),
+];
+const V5_INDEX_DDL: &str = "CREATE INDEX idx_dsc_run_steps_run ON dsc_run_steps(run_id,seq)";
+
 const V1_SCHEMA_MIGRATIONS_DDL: &str =
     "CREATE TABLE schema_migrations(version INTEGER NOT NULL PRIMARY KEY CHECK(version=1))";
 
@@ -122,6 +134,109 @@ pub struct Pin {
     pub version: String,
 }
 
+macro_rules! dsc_status {
+    ($(#[$doc:meta])* $name:ident { $($(#[$variant_doc:meta])* $variant:ident => $value:literal),+ $(,)? }) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name {
+            $($(#[$variant_doc])* $variant),+
+        }
+        impl $name {
+            /// Returns the canonical database representation.
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $value),+ }
+            }
+        }
+        impl std::str::FromStr for $name {
+            type Err = std::io::Error;
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                match value {
+                    $($value => Ok(Self::$variant),)+
+                    _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid {}: {value}", stringify!($name)))),
+                }
+            }
+        }
+    };
+}
+
+dsc_status! {
+    /// Status of a persisted machine configuration run.
+    DscRunStatus {
+        /// Execution is in progress.
+        Running => "running",
+        /// Execution is checkpointed pending a reboot.
+        AwaitingReboot => "awaiting_reboot",
+        /// All steps have finished.
+        Completed => "completed",
+        /// Execution failed.
+        Failed => "failed",
+    }
+}
+dsc_status! {
+    /// Status of a persisted machine configuration step.
+    DscStepStatus {
+        /// The step has not yet finished.
+        Pending => "pending",
+        /// The step completed.
+        Completed => "completed",
+        /// The step was skipped.
+        Skipped => "skipped",
+        /// The step awaits a reboot.
+        RebootPending => "reboot_pending",
+        /// The step failed.
+        Failed => "failed",
+    }
+}
+
+/// Persisted checkpoint for a machine configuration run.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DscRunRecord {
+    /// Unique run identifier.
+    pub run_id: String,
+    /// Machine profile identifier.
+    pub profile_id: String,
+    /// Digest of the profile used for this run.
+    pub profile_sha256: String,
+    /// Optional source path of the profile.
+    pub profile_path: Option<String>,
+    /// Current run status.
+    pub status: DscRunStatus,
+    /// Configured reboot policy.
+    pub reboot_policy: String,
+    /// Reason for the current reboot checkpoint, if any.
+    pub reboot_reason: Option<String>,
+    /// Run start timestamp.
+    pub started_at: String,
+    /// Last update timestamp.
+    pub updated_at: String,
+}
+
+/// Persisted checkpoint for one step of a machine configuration run.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DscStepRecord {
+    /// Owning run identifier.
+    pub run_id: String,
+    /// Execution order.
+    pub seq: i64,
+    /// Unique step identifier within the run.
+    pub step_id: String,
+    /// Installation scope.
+    pub scope: String,
+    /// Desired state.
+    pub ensure: String,
+    /// Current step status.
+    pub status: DscStepStatus,
+    /// Planned or executed action.
+    pub action: String,
+    /// Optional execution detail.
+    pub detail: Option<String>,
+    /// Whether this step triggered a reboot checkpoint.
+    pub reboot_triggered: bool,
+    /// Last update timestamp.
+    pub updated_at: String,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PlanEncoding {
@@ -138,7 +253,7 @@ struct PlanIntent {
 }
 
 impl StateStore {
-    /// Opens the database at `path` and atomically applies/validates schema v1.
+    /// Opens the database at `path` and atomically applies/validates schema v5.
     pub fn open(path: impl AsRef<Path>) -> Outcome<Self> {
         let mut connection = rusqlite::Connection::open(path)
             .map_err(|error| store_error(error, "could not open state database"))?;
@@ -149,6 +264,126 @@ impl StateStore {
             })?;
         migrate(&mut connection)?;
         Ok(Self { connection })
+    }
+
+    /// Atomically creates a run and all its initial steps.
+    pub fn create_dsc_run(&mut self, run: &DscRunRecord, steps: &[DscStepRecord]) -> Outcome<()> {
+        let tx = self
+            .connection
+            .transaction()
+            .map_err(|e| store_error(e, "could not begin DSC run"))?;
+        tx.execute(
+            "INSERT INTO dsc_runs VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            rusqlite::params![
+                run.run_id,
+                run.profile_id,
+                run.profile_sha256,
+                run.profile_path,
+                run.status.as_str(),
+                run.reboot_policy,
+                run.reboot_reason,
+                run.started_at,
+                run.updated_at
+            ],
+        )
+        .map_err(|e| store_error(e, "could not create DSC run"))?;
+        for step in steps {
+            if step.run_id != run.run_id {
+                return Err(CoreError::InvalidIdentity("DSC step owner mismatch"));
+            }
+            tx.execute(
+                "INSERT INTO dsc_run_steps VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                rusqlite::params![
+                    step.run_id,
+                    step.seq,
+                    step.step_id,
+                    step.scope,
+                    step.ensure,
+                    step.status.as_str(),
+                    step.action,
+                    step.detail,
+                    step.reboot_triggered,
+                    step.updated_at
+                ],
+            )
+            .map_err(|e| store_error(e, "could not create DSC step"))?;
+        }
+        tx.commit()
+            .map_err(|e| store_error(e, "could not commit DSC run"))
+    }
+
+    /// Updates an existing step; mismatched owners and missing steps are errors.
+    pub fn update_dsc_step(&mut self, run_id: &str, step: &DscStepRecord) -> Outcome<()> {
+        if step.run_id != run_id {
+            return Err(CoreError::InvalidIdentity("DSC step owner mismatch"));
+        }
+        let changed = self.connection.execute("UPDATE dsc_run_steps SET seq=?3,scope=?4,ensure=?5,status=?6,action=?7,detail=?8,reboot_triggered=?9,updated_at=?10 WHERE run_id=?1 AND step_id=?2", rusqlite::params![run_id, step.step_id, step.seq, step.scope, step.ensure, step.status.as_str(), step.action, step.detail, step.reboot_triggered, step.updated_at])
+            .map_err(|e| store_error(e, "could not update DSC step"))?;
+        if changed == 0 {
+            return Err(CoreError::InvalidIdentity("DSC step not found"));
+        }
+        Ok(())
+    }
+
+    /// Updates the status and reboot reason of an existing run.
+    pub fn update_dsc_run_status(
+        &mut self,
+        run_id: &str,
+        status: DscRunStatus,
+        reboot_reason: Option<&str>,
+        updated_at: &str,
+    ) -> Outcome<()> {
+        let changed = self
+            .connection
+            .execute(
+                "UPDATE dsc_runs SET status=?2,reboot_reason=?3,updated_at=?4 WHERE run_id=?1",
+                rusqlite::params![run_id, status.as_str(), reboot_reason, updated_at],
+            )
+            .map_err(|e| store_error(e, "could not update DSC run"))?;
+        if changed == 0 {
+            return Err(CoreError::InvalidIdentity("DSC run not found"));
+        }
+        Ok(())
+    }
+
+    /// Loads a run and its steps ordered by sequence, then step ID.
+    pub fn get_dsc_run(&self, run_id: &str) -> Outcome<Option<(DscRunRecord, Vec<DscStepRecord>)>> {
+        let run = self.connection.query_row("SELECT run_id,profile_id,profile_sha256,profile_path,status,reboot_policy,reboot_reason,started_at,updated_at FROM dsc_runs WHERE run_id=?1", [run_id], read_dsc_run)
+            .optional().map_err(|e| store_error(e, "could not read DSC run"))?;
+        let Some(run) = run else {
+            return Ok(None);
+        };
+        let mut stmt = self.connection.prepare("SELECT run_id,seq,step_id,scope,ensure,status,action,detail,reboot_triggered,updated_at FROM dsc_run_steps WHERE run_id=?1 ORDER BY seq,step_id")
+            .map_err(|e| store_error(e, "could not prepare DSC steps"))?;
+        let steps = stmt
+            .query_map([run_id], read_dsc_step)
+            .map_err(|e| store_error(e, "could not query DSC steps"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| store_error(e, "could not read DSC steps"))?;
+        Ok(Some((run, steps)))
+    }
+
+    /// Returns the most recently updated run, breaking timestamp ties by insertion order.
+    pub fn latest_dsc_run(
+        &self,
+        profile_id: Option<&str>,
+    ) -> Outcome<Option<(DscRunRecord, Vec<DscStepRecord>)>> {
+        let id: Option<String> = self.connection.query_row("SELECT run_id FROM dsc_runs WHERE (?1 IS NULL OR profile_id=?1) ORDER BY updated_at DESC,rowid DESC LIMIT 1", [profile_id], |row| row.get(0))
+            .optional().map_err(|e| store_error(e, "could not query latest DSC run"))?;
+        match id {
+            Some(id) => self.get_dsc_run(&id),
+            None => Ok(None),
+        }
+    }
+
+    /// Lists runs by most recent update, breaking ties by insertion order.
+    pub fn list_dsc_runs(&self) -> Outcome<Vec<DscRunRecord>> {
+        let mut stmt = self.connection.prepare("SELECT run_id,profile_id,profile_sha256,profile_path,status,reboot_policy,reboot_reason,started_at,updated_at FROM dsc_runs ORDER BY updated_at DESC,rowid DESC")
+            .map_err(|e| store_error(e, "could not prepare DSC runs"))?;
+        stmt.query_map([], read_dsc_run)
+            .map_err(|e| store_error(e, "could not query DSC runs"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| store_error(e, "could not read DSC runs"))
     }
 
     /// Adds or updates validated sources inside one transaction.
@@ -1168,6 +1403,45 @@ impl InstallJournal for StateStore {
     }
 }
 
+fn read_dsc_status<T: std::str::FromStr<Err = std::io::Error>>(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+) -> rusqlite::Result<T> {
+    let value: String = row.get(index)?;
+    value.parse().map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
+fn read_dsc_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<DscRunRecord> {
+    Ok(DscRunRecord {
+        run_id: row.get(0)?,
+        profile_id: row.get(1)?,
+        profile_sha256: row.get(2)?,
+        profile_path: row.get(3)?,
+        status: read_dsc_status(row, 4)?,
+        reboot_policy: row.get(5)?,
+        reboot_reason: row.get(6)?,
+        started_at: row.get(7)?,
+        updated_at: row.get(8)?,
+    })
+}
+
+fn read_dsc_step(row: &rusqlite::Row<'_>) -> rusqlite::Result<DscStepRecord> {
+    Ok(DscStepRecord {
+        run_id: row.get(0)?,
+        seq: row.get(1)?,
+        step_id: row.get(2)?,
+        scope: row.get(3)?,
+        ensure: row.get(4)?,
+        status: read_dsc_status(row, 5)?,
+        action: row.get(6)?,
+        detail: row.get(7)?,
+        reboot_triggered: row.get(8)?,
+        updated_at: row.get(9)?,
+    })
+}
+
 fn read_installed_version(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstalledVersion> {
     let scope_str: String = row.get(2)?;
     let scope = match scope_str.as_str() {
@@ -1288,6 +1562,7 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
             .iter()
             .chain(V3_VERSIONED_TABLE_DDL.iter())
             .chain(V4_TABLE_DDL.iter())
+            .chain(V5_TABLE_DDL.iter())
         {
             tx.execute(ddl, [])
                 .map_err(|e| store_error(e, "could not create state table"))?;
@@ -1298,7 +1573,9 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
             .map_err(|e| store_error(e, "could not create versioned state index"))?;
         tx.execute(V4_INDEX_DDL, [])
             .map_err(|e| store_error(e, "could not create dependency index"))?;
-        tx.execute("INSERT INTO schema_migrations(version) VALUES(4)", [])
+        tx.execute(V5_INDEX_DDL, [])
+            .map_err(|e| store_error(e, "could not create DSC index"))?;
+        tx.execute("INSERT INTO schema_migrations(version) VALUES(5)", [])
             .map_err(|e| store_error(e, "could not record schema migration"))?;
         return tx
             .commit()
@@ -1380,16 +1657,26 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
             tx.execute("INSERT INTO schema_migrations(version) VALUES(3)", [])
                 .map_err(|e| store_error(e, "could not record v3 migration"))?;
         }
-        Some(3 | 4) => {
+        Some(3..=5) => {
             let mut all_tables =
                 Vec::with_capacity(CORE_TABLE_DDL.len() + V3_VERSIONED_TABLE_DDL.len());
             all_tables.extend_from_slice(CORE_TABLE_DDL);
             all_tables.extend_from_slice(V3_VERSIONED_TABLE_DDL);
-            if version == Some(4) {
+            if version >= Some(4) {
                 all_tables.extend_from_slice(V4_TABLE_DDL);
             }
+            if version == Some(5) {
+                all_tables.extend_from_slice(V5_TABLE_DDL);
+            }
             validate_table_set(&tables, &all_tables, false)?;
-            if indexes.len() != if version == Some(4) { 3 } else { 2 }
+            if indexes.len()
+                != if version == Some(5) {
+                    4
+                } else if version == Some(4) {
+                    3
+                } else {
+                    2
+                }
                 || indexes
                     .get("idx_installed_artifacts_pkg")
                     .map(String::as_str)
@@ -1398,16 +1685,19 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
                     .get("idx_versioned_artifacts_pkg")
                     .map(String::as_str)
                     != Some(V3_VERSIONED_ARTIFACTS_INDEX_DDL)
-                || (version == Some(4)
+                || (version >= Some(4)
                     && indexes
                         .get("idx_package_dependencies_dep")
                         .map(String::as_str)
                         != Some(V4_INDEX_DDL))
+                || (version == Some(5)
+                    && indexes.get("idx_dsc_run_steps_run").map(String::as_str)
+                        != Some(V5_INDEX_DDL))
             {
                 return Err(schema_invalid("index mismatch in v3 state db"));
             }
         }
-        Some(v) if v > 4 => {
+        Some(v) if v > 5 => {
             return Err(CoreError::StateStore {
                 code: "STATE_SCHEMA_FUTURE",
                 message: "state database uses a newer unsupported schema version",
@@ -1417,7 +1707,7 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
         _ => return Err(schema_invalid("invalid schema_migrations version")),
     }
 
-    if version != Some(4) {
+    if version < Some(4) {
         for (_, ddl) in V4_TABLE_DDL {
             tx.execute(ddl, [])
                 .map_err(|e| store_error(e, "could not create v4 table"))?;
@@ -1426,6 +1716,16 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
             .map_err(|e| store_error(e, "could not create dependency index"))?;
         tx.execute("INSERT INTO schema_migrations(version) VALUES(4)", [])
             .map_err(|e| store_error(e, "could not record v4 migration"))?;
+    }
+    if version < Some(5) {
+        for (_, ddl) in V5_TABLE_DDL {
+            tx.execute(ddl, [])
+                .map_err(|e| store_error(e, "could not create v5 table"))?;
+        }
+        tx.execute(V5_INDEX_DDL, [])
+            .map_err(|e| store_error(e, "could not create DSC index"))?;
+        tx.execute("INSERT INTO schema_migrations(version) VALUES(5)", [])
+            .map_err(|e| store_error(e, "could not record v5 migration"))?;
     }
     tx.commit()
         .map_err(|e| store_error(e, "could not commit schema validation"))

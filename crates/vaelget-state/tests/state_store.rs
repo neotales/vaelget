@@ -3,9 +3,91 @@
 use tempfile::tempdir;
 use vaelget_core::{InstallJournal, InstallScope, PackageId, PackageIdentity, ProviderId};
 use vaelget_state::{
-    InstallBundleCommit, InstalledArtifact, InstalledDependency, InstalledPackage,
-    InstalledVersion, Source, StateStore, StoredUninstallScript,
+    DscRunRecord, DscRunStatus, DscStepRecord, DscStepStatus, InstallBundleCommit,
+    InstalledArtifact, InstalledDependency, InstalledPackage, InstalledVersion, Source, StateStore,
+    StoredUninstallScript,
 };
+
+#[test]
+fn dsc_checkpoint_lifecycle_and_atomic_creation() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("dsc.sqlite");
+    let mut store = StateStore::open(&db).unwrap();
+    let mut run = DscRunRecord {
+        run_id: "run1".into(),
+        profile_id: "profile".into(),
+        profile_sha256: "hash".into(),
+        profile_path: Some("profile.toml".into()),
+        status: DscRunStatus::Running,
+        reboot_policy: "defer".into(),
+        reboot_reason: None,
+        started_at: "1".into(),
+        updated_at: "1".into(),
+    };
+    let mut step = DscStepRecord {
+        run_id: run.run_id.clone(),
+        seq: 1,
+        step_id: "first".into(),
+        scope: "user".into(),
+        ensure: "present".into(),
+        status: DscStepStatus::Pending,
+        action: "install".into(),
+        detail: None,
+        reboot_triggered: false,
+        updated_at: "1".into(),
+    };
+    assert!(
+        store
+            .create_dsc_run(&run, &[step.clone(), step.clone()])
+            .is_err()
+    );
+    assert!(store.get_dsc_run("run1").unwrap().is_none());
+    store.create_dsc_run(&run, &[step.clone()]).unwrap();
+    assert_eq!(
+        store.get_dsc_run("run1").unwrap(),
+        Some((run.clone(), vec![step.clone()]))
+    );
+    step.status = DscStepStatus::Completed;
+    step.reboot_triggered = true;
+    step.updated_at = "2".into();
+    store.update_dsc_step("run1", &step).unwrap();
+    store
+        .update_dsc_run_status("run1", DscRunStatus::AwaitingReboot, Some("restart"), "2")
+        .unwrap();
+    run.status = DscRunStatus::AwaitingReboot;
+    run.reboot_reason = Some("restart".into());
+    run.updated_at = "2".into();
+    assert_eq!(
+        store.latest_dsc_run(Some("profile")).unwrap(),
+        Some((run.clone(), vec![step.clone()]))
+    );
+    store
+        .update_dsc_run_status("run1", DscRunStatus::Completed, None, "3")
+        .unwrap();
+    run.status = DscRunStatus::Completed;
+    run.reboot_reason = None;
+    run.updated_at = "3".into();
+    let mut second = run.clone();
+    second.run_id = "run2".into();
+    second.profile_id = "other".into();
+    store.create_dsc_run(&second, &[]).unwrap();
+    assert_eq!(store.latest_dsc_run(None).unwrap().unwrap().0, second);
+    assert_eq!(
+        store.latest_dsc_run(Some("profile")).unwrap().unwrap(),
+        (run.clone(), vec![step])
+    );
+    assert!(store.latest_dsc_run(Some("missing")).unwrap().is_none());
+    assert_eq!(store.list_dsc_runs().unwrap(), vec![second, run]);
+    drop(store);
+    assert_eq!(
+        StateStore::open(&db)
+            .unwrap()
+            .list_dsc_runs()
+            .unwrap()
+            .len(),
+        2
+    );
+}
 
 #[test]
 fn bundle_is_atomic_and_manifest_is_removed() {
@@ -86,25 +168,30 @@ fn bundle_is_atomic_and_manifest_is_removed() {
 }
 
 #[test]
-fn v4_migrations_and_future_schema() {
+fn v5_migrations_and_future_schema() {
     let dir = tempdir().unwrap();
-    for version in [2, 3, 4, 5] {
+    for version in [2, 3, 4, 5, 6] {
         let db = dir.path().join(format!("{version}.sqlite"));
         drop(StateStore::open(&db).unwrap());
         let conn = rusqlite::Connection::open(&db).unwrap();
+        if version < 5 {
+            conn.execute_batch("DROP INDEX idx_dsc_run_steps_run; DROP TABLE dsc_run_steps; DROP TABLE dsc_runs; DELETE FROM schema_migrations;").unwrap();
+        }
         if version < 4 {
             conn.execute_batch("DROP INDEX idx_package_dependencies_dep; DROP TABLE package_dependencies; DROP TABLE package_install_flags; DROP TABLE package_uninstall_scripts; DROP TABLE package_manifests; DELETE FROM schema_migrations;").unwrap();
             if version == 2 {
                 conn.execute_batch("DROP INDEX idx_versioned_artifacts_pkg; DROP TABLE versioned_artifacts; DROP TABLE installed_versions;").unwrap();
             }
+        }
+        if version < 5 {
             conn.execute("INSERT INTO schema_migrations VALUES(?1)", [version])
                 .unwrap();
-        } else if version == 5 {
-            conn.execute("INSERT INTO schema_migrations VALUES(5)", [])
+        } else if version == 6 {
+            conn.execute("INSERT INTO schema_migrations VALUES(6)", [])
                 .unwrap();
         }
         drop(conn);
-        if version == 5 {
+        if version == 6 {
             assert!(
                 StateStore::open(&db)
                     .err()
@@ -125,7 +212,7 @@ fn v4_migrations_and_future_schema() {
                 conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r
                     .get::<_, i64>(0))
                     .unwrap(),
-                4
+                5
             );
             drop(conn);
             drop(StateStore::open(&db).unwrap());
@@ -366,7 +453,7 @@ fn installed_package_journal_and_cleanup() {
 }
 
 #[test]
-fn migrates_v1_database_to_v4_without_losing_data() {
+fn migrates_v1_database_to_v5_without_losing_data() {
     let dir = tempdir().unwrap();
     let db = dir.path().join("legacy-v1.sqlite");
 
@@ -407,10 +494,10 @@ fn migrates_v1_database_to_v4_without_losing_data() {
             .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r
                 .get::<_, i64>(0))
             .unwrap(),
-        4
+        5
     );
     drop(connection);
-    // Reopening migrated v4 database succeeds cleanly.
+    // Reopening migrated v5 database succeeds cleanly.
     let reopened = StateStore::open(&db).unwrap();
     assert_eq!(reopened.pins().unwrap().len(), 1);
 }
