@@ -1609,8 +1609,11 @@ fn shared_active_user_version_uninstall_activates_previous_version() {
         install_binary_side_by_side_with_project, uninstall_version_with_project,
     };
     let temp = tempdir().unwrap();
+    let home = temp.path().join("home");
     let bases = PlatformEnvBases {
-        home: Some(temp.path().join("home")),
+        home: Some(home.clone()),
+        local_app_data: Some(home.join("AppData/Local")),
+        user_profile: Some(home),
         ..Default::default()
     };
     let project = temp.path().join("project");

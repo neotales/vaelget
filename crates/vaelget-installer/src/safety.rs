@@ -9,15 +9,77 @@ use std::path::{Component, Path, PathBuf};
 use tempfile::NamedTempFile;
 use vaelget_core::{CoreError, Outcome, SourceRef, sha256_hex, validate_relative_path};
 
-/// Ensures the parent directory exists, then opens the lock relative to its pinned descriptor.
-/// Ancestors above the trusted parent may contain system symlinks.
+/// Normalize only macOS's root-volume system aliases, including missing descendants.
 #[cfg(unix)]
-pub(crate) fn open_lock_file_nofollow(parent: &Path, name: &std::ffi::OsStr) -> Outcome<File> {
-    use rustix::fs::{CWD, Mode, OFlags, openat};
+fn normalize_unix_system_root(path: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    for (alias, actual) in [
+        ("/var", "/private/var"),
+        ("/tmp", "/private/tmp"),
+        ("/etc", "/private/etc"),
+    ] {
+        if let Ok(rest) = path.strip_prefix(alias) {
+            return Path::new(actual).join(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Walk from the filesystem root (or cwd) with pinned directory descriptors.
+#[cfg(unix)]
+fn open_directory_nofollow(path: &Path, create: bool) -> Outcome<Option<std::os::fd::OwnedFd>> {
+    use rustix::fs::{CWD, Mode, OFlags, mkdirat, openat};
+    use rustix::io::Errno;
 
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    ensure_root_dir(parent, &mut Vec::new())?;
-    let dir = openat(CWD, parent, flags, Mode::empty()).map_err(std::io::Error::from)?;
+    let mut dir = openat(
+        CWD,
+        if path.is_absolute() { "/" } else { "." },
+        flags,
+        Mode::empty(),
+    )
+    .map_err(std::io::Error::from)?;
+    for component in path.components() {
+        let name = match component {
+            Component::RootDir | Component::CurDir => continue,
+            Component::Normal(name) => name,
+            _ => return Err(CoreError::Installer("unsafe path component".into())),
+        };
+        let mut opened = openat(&dir, name, flags, Mode::empty());
+        if create && matches!(opened, Err(Errno::NOENT)) {
+            match mkdirat(&dir, name, Mode::from_raw_mode(0o755)) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(error) => return Err(std::io::Error::from(error).into()),
+            }
+            opened = openat(&dir, name, flags, Mode::empty());
+        }
+        dir = match opened {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) if !create => return Ok(None),
+            Err(Errno::LOOP | Errno::NOTDIR) => {
+                return Err(CoreError::Installer(
+                    "refusing symlink in slot lock path".into(),
+                ));
+            }
+            Err(error) => return Err(std::io::Error::from(error).into()),
+        };
+    }
+    Ok(Some(dir))
+}
+
+/// Ensures the parent exists and opens the lock through pinned directory descriptors.
+#[cfg(unix)]
+pub(crate) fn open_lock_file_nofollow(parent: &Path, name: &std::ffi::OsStr) -> Outcome<File> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    if !matches!(
+        Path::new(name).components().collect::<Vec<_>>().as_slice(),
+        [Component::Normal(_)]
+    ) {
+        return Err(CoreError::Installer("unsafe lock name".into()));
+    }
+    let dir = open_directory_nofollow(&normalize_unix_system_root(parent), true)?
+        .ok_or_else(|| CoreError::Installer("missing lock directory".into()))?;
     let file = openat(
         &dir,
         name,
@@ -35,44 +97,19 @@ pub(crate) fn open_lock_file_nofollow(parent: &Path, name: &std::ffi::OsStr) -> 
 /// Opens a regular file without following a final symlink, or returns `None` if absent.
 #[cfg(unix)]
 pub(crate) fn open_regular_nofollow(root: Option<&Path>, path: &Path) -> Outcome<Option<File>> {
-    use rustix::fs::{CWD, Mode, OFlags, openat};
+    use rustix::fs::{Mode, OFlags, openat};
 
-    let (base, rel) = match root {
-        Some(base) => (
-            base,
-            path.strip_prefix(base)
-                .map_err(|_| CoreError::Installer("path escapes root".into()))?,
-        ),
-        None => (
-            path.parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
-            Path::new(
-                path.file_name()
-                    .ok_or_else(|| CoreError::Installer("missing file name".into()))?,
-            ),
-        ),
-    };
-    let leaf = rel
+    let path = normalize_unix_system_root(path);
+    if let Some(root) = root {
+        path.strip_prefix(normalize_unix_system_root(root))
+            .map_err(|_| CoreError::Installer("path escapes root".into()))?;
+    }
+    let leaf = path
         .file_name()
         .ok_or_else(|| CoreError::Installer("missing file name".into()))?;
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut dir = match openat(CWD, base, flags, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return Ok(None),
-        Err(error) => return Err(std::io::Error::from(error).into()),
+    let Some(dir) = open_directory_nofollow(path.parent().unwrap_or(Path::new("")), false)? else {
+        return Ok(None);
     };
-    for component in rel.parent().unwrap_or(Path::new("")).components() {
-        let name = match component {
-            Component::Normal(name) => name,
-            _ => return Err(CoreError::Installer("unsafe path component".into())),
-        };
-        match openat(&dir, name, flags, Mode::empty()) {
-            Ok(next) => dir = next,
-            Err(rustix::io::Errno::NOENT) => return Ok(None),
-            Err(error) => return Err(std::io::Error::from(error).into()),
-        }
-    }
     match openat(
         &dir,
         leaf,
@@ -128,7 +165,7 @@ mod nofollow_tests {
     use std::os::unix::fs::symlink;
 
     #[test]
-    fn trusted_base_allows_symlinked_ancestor_but_not_symlinks_beneath() {
+    fn refuses_symlinked_ancestor_and_symlinks_beneath() {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("real");
         fs::create_dir_all(real.join("sub")).unwrap();
@@ -136,12 +173,10 @@ mod nofollow_tests {
         let ancestor = dir.path().join("ancestor");
         symlink(&real, &ancestor).unwrap();
         let base = ancestor.join("sub");
-        assert!(open_lock_file_nofollow(&base, std::ffi::OsStr::new("lock")).is_ok());
-        assert!(
-            open_regular_nofollow(Some(&base), &base.join("file"))
-                .unwrap()
-                .is_some()
-        );
+        assert!(open_lock_file_nofollow(&base, std::ffi::OsStr::new("lock")).is_err());
+        assert!(open_regular_nofollow(Some(&base), &base.join("file")).is_err());
+        assert!(!real.join("sub/lock").exists());
+        let base = real.join("sub");
         let base_link = dir.path().join("base_link");
         symlink(&base, &base_link).unwrap();
         assert!(open_regular_nofollow(Some(&base_link), &base_link.join("file")).is_err());
@@ -181,6 +216,26 @@ mod nofollow_tests {
     fn lock_file_creates_missing_parents() {
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().join("missing").join("nested");
+        open_lock_file_nofollow(&parent, std::ffi::OsStr::new("lock")).unwrap();
+        assert!(parent.join("lock").is_file());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_system_prefixes_and_missing_descendants() {
+        for (alias, actual) in [
+            ("/var/example", "/private/var/example"),
+            ("/tmp/example", "/private/tmp/example"),
+            ("/etc/example", "/private/etc/example"),
+            ("/variable/example", "/variable/example"),
+        ] {
+            assert_eq!(
+                normalize_unix_system_root(Path::new(alias)),
+                PathBuf::from(actual)
+            );
+        }
+        let dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        let parent = dir.path().join("missing/nested");
         open_lock_file_nofollow(&parent, std::ffi::OsStr::new("lock")).unwrap();
         assert!(parent.join("lock").is_file());
     }
