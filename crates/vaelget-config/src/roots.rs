@@ -721,6 +721,11 @@ impl PlatformRoots {
     }
 
     /// Resolves the shared Vael data home, or its isolated sandbox equivalent.
+    ///
+    /// Outside a sandbox, precedence is `VAEL_DATA_HOME`, then
+    /// `XDG_DATA_HOME/vael`, then `~/.local/share/vael`. On Windows the final
+    /// fallback is `%USERPROFILE%\.local\share\vael`, or `%LOCALAPPDATA%\vael`
+    /// when no profile directory is available.
     pub fn vael_data_home(
         os: TargetOs,
         bases: &PlatformEnvBases,
@@ -958,6 +963,10 @@ impl PlatformRoots {
     }
 
     /// Resolves Vaelget state, optionally rooted in a project.
+    ///
+    /// Project state uses [`super::project_storage_key`] beneath the resolved
+    /// Vael data home; that key is canonical for existing roots and lexically
+    /// normalized for missing roots.
     pub fn vaelget_state_db_path_with_project(
         scope: InstallScope,
         os: TargetOs,

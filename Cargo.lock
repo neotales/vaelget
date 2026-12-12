@@ -3564,6 +3564,7 @@ name = "vaelget-installer"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "libc",
  "neotales-exec",
  "semver",
  "serde",

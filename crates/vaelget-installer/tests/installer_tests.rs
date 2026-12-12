@@ -743,6 +743,191 @@ mod dsc_tests {
 }
 
 #[test]
+fn shared_slot_upgrade_preserves_other_owner_and_uninstall_cleans_private_artifacts() {
+    use vaelget_installer::{
+        UninstallOptions, prepare_binary, slot_owner_key, uninstall_package_with_options,
+        upgrade_package,
+    };
+
+    let tmp = tempdir().unwrap();
+    let bases = PlatformEnvBases {
+        home: Some(tmp.path().join("home")),
+        ..Default::default()
+    };
+    let project_a = tmp.path().join("project-a");
+    let project_b = tmp.path().join("project-b");
+    fs::create_dir_all(&project_a).unwrap();
+    fs::create_dir_all(&project_b).unwrap();
+    let id = PackageId::new("upgrade-shared").unwrap();
+    let scope = InstallScope::Project;
+    let os = TargetOs::current();
+    let owner_a = slot_owner_key(scope, Some(&project_a)).unwrap();
+    let owner_b = slot_owner_key(scope, Some(&project_b)).unwrap();
+    let slot = |version| {
+        PlatformRoots::version_dir_with_project(
+            scope,
+            os,
+            &bases,
+            &id,
+            version,
+            None,
+            Some(&project_a),
+        )
+        .unwrap()
+    };
+    let roots = |version| {
+        PlatformRoots::resolve_versioned_with_project(
+            scope,
+            os,
+            &bases,
+            &id,
+            version,
+            None,
+            Some(&project_a),
+        )
+        .unwrap()
+    };
+    let source = tmp.path().join("source");
+    let staging = tmp.path().join("staging");
+    let prepare_opts = PrepareOptions {
+        scope,
+        ..Default::default()
+    };
+    fs::write(&source, b"old").unwrap();
+    let old = prepare_binary(
+        &BinaryInstall {
+            path: &source,
+            id: id.clone(),
+            version: "1.0.0",
+            bin_name: Some("tool"),
+        },
+        &staging,
+        &prepare_opts,
+    )
+    .unwrap();
+    let mut a = MemoryJournal::default();
+    let mut b = MemoryJournal::default();
+    for (journal, owner) in [(&mut a, &owner_a), (&mut b, &owner_b)] {
+        let mut opts = old.install_options(false, false);
+        opts.allow_identical_existing = true;
+        opts.shared_slot_dir = Some(slot("1.0.0"));
+        opts.shared_slot_owner = Some(owner.clone());
+        execute_plan(&old.plan, &staging, &roots("1.0.0"), journal, &opts).unwrap();
+    }
+    fs::write(&source, b"new").unwrap();
+    let new = prepare_binary(
+        &BinaryInstall {
+            path: &source,
+            id: id.clone(),
+            version: "2.0.0",
+            bin_name: Some("tool"),
+        },
+        &staging,
+        &prepare_opts,
+    )
+    .unwrap();
+    let mut opts = new.install_options(false, false);
+    opts.allow_identical_existing = true;
+    opts.shared_slot_dir = Some(slot("2.0.0"));
+    opts.shared_slot_owner = Some(owner_a.clone());
+    upgrade_package(&new, &staging, &roots("2.0.0"), &mut a, &opts).unwrap();
+    assert_eq!(fs::read(slot("1.0.0").join("bin/tool")).unwrap(), b"old");
+    assert_eq!(fs::read(slot("2.0.0").join("bin/tool")).unwrap(), b"new");
+    assert!(verify_package(&id, scope, &b).unwrap().is_ok());
+
+    // Another journal owns the new slot, while A also owns an artifact outside it.
+    let mut c = MemoryJournal::default();
+    opts.shared_slot_owner = Some(owner_b.clone());
+    execute_plan(&new.plan, &staging, &roots("2.0.0"), &mut c, &opts).unwrap();
+    let private = tmp.path().join("private-artifact");
+    fs::write(&private, b"private").unwrap();
+    let mut artifacts = a.get_artifacts(&id, scope).unwrap();
+    artifacts.push(vaelget_core::InstalledArtifact {
+        seq: artifacts.len() as i64 + 1,
+        kind: "file".into(),
+        path: private.to_string_lossy().into_owned(),
+        sha256: Some(sha256_hex(b"private")),
+        metadata_json: "{}".into(),
+    });
+    let package = a.get_installed(&id, scope).unwrap().unwrap();
+    a.record_install(&package, &artifacts).unwrap();
+    let uninstall = |owner: String| UninstallOptions {
+        shared_slot_owner: Some(owner),
+        ..Default::default()
+    };
+    uninstall_package_with_options(&id, scope, &mut a, &uninstall(owner_a)).unwrap();
+    assert!(!private.exists());
+    assert!(a.get_installed(&id, scope).unwrap().is_none());
+    assert_eq!(fs::read(slot("1.0.0").join("bin/tool")).unwrap(), b"old");
+    assert_eq!(fs::read(slot("2.0.0").join("bin/tool")).unwrap(), b"new");
+    assert!(verify_package(&id, scope, &c).unwrap().is_ok());
+    uninstall_package_with_options(&id, scope, &mut b, &uninstall(owner_b.clone())).unwrap();
+    uninstall_package_with_options(&id, scope, &mut c, &uninstall(owner_b)).unwrap();
+    assert!(!slot("1.0.0").exists());
+    assert!(!slot("2.0.0").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_slot_install_rejects_symlink_owners_file() {
+    use std::os::unix::fs::symlink;
+    use vaelget_installer::install_binary_side_by_side_with_project;
+
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let bases = PlatformEnvBases {
+        home: Some(temp.path().join("home")),
+        ..Default::default()
+    };
+    let id = PackageId::new("symlink-test").unwrap();
+    let slot = PlatformRoots::version_dir_with_project(
+        InstallScope::Project,
+        TargetOs::current(),
+        &bases,
+        &id,
+        "1.0.0",
+        None,
+        Some(&project),
+    )
+    .unwrap();
+    fs::create_dir_all(&slot).unwrap();
+    let victim = temp.path().join("victim");
+    fs::write(&victim, b"untouched").unwrap();
+    symlink(&victim, slot.join(".vaelget-owners.json")).unwrap();
+    let source = temp.path().join("tool");
+    fs::write(&source, b"executable").unwrap();
+    let mut journal = MemoryJournal::default();
+    let result = install_binary_side_by_side_with_project(
+        &BinaryInstall {
+            path: &source,
+            id: id.clone(),
+            version: "1.0.0",
+            bin_name: Some("tool"),
+        },
+        &bases,
+        None,
+        Some(&project),
+        &mut journal,
+        &PrepareOptions {
+            scope: InstallScope::Project,
+            ..Default::default()
+        },
+        false,
+        false,
+    );
+    assert!(result.is_err());
+    assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+    assert!(!slot.join("bin/tool").exists());
+    assert!(
+        journal
+            .get_version(&id, "1.0.0", InstallScope::Project)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn upgrade_cleans_stale_and_rolls_back_failure() {
     use vaelget_installer::{prepare_binary, upgrade_package};
     let tmp = tempdir().unwrap();
@@ -1289,6 +1474,202 @@ fn project_owners_reuse_shared_slot_and_last_uninstall_removes_it() {
                 .map(|entry| entry.file_name())
                 .collect::<Vec<_>>())
             .ok()
+    );
+}
+
+#[test]
+fn shared_active_project_version_uninstall_activates_previous_version() {
+    use vaelget_installer::{
+        install_binary_side_by_side_with_project, uninstall_version_with_project,
+    };
+
+    let temp = tempdir().unwrap();
+    let bases = PlatformEnvBases {
+        home: Some(temp.path().join("home")),
+        ..Default::default()
+    };
+    let project_a = temp.path().join("project-a");
+    let project_b = temp.path().join("project-b");
+    fs::create_dir_all(&project_a).unwrap();
+    fs::create_dir_all(&project_b).unwrap();
+    let source = temp.path().join("tool");
+    fs::write(&source, b"tool").unwrap();
+    let id = PackageId::new("fallback-tool").unwrap();
+    let opts = PrepareOptions {
+        scope: InstallScope::Project,
+        ..Default::default()
+    };
+    let mut a = MemoryJournal::default();
+    let mut b = MemoryJournal::default();
+    for version in ["1.0.0", "2.0.0"] {
+        let spec = BinaryInstall {
+            path: &source,
+            id: id.clone(),
+            version,
+            bin_name: Some("fallback-tool"),
+        };
+        install_binary_side_by_side_with_project(
+            &spec,
+            &bases,
+            None,
+            Some(&project_a),
+            &mut a,
+            &opts,
+            true,
+            false,
+        )
+        .unwrap();
+    }
+    let spec = BinaryInstall {
+        path: &source,
+        id: id.clone(),
+        version: "2.0.0",
+        bin_name: Some("fallback-tool"),
+    };
+    install_binary_side_by_side_with_project(
+        &spec,
+        &bases,
+        None,
+        Some(&project_b),
+        &mut b,
+        &opts,
+        true,
+        false,
+    )
+    .unwrap();
+    let slot = PlatformRoots::version_dir_with_project(
+        InstallScope::Project,
+        TargetOs::current(),
+        &bases,
+        &id,
+        "2.0.0",
+        None,
+        Some(&project_a),
+    )
+    .unwrap();
+    let scope_artifact = temp.path().join("project-env-fragment");
+    fs::write(&scope_artifact, b"project env").unwrap();
+    let version_record = a
+        .get_version(&id, "2.0.0", InstallScope::Project)
+        .unwrap()
+        .unwrap();
+    let mut version_artifacts = a
+        .get_version_artifacts(&id, "2.0.0", InstallScope::Project)
+        .unwrap();
+    version_artifacts.push(vaelget_core::InstalledArtifact {
+        seq: version_artifacts.len() as i64 + 1,
+        kind: "file".into(),
+        path: scope_artifact.to_string_lossy().into_owned(),
+        sha256: Some(sha256_hex(b"project env")),
+        metadata_json: "{}".into(),
+    });
+    a.record_version(&version_record, &version_artifacts)
+        .unwrap();
+    uninstall_version_with_project(
+        &id,
+        "2.0.0",
+        InstallScope::Project,
+        TargetOs::current(),
+        &bases,
+        None,
+        Some(&project_a),
+        &mut a,
+    )
+    .unwrap();
+    assert!(!scope_artifact.exists());
+    assert!(slot.join("bin/fallback-tool").is_file());
+    assert!(
+        a.get_version(&id, "1.0.0", InstallScope::Project)
+            .unwrap()
+            .unwrap()
+            .active
+    );
+}
+
+#[test]
+fn shared_active_user_version_uninstall_activates_previous_version() {
+    use vaelget_installer::{
+        install_binary_side_by_side_with_project, uninstall_version_with_project,
+    };
+    let temp = tempdir().unwrap();
+    let bases = PlatformEnvBases {
+        home: Some(temp.path().join("home")),
+        ..Default::default()
+    };
+    let project = temp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let source = temp.path().join("tool");
+    fs::write(&source, b"tool").unwrap();
+    let id = PackageId::new("user-fallback-tool").unwrap();
+    let mut user = MemoryJournal::default();
+    let mut project_journal = MemoryJournal::default();
+    for version in ["1.0.0", "2.0.0"] {
+        let spec = BinaryInstall {
+            path: &source,
+            id: id.clone(),
+            version,
+            bin_name: Some("user-fallback-tool"),
+        };
+        install_binary_side_by_side_with_project(
+            &spec,
+            &bases,
+            None,
+            None,
+            &mut user,
+            &PrepareOptions::default(),
+            true,
+            false,
+        )
+        .unwrap();
+    }
+    let spec = BinaryInstall {
+        path: &source,
+        id: id.clone(),
+        version: "2.0.0",
+        bin_name: Some("user-fallback-tool"),
+    };
+    let opts = PrepareOptions {
+        scope: InstallScope::Project,
+        ..Default::default()
+    };
+    install_binary_side_by_side_with_project(
+        &spec,
+        &bases,
+        None,
+        Some(&project),
+        &mut project_journal,
+        &opts,
+        true,
+        false,
+    )
+    .unwrap();
+    let slot = PlatformRoots::version_dir_with_project(
+        InstallScope::User,
+        TargetOs::current(),
+        &bases,
+        &id,
+        "2.0.0",
+        None,
+        None,
+    )
+    .unwrap();
+    uninstall_version_with_project(
+        &id,
+        "2.0.0",
+        InstallScope::User,
+        TargetOs::current(),
+        &bases,
+        None,
+        None,
+        &mut user,
+    )
+    .unwrap();
+    assert!(slot.join("bin/user-fallback-tool").is_file());
+    assert!(
+        user.get_version(&id, "1.0.0", InstallScope::User)
+            .unwrap()
+            .unwrap()
+            .active
     );
 }
 

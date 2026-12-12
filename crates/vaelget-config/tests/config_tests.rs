@@ -167,6 +167,17 @@ fn project_discovery_and_shared_roots_stay_under_vael_data_home() {
 }
 
 #[test]
+fn project_storage_keys_are_absolute_and_stable_across_creation() {
+    let temp = tempdir().unwrap();
+    let missing = temp.path().join("nested/../project");
+    let before = vaelget_config::project_storage_key(&missing).unwrap();
+    std::fs::create_dir_all(temp.path().join("project")).unwrap();
+    let after = vaelget_config::project_storage_key(&missing).unwrap();
+    assert_eq!(before, after);
+    assert!(vaelget_config::project_storage_key(Path::new("relative/project")).is_err());
+}
+
+#[test]
 fn vael_data_home_precedence_and_platform_fallbacks() {
     let temp = tempdir().unwrap();
     let home = temp.path().join("home");

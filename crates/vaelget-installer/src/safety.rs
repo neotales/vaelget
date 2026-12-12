@@ -1,11 +1,68 @@
 //! Containment, no-symlink traversal, backup snapshots, and atomic file write helpers.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use tempfile::NamedTempFile;
 use vaelget_core::{CoreError, Outcome, SourceRef, sha256_hex, validate_relative_path};
+
+/// Opens a regular file without following a final symlink, or returns `None` if absent.
+pub(crate) fn open_regular_nofollow(root: Option<&Path>, path: &Path) -> Outcome<Option<File>> {
+    verify_no_symlinks_path(root, path)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(CoreError::Installer("refusing symlink".into()));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let meta = file.metadata()?;
+    let symlink = meta.file_type().is_symlink();
+    #[cfg(windows)]
+    let symlink = {
+        use std::os::windows::fs::MetadataExt;
+        symlink || meta.file_attributes() & 0x0400 != 0
+    };
+    if symlink {
+        return Err(CoreError::Installer("refusing symlink".into()));
+    }
+    if !meta.is_file() {
+        return Err(CoreError::Installer("refusing non-regular file".into()));
+    }
+    Ok(Some(file))
+}
+
+#[cfg(all(test, unix))]
+mod nofollow_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    // Private helper: this checks the final-component no-follow boundary directly.
+    #[test]
+    fn refuses_symlink_instead_of_opening_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::write(&target, b"data").unwrap();
+        let link = dir.path().join("link");
+        symlink(target, &link).unwrap();
+        assert!(open_regular_nofollow(Some(dir.path()), &link).is_err());
+    }
+}
 
 /// Snapshot of a pre-existing file replaced during an overwrite so rollback can restore it.
 #[derive(Clone, Debug)]

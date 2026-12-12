@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use vaelget_core::{CoreError, Outcome, ProviderId, sha256_hex};
 
 mod diagnostic;
@@ -28,19 +28,65 @@ pub use roots::{
 };
 
 /// Creates a stable key for project-scoped state without exposing the project path.
+///
+/// Absolute roots are canonicalized when they exist; a missing root is lexically
+/// normalized so its key remains stable before and after creation (when no symlink
+/// changes its resolution). Other canonicalization I/O failures are returned.
 pub fn project_storage_key(project_root: &Path) -> Outcome<String> {
+    if !project_root.is_absolute() {
+        return Err(invalid("project root must be an absolute path"));
+    }
     if project_root.as_os_str().is_empty()
         || project_root.to_string_lossy().chars().any(char::is_control)
     {
         return Err(invalid("invalid project root path"));
     }
-    let path = if project_root.is_dir() {
-        std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf())
-    } else {
-        project_root.to_path_buf()
+    let path = match std::fs::canonicalize(project_root) {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            lexical_normalize(project_root)
+        }
+        Err(error) => return Err(CoreError::Io(error)),
     };
-    let normalized = path.to_string_lossy().replace('\\', "/");
+    let mut normalized = path.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        if let Some(rest) = normalized.strip_prefix(r"\\?\UNC\") {
+            normalized = format!(r"\\{rest}");
+        } else if let Some(rest) = normalized.strip_prefix(r"\\?\") {
+            normalized = rest.to_owned();
+        }
+    }
+    normalized = normalized.replace('\\', "/");
+    while normalized.len() > 1 && normalized.ends_with('/') && !is_windows_root(&normalized) {
+        normalized.pop();
+    }
     Ok(sha256_hex(normalized.as_bytes())[..16].to_owned())
+}
+
+fn is_windows_root(path: &str) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    (path.len() == 3 && path.as_bytes()[1] == b':')
+        || (path.starts_with("//")
+            && path[2..].split('/').filter(|part| !part.is_empty()).count() == 2)
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if normalized.file_name().is_some() {
+                    normalized.pop();
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }
 
 fn validate_root(path: &Path, _label: &str) -> Outcome<()> {
