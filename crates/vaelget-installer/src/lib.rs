@@ -55,10 +55,14 @@ pub use crate::side_by_side::{
 
 /// Returns the stable ownership identity used to reference-count a shared install slot.
 /// Project identities use the canonical or normalized absolute project root; `None` uses
-/// a default project identity. Other scopes have one owner each. The same identity must
-/// be supplied when installing, upgrading, and uninstalling a slot.
+/// a default project identity. Other scopes have one owner each. Supply the same identity
+/// when installing, upgrading, and uninstalling a slot.
 ///
 /// Slot lifecycle operations serialize ownership changes with a cross-process slot lock.
+/// The standalone registration functions are idempotent, but deregistration releases its
+/// lock before returning: its `true` result is only a snapshot, not permission to clean up
+/// the slot concurrently. Prefer the install/upgrade/uninstall lifecycle operations, which
+/// hold the lock across owner changes and associated file/journal work.
 ///
 /// ```no_run
 /// use vaelget_core::InstallScope;
@@ -66,12 +70,15 @@ pub use crate::side_by_side::{
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let project = std::env::current_dir()?;
-/// let slot = project.join("store").join("tool").join("1.0");
+/// let slot = project.join(".vael").join("store").join("tool").join("1.0");
 /// let owner = slot_owner_key(InstallScope::Project, Some(&project))?;
-/// register_slot_owner(&slot, &owner)?;
-/// // Only remove the slot's contents when this returns true.
-/// let last_owner = deregister_slot_owner(&slot, &owner)?;
-/// # let _ = last_owner;
+/// let newly_added = register_slot_owner(&slot, &owner)?;
+/// let still_registered = register_slot_owner(&slot, &owner)?;
+/// assert_eq!(newly_added, !still_registered);
+/// // Standalone deregistration only reports whether the slot was empty at that instant.
+/// // Do not use this result to race another lifecycle operation during cleanup.
+/// let empty_at_return = deregister_slot_owner(&slot, &owner)?;
+/// # let _ = empty_at_return;
 /// # Ok(())
 /// # }
 /// ```
@@ -146,24 +153,12 @@ impl SlotLockGuard {
             verify_no_symlinks_path(Some(parent), &path)?;
             let mut options = OpenOptions::new();
             options.read(true).write(true).create(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-            }
             #[cfg(windows)]
             {
                 use std::os::windows::fs::OpenOptionsExt;
                 options.custom_flags(0x0020_0000);
             }
-            let file = options.open(&path).map_err(|error| {
-                #[cfg(unix)]
-                if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
-                    return CoreError::Installer("refusing symlink".into());
-                }
-                CoreError::Io(error)
-            })?;
-            file
+            options.open(&path).map_err(CoreError::Io)?
         };
         let meta = file.metadata()?;
         #[cfg(windows)]
@@ -271,7 +266,8 @@ pub(crate) fn register_slot_owner_locked(slot_dir: &Path, owner: &str) -> Outcom
 /// This function acquires the cross-process slot lock itself. A missing owner is
 /// harmless; `true` also covers an already-empty slot. The lock is released before
 /// returning, so callers must not use this result for unprotected concurrent cleanup;
-/// use the installer lifecycle operations for atomic deregistration and cleanup.
+/// use [`uninstall_package_with_options`], [`uninstall_version_with_project`], or
+/// [`upgrade_package_with_metadata`] for lock-held cleanup.
 pub fn deregister_slot_owner(slot_dir: &Path, owner: &str) -> Outcome<bool> {
     let _lock = SlotLockGuard::acquire(slot_dir)?;
     deregister_slot_owner_locked(slot_dir, owner)
@@ -379,6 +375,74 @@ fn mark_shared_metadata(metadata: &str, shared: bool) -> String {
 /// lifecycle operations. The installer holds the slot lock through writes, owner
 /// registration and journal commit. Existing bytes in a slot with another owner
 /// cannot be replaced with different bytes, even with `force_overwrite`.
+///
+/// If an install fails before journal commit, the installer attempts to roll back its
+/// writes and deregisters an owner it newly added. Rollback and that compensating
+/// deregistration are best-effort (cleanup errors are not returned in place of the
+/// original failure). Reused shared files are not removed by rollback. Retrying with
+/// the same owner is safe because registration is
+/// idempotent. A retry does not guarantee removal of leftovers from an interrupted or
+/// partially failed rollback.
+///
+/// For a shared install, resolve the package roots, choose a version directory, and pair
+/// it with a stable owner. Use the same owner when uninstalling:
+///
+/// ```no_run
+/// use std::path::Path;
+/// use vaelget_config::{FeatureFlags, PlatformEnvBases, PlatformRoots};
+/// use vaelget_core::{InstallScope, MemoryJournal, PackageId, TargetOs};
+/// use vaelget_installer::{
+///     InstallOptions, UninstallOptions, execute_compiled_install_with_metadata,
+///     slot_owner_key, uninstall_package_with_options,
+/// };
+///
+/// # fn lifecycle(
+/// #     compiled: &vaelget_installer::CompiledPackage,
+/// #     staging_dir: &Path,
+/// # ) -> Result<(), Box<dyn std::error::Error>> {
+/// let package_id = PackageId::new("example-tool")?;
+/// let bases = PlatformEnvBases {
+///     vael_data_home: Some(std::env::temp_dir().join("vaelget-example")),
+///     ..PlatformEnvBases::default()
+/// };
+/// let version = &compiled.plan.version;
+/// let version_dir = PlatformRoots::version_dir_with_project(
+///     InstallScope::User, TargetOs::current(), &bases, &package_id, version, None, None,
+/// )?;
+/// let roots = PlatformRoots::resolve_versioned_with_project(
+///     InstallScope::User, TargetOs::current(), &bases, &package_id, version, None, None,
+/// )?;
+/// let owner = slot_owner_key(InstallScope::User, None)?;
+/// let options = InstallOptions {
+///     scope: InstallScope::User,
+///     target_os: TargetOs::current(),
+///     package_kind: "package".into(),
+///     source_label: "example".into(),
+///     manifest_sha256: compiled.manifest_sha256.clone(),
+///     force_overwrite: false,
+///     sandboxed: false,
+///     demands: compiled.plan.demands.clone(),
+///     features: FeatureFlags::default(),
+///     allow_identical_existing: true,
+///     shared_slot_dir: Some(version_dir),
+///     shared_slot_owner: Some(owner.clone()),
+/// };
+/// let mut journal = MemoryJournal::default();
+/// execute_compiled_install_with_metadata(
+///     compiled, staging_dir, &roots, &mut journal, &options, &[], true,
+/// )?;
+/// uninstall_package_with_options(
+///     &package_id,
+///     InstallScope::User,
+///     &mut journal,
+///     &UninstallOptions {
+///         shared_slot_owner: Some(owner),
+///         ..UninstallOptions::default()
+///     },
+/// )?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Debug)]
 pub struct InstallOptions {
     /// Target installation scope.
@@ -414,7 +478,12 @@ pub struct InstallOptions {
 ///
 /// Set `shared_slot_owner` to the same identifier used for installation. Uninstall
 /// locates the slot from recorded artifacts and holds its lock through owner removal,
-/// artifact cleanup and journal update. Other owners retain their shared slot.
+/// artifact cleanup and journal update. Other owners retain their shared slot. If
+/// artifact cleanup or journal removal fails, uninstall attempts to restore this owner
+/// before returning the error; the journal record remains until cleanup finishes.
+/// This compensation is not a full rollback of any cleanup
+/// already performed. Retrying is safe for ownership bookkeeping, but inspect/reconcile
+/// filesystem state if an uninstall attempt failed.
 #[derive(Clone, Debug)]
 pub struct UninstallOptions {
     /// Optional roots for applying script actions.
