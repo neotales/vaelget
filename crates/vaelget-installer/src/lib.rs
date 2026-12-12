@@ -377,9 +377,9 @@ fn mark_shared_metadata(metadata: &str, shared: bool) -> String {
 /// cannot be replaced with different bytes, even with `force_overwrite`.
 ///
 /// If an install fails before journal commit, the installer attempts to roll back its
-/// writes and deregisters an owner it newly added. Rollback and that compensating
-/// deregistration are best-effort (cleanup errors are not returned in place of the
-/// original failure). Reused shared files are not removed by rollback. Retrying with
+/// writes and deregisters an owner it newly added. Cleanup is best-effort; a cleanup
+/// failure may leave partial state, but does not replace the original install error.
+/// Reused shared files are not removed by rollback. Retrying with
 /// the same owner is safe because registration is
 /// idempotent. A retry does not guarantee removal of leftovers from an interrupted or
 /// partially failed rollback.
@@ -390,7 +390,7 @@ fn mark_shared_metadata(metadata: &str, shared: bool) -> String {
 /// ```no_run
 /// use std::path::Path;
 /// use vaelget_config::{FeatureFlags, PlatformEnvBases, PlatformRoots};
-/// use vaelget_core::{InstallScope, MemoryJournal, PackageId, TargetOs};
+/// use vaelget_core::{InstallScope, MemoryJournal, TargetOs};
 /// use vaelget_installer::{
 ///     InstallOptions, UninstallOptions, execute_compiled_install_with_metadata,
 ///     slot_owner_key, uninstall_package_with_options,
@@ -400,17 +400,17 @@ fn mark_shared_metadata(metadata: &str, shared: bool) -> String {
 /// #     compiled: &vaelget_installer::CompiledPackage,
 /// #     staging_dir: &Path,
 /// # ) -> Result<(), Box<dyn std::error::Error>> {
-/// let package_id = PackageId::new("example-tool")?;
+/// let package_id = &compiled.plan.package_id;
 /// let bases = PlatformEnvBases {
 ///     vael_data_home: Some(std::env::temp_dir().join("vaelget-example")),
 ///     ..PlatformEnvBases::default()
 /// };
 /// let version = &compiled.plan.version;
 /// let version_dir = PlatformRoots::version_dir_with_project(
-///     InstallScope::User, TargetOs::current(), &bases, &package_id, version, None, None,
+///     InstallScope::User, TargetOs::current(), &bases, package_id, version, None, None,
 /// )?;
 /// let roots = PlatformRoots::resolve_versioned_with_project(
-///     InstallScope::User, TargetOs::current(), &bases, &package_id, version, None, None,
+///     InstallScope::User, TargetOs::current(), &bases, package_id, version, None, None,
 /// )?;
 /// let owner = slot_owner_key(InstallScope::User, None)?;
 /// let options = InstallOptions {
@@ -432,7 +432,7 @@ fn mark_shared_metadata(metadata: &str, shared: bool) -> String {
 ///     compiled, staging_dir, &roots, &mut journal, &options, &[], true,
 /// )?;
 /// uninstall_package_with_options(
-///     &package_id,
+///     package_id,
 ///     InstallScope::User,
 ///     &mut journal,
 ///     &UninstallOptions {
@@ -480,10 +480,10 @@ pub struct InstallOptions {
 /// locates the slot from recorded artifacts and holds its lock through owner removal,
 /// artifact cleanup and journal update. Other owners retain their shared slot. If
 /// artifact cleanup or journal removal fails, uninstall attempts to restore this owner
-/// before returning the error; the journal record remains until cleanup finishes.
-/// This compensation is not a full rollback of any cleanup
-/// already performed. Retrying is safe for ownership bookkeeping, but inspect/reconcile
-/// filesystem state if an uninstall attempt failed.
+/// before returning. If that compensation also fails, the returned error includes both
+/// the original cleanup error and the compensation error. The journal record remains until cleanup finishes.
+/// This compensation is not a full rollback of cleanup already performed. Retrying is
+/// safe for ownership bookkeeping, but inspect/reconcile filesystem state after failure.
 #[derive(Clone, Debug)]
 pub struct UninstallOptions {
     /// Optional roots for applying script actions.
@@ -2413,8 +2413,12 @@ pub fn uninstall_package_with_options<J: InstallJournal>(
         Ok(())
     })();
     if let Err(error) = result {
-        if let (Some(slot), Some(owner)) = (&slot_dir, opts.shared_slot_owner.as_deref()) {
-            register_slot_owner_locked(slot, owner)?;
+        if let (Some(slot), Some(owner)) = (&slot_dir, opts.shared_slot_owner.as_deref())
+            && let Err(comp_err) = register_slot_owner_locked(slot, owner)
+        {
+            return Err(CoreError::Installer(format!(
+                "{error} (failed to restore shared slot owner: {comp_err})"
+            )));
         }
         return Err(error);
     }
