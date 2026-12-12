@@ -16,7 +16,7 @@ use vaelget_config::{
 };
 use vaelget_core::{
     CoreError, InstallScope, Outcome, PackageId, SafeRoot, TargetOs, TargetTriple, sha256_hex,
-    validate_filename, validate_relative_path,
+    validate_env_key, validate_filename, validate_relative_path,
 };
 use vaelget_installer::download::{
     download_to_path_with_hosts, fetch_and_extract_external_with_hosts,
@@ -1440,6 +1440,38 @@ fn run(cli: Cli) -> Outcome<()> {
                             }
                         }
                     }
+                    let path = file.path();
+                    let extension = path.extension().and_then(|ext| ext.to_str());
+                    if matches!(extension, Some("sh" | "ps1"))
+                        && path
+                            .file_stem()
+                            .and_then(|stem| stem.to_str())
+                            .is_some_and(|stem| stem.starts_with("vaelget-") && stem.len() > 8)
+                    {
+                        let metadata = path.with_extension("json");
+                        if !metadata.exists() {
+                            for line in fs::read_to_string(&path)?.lines() {
+                                let parsed = match extension {
+                                    Some("sh") => parse_legacy_posix_env_line(line),
+                                    Some("ps1") => parse_legacy_powershell_env_line(line),
+                                    _ => None,
+                                };
+                                let Some((key, value, is_path)) = parsed else {
+                                    continue;
+                                };
+                                if value.chars().any(char::is_control) {
+                                    continue;
+                                }
+                                if is_path {
+                                    entries.insert(0, PathBuf::from(value));
+                                } else if validate_env_key(&key).is_ok()
+                                    && !key.chars().any(char::is_control)
+                                {
+                                    vars.insert(key, value);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if cli.json {
@@ -1561,6 +1593,74 @@ fn run(cli: Cli) -> Outcome<()> {
             Ok(())
         }
     }
+}
+
+fn parse_legacy_posix_env_line(line: &str) -> Option<(String, String, bool)> {
+    if let Some(value) = line
+        .strip_prefix("export PATH=")
+        .and_then(|value| value.strip_suffix(":\"$PATH\""))
+        .and_then(parse_posix_single_quoted)
+    {
+        return Some((String::new(), value, true));
+    }
+    let assignment = line.strip_prefix("export ")?;
+    let (key, value) = assignment.split_once('=')?;
+    let value = parse_posix_single_quoted(value)?;
+    Some((key.to_owned(), value, false))
+}
+
+fn parse_posix_single_quoted(raw: &str) -> Option<String> {
+    let mut chars = raw.strip_prefix('\'')?.chars().peekable();
+    let mut value = String::new();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            if chars.next_if_eq(&'\\').is_some() {
+                if chars.next()? != '\'' || chars.next()? != '\'' {
+                    return None;
+                }
+                value.push('\'');
+            } else {
+                return chars.next().is_none().then_some(value);
+            }
+        } else {
+            value.push(ch);
+        }
+    }
+    None
+}
+
+fn parse_legacy_powershell_env_line(line: &str) -> Option<(String, String, bool)> {
+    if let Some(value) = line
+        .strip_prefix("$env:PATH = '")
+        .and_then(|value| value.strip_suffix(";' + $env:PATH"))
+    {
+        return Some((String::new(), parse_powershell_single_quoted(value)?, true));
+    }
+    let assignment = line.strip_prefix("$env:")?;
+    let (key, value) = assignment.split_once(" = '")?;
+    let value = value.strip_suffix('\'')?;
+    Some((
+        key.to_owned(),
+        parse_powershell_single_quoted(value)?,
+        false,
+    ))
+}
+
+fn parse_powershell_single_quoted(raw: &str) -> Option<String> {
+    let mut chars = raw.chars().peekable();
+    let mut value = String::new();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            if chars.next_if_eq(&'\'').is_some() {
+                value.push('\'');
+            } else {
+                return None;
+            }
+        } else {
+            value.push(ch);
+        }
+    }
+    Some(value)
 }
 
 fn quote_shell(shell: ShellArg, value: &str) -> String {
