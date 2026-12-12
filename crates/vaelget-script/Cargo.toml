@@ -14,7 +14,7 @@ serde_json = "1"
 tempfile = "3"
 vaelget-core = { path = "../vaelget-core" }
 vaelget-manifest = { path = "../vaelget-manifest" }
-vaeljs-lite-core = { version = "=0.0.0-alpha.9", default-features = false, features = [
+vaeljs-lite-core = { version = "=0.0.0-alpha.11", default-features = false, features = [
     "virtual-fs",
     "typescript",
     "timers",

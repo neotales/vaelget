@@ -11,8 +11,8 @@ authors.workspace = true
 [dependencies]
 semver = "1"
 serde = { version = "1", features = ["derive"] }
-toml = "0.8"
-ureq = { version = "2.12", default-features = false, features = ["tls"] }
+toml = "0.9"
+ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 vaelget-core = { path = "../vaelget-core" }
 vaelget-manifest = { path = "../vaelget-manifest" }
 vaelget-vpkg = { path = "../vaelget-vpkg" }

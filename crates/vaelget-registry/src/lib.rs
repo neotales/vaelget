@@ -599,10 +599,11 @@ impl RegistryClient {
             }
             Self::Https(base) => {
                 let mut current = format!("{base}/{}", rel.trim_start_matches('/'));
-                let agent = ureq::AgentBuilder::new()
-                    .timeout(Duration::from_secs(30))
-                    .redirects(0)
+                let config = ureq::Agent::config_builder()
+                    .timeout_global(Some(Duration::from_secs(30)))
+                    .max_redirects(0)
                     .build();
+                let agent = ureq::Agent::new_with_config(config);
                 for hop in 0..=5 {
                     if !current.starts_with("https://") {
                         return Err(CoreError::Registry(format!(
@@ -612,15 +613,19 @@ impl RegistryClient {
                     let resp = agent.get(&current).call().map_err(|e| {
                         CoreError::Registry(format!("HTTPS fetch failed for {current}: {e}"))
                     })?;
-                    if (300..400).contains(&resp.status()) {
+                    if resp.status().is_redirection() {
                         if hop == 5 {
                             return Err(CoreError::Registry(
                                 "too many HTTPS redirects from registry".to_owned(),
                             ));
                         }
-                        let loc = resp.header("Location").ok_or_else(|| {
-                            CoreError::Registry("redirect missing Location header".to_owned())
-                        })?;
+                        let loc = resp
+                            .headers()
+                            .get("location")
+                            .and_then(|v| v.to_str().ok())
+                            .ok_or_else(|| {
+                                CoreError::Registry("redirect missing Location header".to_owned())
+                            })?;
                         if !loc.starts_with("https://") {
                             return Err(CoreError::Registry(format!(
                                 "refusing registry redirect away from HTTPS: {loc}"
@@ -630,7 +635,8 @@ impl RegistryClient {
                         continue;
                     }
                     let mut buf = Vec::new();
-                    resp.into_reader()
+                    resp.into_body()
+                        .into_reader()
                         .take(MAX_FETCH_BYTES + 1)
                         .read_to_end(&mut buf)?;
                     if buf.len() as u64 > MAX_FETCH_BYTES {

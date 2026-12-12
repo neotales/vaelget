@@ -9,13 +9,13 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
-rusqlite = { version = "0.32.1", features = ["bundled"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 vaelget-core = { path = "../vaelget-core" }
 
 [dev-dependencies]
-rusqlite = { version = "0.32.1", features = ["bundled"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache"] }
 tempfile = "3"
 
 [lints]

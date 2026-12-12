@@ -1217,16 +1217,18 @@ impl AurRpcTransport for UreqAurTransport {
         if !url.starts_with("https://aur.archlinux.org/") {
             return Err(AdapterError::Http("refusing non-AUR HTTPS URL".to_owned()));
         }
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(20))
-            .redirects(0)
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(20)))
+            .max_redirects(0)
             .build();
+        let agent = ureq::Agent::new_with_config(config);
         let resp = agent
             .get(url)
             .call()
             .map_err(|e| AdapterError::Http(format!("AUR RPC failed: {e}")))?;
         let mut buf = Vec::new();
-        resp.into_reader()
+        resp.into_body()
+            .into_reader()
             .take(MAX_AUR_JSON_BYTES + 1)
             .read_to_end(&mut buf)
             .map_err(|e| AdapterError::Http(format!("AUR RPC read failed: {e}")))?;
