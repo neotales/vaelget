@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use tempfile::tempdir;
 use vaelget_config::{FeatureFlags, PlatformRoots};
 use vaelget_core::{
-    Checksum, CoreError, InstallJournal, InstallScope, Outcome, PackageId, TargetTriple,
-    sha256_hex, validate_filename, validate_relative_path,
+    Checksum, CoreError, InstallJournal, InstallScope, Outcome, PackageId, StoredUninstallScript,
+    TargetTriple, sha256_hex, validate_filename, validate_relative_path,
 };
 use vaelget_manifest::{
     BinEntry, InstallAction, InstallPlan, InstallSpec, ManifestDemands, ManifestFormat,
@@ -28,7 +28,9 @@ use vaelget_script::{
 };
 
 use crate::download::fetch_and_extract_external_with_hosts;
-use crate::{InstallOptions, InstallReport, execute_plan};
+use crate::{
+    InstallOptions, InstallReport, execute_plan, execute_plan_with_commit, now_epoch_string,
+};
 
 /// Source package input accepted by [`prepare_package`], [`plan_package`],
 /// and [`install_package`].
@@ -143,6 +145,9 @@ pub struct CompiledPackage {
     pub source_label: String,
     /// SHA-256 hex digest representing the `.vpkg` archive, downloaded external artifact, or manifest.
     pub manifest_sha256: String,
+    /// Stored uninstall script and its helper modules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uninstall_script: Option<StoredUninstallScript>,
 }
 
 impl CompiledPackage {
@@ -410,6 +415,7 @@ pub fn prepare_binary(
         manifest,
         source_label: format!("bin:{}", bin.path.display()),
         manifest_sha256: bin_sha,
+        uninstall_script: None,
     })
 }
 
@@ -447,15 +453,55 @@ pub fn install_package<J: InstallJournal>(
 ) -> Outcome<(CompiledPackage, InstallReport)> {
     let staging = tempdir()?;
     let compiled = prepare_package(source, staging.path(), options)?;
-    let install_opts = compiled.install_options(force_overwrite, sandboxed);
-    let report = execute_plan(
-        &compiled.plan,
+    let report = execute_compiled_install(
+        &compiled,
         staging.path(),
         roots,
         journal,
-        &install_opts,
+        &compiled.install_options(force_overwrite, sandboxed),
     )?;
     Ok((compiled, report))
+}
+
+/// Executes an already-compiled package and atomically records its install and uninstall data.
+pub fn execute_compiled_install<J: InstallJournal>(
+    compiled: &CompiledPackage,
+    staging_dir: &Path,
+    roots: &PlatformRoots,
+    store: &mut J,
+    opts: &InstallOptions,
+) -> Outcome<InstallReport> {
+    let existing = if opts.force_overwrite {
+        store.get_artifacts(&compiled.plan.package_id, opts.scope)?
+    } else {
+        Vec::new()
+    };
+    execute_plan_with_commit(
+        &compiled.plan,
+        staging_dir,
+        roots,
+        opts,
+        &existing,
+        |artifacts| {
+            let pkg_record = vaelget_core::InstalledPackage {
+                id: compiled.plan.package_id.as_str().to_owned(),
+                scope: opts.scope,
+                version: compiled.plan.version.clone(),
+                kind: opts.package_kind.clone(),
+                source: opts.source_label.clone(),
+                manifest_sha256: opts.manifest_sha256.clone(),
+                installed_at: now_epoch_string(),
+            };
+            store.record_install(&pkg_record, artifacts)?;
+            if let Some(rec) = &compiled.uninstall_script
+                && let Err(err) = store.record_uninstall_script(rec)
+            {
+                store.remove_installed(&compiled.plan.package_id, opts.scope)?;
+                return Err(err);
+            }
+            Ok(())
+        },
+    )
 }
 
 fn enforce_prepare_policy(manifest: &VaelManifest, options: &PrepareOptions) -> Outcome<()> {
@@ -568,6 +614,8 @@ fn compile_unpacked_vpkg(
         &options.accepted_script_modules,
     )?;
 
+    let uninstall_script =
+        capture_uninstall(&unpacked.manifest, options.scope, &unpacked.script_modules)?;
     Ok(CompiledPackage {
         plan: InstallPlan {
             package_id: unpacked.manifest.package.id.clone(),
@@ -580,6 +628,7 @@ fn compile_unpacked_vpkg(
         manifest: unpacked.manifest,
         source_label,
         manifest_sha256: unpacked.archive_sha256,
+        uninstall_script,
     })
 }
 
@@ -655,6 +704,15 @@ fn compile_from_manifest(
         )?),
         None => None,
     };
+    if let Some(rel) = &manifest.install.uninstall_script {
+        load_manifest_script(
+            rel,
+            dirs.scripts_dir,
+            dirs.manifest_base_dir,
+            &mut script_modules,
+        )?;
+    }
+    let uninstall_script = capture_uninstall(&manifest, options.scope, &script_modules)?;
 
     let actions = compile_actions_with_capabilities(
         &manifest,
@@ -678,7 +736,34 @@ fn compile_from_manifest(
         manifest,
         source_label,
         manifest_sha256,
+        uninstall_script,
     })
+}
+
+fn capture_uninstall(
+    manifest: &VaelManifest,
+    scope: InstallScope,
+    modules: &BTreeMap<String, Vec<u8>>,
+) -> Outcome<Option<StoredUninstallScript>> {
+    let Some(rel) = &manifest.install.uninstall_script else {
+        return Ok(None);
+    };
+    validate_relative_path(rel)?;
+    let normalized = rel.strip_prefix("scripts/").unwrap_or(rel);
+    let bytes = modules
+        .get(&format!("scripts/{normalized}"))
+        .ok_or_else(|| CoreError::Installer(format!("uninstall script {rel:?} was not found")))?
+        .clone();
+    Ok(Some(StoredUninstallScript {
+        package_id: manifest.package.id.as_str().to_owned(),
+        scope,
+        script_rel_path: normalized.to_owned(),
+        script_sha256: sha256_hex(&bytes),
+        script_bytes: bytes,
+        helper_files_json: serde_json::to_string(modules)
+            .map_err(|e| CoreError::Installer(e.to_string()))?,
+        manifest_toml: manifest.to_toml_string()?,
+    }))
 }
 
 fn load_manifest_script(
@@ -709,6 +794,7 @@ fn load_manifest_script(
                 )));
             }
             Ok(meta) if meta.is_file() => {
+                crate::safety::verify_no_symlinks_path(None, &candidate)?;
                 let bytes = fs::read(&candidate)?;
                 script_modules
                     .entry(format!("scripts/{norm_rel}"))

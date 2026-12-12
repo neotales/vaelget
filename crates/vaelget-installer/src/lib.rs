@@ -22,8 +22,8 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 use vaelget_config::{FeatureFlags, PlatformRoots};
 use vaelget_core::{
-    Checksum, CoreError, InstallScope, Outcome, PackageId, SafeRoot, SourceRef, TargetOs,
-    validate_env_key, validate_extension, validate_filename, validate_relative_path,
+    Checksum, CoreError, InstallScope, Outcome, PackageId, SafeRoot, SourceRef, TargetArch,
+    TargetOs, validate_env_key, validate_extension, validate_filename, validate_relative_path,
 };
 pub use vaelget_core::{
     InstallJournal, InstalledArtifact, InstalledPackage, InstalledVersion, MemoryJournal,
@@ -36,8 +36,8 @@ use vaelget_manifest::{
 
 pub use crate::pipeline::{
     BinaryInstall, CompiledPackage, PackageSource, PrepareOptions, compile_actions,
-    compile_actions_with_capabilities, inspect_source_manifest, install_binary, install_package,
-    plan_package, prepare_binary, prepare_package,
+    compile_actions_with_capabilities, execute_compiled_install, inspect_source_manifest,
+    install_binary, install_package, plan_package, prepare_binary, prepare_package,
 };
 pub use crate::side_by_side::{
     SideBySideInstallReport, activate_version, activate_version_with_project,
@@ -98,6 +98,39 @@ pub struct InstallOptions {
     pub features: FeatureFlags,
 }
 
+/// Policy and execution context for uninstall scripts.
+#[derive(Clone, Debug)]
+pub struct UninstallOptions {
+    /// Optional roots for applying script actions.
+    pub roots: Option<PlatformRoots>,
+    /// Refuse to execute scripts.
+    pub deny_scripts: bool,
+    /// Approved privileged modules.
+    pub accepted_script_modules: BTreeSet<String>,
+    /// Enabled installer features.
+    pub features: FeatureFlags,
+    /// Whether host integrations are sandboxed.
+    pub sandboxed: bool,
+    /// Execution target operating system.
+    pub target_os: TargetOs,
+    /// Execution target architecture.
+    pub target_arch: TargetArch,
+}
+
+impl Default for UninstallOptions {
+    fn default() -> Self {
+        Self {
+            roots: None,
+            deny_scripts: false,
+            accepted_script_modules: BTreeSet::new(),
+            features: FeatureFlags::default(),
+            sandboxed: false,
+            target_os: TargetOs::current(),
+            target_arch: TargetArch::current(),
+        }
+    }
+}
+
 /// Summary returned after an install transaction commits.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct InstallReport {
@@ -107,6 +140,173 @@ pub struct InstallReport {
     pub version: String,
     /// Recorded artifacts in execution order.
     pub artifacts: Vec<InstalledArtifact>,
+}
+
+/// Result of an in-place upgrade.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct UpgradeReport {
+    /// Package identifier.
+    pub package_id: String,
+    /// Previously installed version.
+    pub previous_version: String,
+    /// Newly installed version.
+    pub new_version: String,
+    /// Number of removed stale artifacts.
+    pub removed_stale_artifacts: usize,
+    /// New install report.
+    pub report: InstallReport,
+}
+
+/// Upgrade an installed package, restoring its files and journal on failure.
+pub fn upgrade_package<J: InstallJournal>(
+    compiled: &CompiledPackage,
+    staging_dir: &Path,
+    roots: &PlatformRoots,
+    store: &mut J,
+    opts: &InstallOptions,
+) -> Outcome<UpgradeReport> {
+    let id = &compiled.plan.package_id;
+    if compiled.plan.scope != opts.scope {
+        return Err(CoreError::Installer(
+            "upgrade scope does not match plan".into(),
+        ));
+    }
+    let old = store
+        .get_installed(id, opts.scope)?
+        .ok_or_else(|| CoreError::Installer(format!("package {id} is not installed")))?;
+    let artifacts = store.get_artifacts(id, opts.scope)?;
+    let script = store.get_uninstall_script(id, opts.scope)?;
+    let deps = store.get_dependencies(id, opts.scope)?;
+    let explicit = store.is_package_explicit(id, opts.scope)?;
+    let mut backups = Vec::new();
+    for art in &artifacts {
+        if art.sha256.is_none() {
+            continue;
+        }
+        let path = PathBuf::from(&art.path);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(CoreError::Installer(format!(
+                    "refusing symlink {}",
+                    path.display()
+                )));
+            }
+            Ok(meta) if meta.is_file() => {
+                verify_no_symlinks_path(None, &path)?;
+                #[cfg(unix)]
+                let executable = {
+                    use std::os::unix::fs::PermissionsExt;
+                    meta.permissions().mode() & 0o111 != 0
+                };
+                #[cfg(not(unix))]
+                let executable = false;
+                backups.push((path.clone(), fs::read(&path)?, executable));
+            }
+            Ok(_) => {
+                return Err(CoreError::Installer(format!(
+                    "not a regular file: {}",
+                    path.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let mut upgrade_opts = opts.clone();
+    upgrade_opts.force_overwrite = true;
+    let mut removed = 0;
+    let result = execute_plan_with_commit(
+        &compiled.plan,
+        staging_dir,
+        roots,
+        &upgrade_opts,
+        &artifacts,
+        |new_artifacts| {
+            let paths: BTreeSet<_> = new_artifacts.iter().map(|a| a.path.as_str()).collect();
+            let mut merged = new_artifacts.to_vec();
+            for art in &artifacts {
+                if art.kind == "dir"
+                    && new_artifacts
+                        .iter()
+                        .any(|a| Path::new(&a.path).starts_with(&art.path))
+                    && !paths.contains(art.path.as_str())
+                {
+                    merged.insert(0, art.clone());
+                }
+            }
+            for (index, art) in merged.iter_mut().enumerate() {
+                art.seq = index as i64 + 1;
+            }
+            let commit = (|| -> Outcome<()> {
+                for art in artifacts.iter().rev() {
+                    if paths.contains(art.path.as_str())
+                        || (art.kind == "dir"
+                            && new_artifacts
+                                .iter()
+                                .any(|a| Path::new(&a.path).starts_with(&art.path)))
+                    {
+                        continue;
+                    }
+                    if revert_artifact(art)? {
+                        removed += 1;
+                    }
+                }
+                let new_pkg = InstalledPackage {
+                    id: id.as_str().to_owned(),
+                    scope: opts.scope,
+                    version: compiled.plan.version.clone(),
+                    kind: opts.package_kind.clone(),
+                    source: opts.source_label.clone(),
+                    manifest_sha256: opts.manifest_sha256.clone(),
+                    installed_at: now_epoch_string(),
+                };
+                store.record_install(&new_pkg, &merged)?;
+                match &compiled.uninstall_script {
+                    Some(rec) => store.record_uninstall_script(rec)?,
+                    None => store.remove_uninstall_script(id, opts.scope)?,
+                }
+                Ok(())
+            })();
+            if let Err(err) = commit {
+                let restore = (|| -> Outcome<()> {
+                    store.record_install(&old, &artifacts)?;
+                    store.record_dependencies(id, opts.scope, &deps)?;
+                    store.set_package_explicit(id, opts.scope, explicit)?;
+                    match &script {
+                        Some(rec) => store.record_uninstall_script(rec)?,
+                        None => store.remove_uninstall_script(id, opts.scope)?,
+                    }
+                    Ok(())
+                })();
+                if let Err(restore_err) = restore {
+                    return Err(CoreError::Installer(format!(
+                        "upgrade failed: {err}; rollback failed: {restore_err}"
+                    )));
+                }
+                return Err(err);
+            }
+            Ok(())
+        },
+    );
+    let result = match result {
+        Ok(report) => report,
+        Err(err) => {
+            for (path, bytes, executable) in &backups {
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                atomic_write_bytes(path, bytes, *executable, true)?;
+            }
+            return Err(err);
+        }
+    };
+    Ok(UpgradeReport {
+        package_id: id.as_str().to_owned(),
+        previous_version: old.version,
+        new_version: compiled.plan.version.clone(),
+        removed_stale_artifacts: removed,
+        report: result,
+    })
 }
 
 /// Integrity verification summary for an installed package.
@@ -1361,11 +1561,104 @@ pub fn uninstall_package<J: InstallJournal>(
     scope: InstallScope,
     store: &mut J,
 ) -> Outcome<usize> {
+    uninstall_package_with_options(id, scope, store, &UninstallOptions::default())
+}
+
+/// Uninstalls a package after validating and executing its stored uninstall script.
+pub fn uninstall_package_with_options<J: InstallJournal>(
+    id: &PackageId,
+    scope: InstallScope,
+    store: &mut J,
+    opts: &UninstallOptions,
+) -> Outcome<usize> {
     if store.get_installed(id, scope)?.is_none() {
         return Err(CoreError::Installer(format!(
             "package {} ({}) is not installed",
             id, scope
         )));
+    }
+    if let Some(rec) = store.get_uninstall_script(id, scope)? {
+        let actual = vaelget_core::sha256_hex(&rec.script_bytes);
+        if actual != rec.script_sha256 {
+            return Err(CoreError::ChecksumMismatch {
+                expected: rec.script_sha256,
+                actual,
+            });
+        }
+        if opts.deny_scripts {
+            return Err(CoreError::Installer(
+                "uninstall script is blocked by policy".into(),
+            ));
+        }
+        let manifest = vaelget_manifest::VaelManifest::parse(
+            &rec.manifest_toml,
+            vaelget_manifest::ManifestFormat::Toml,
+        )?;
+        #[cfg(feature = "script")]
+        {
+            use std::collections::BTreeMap;
+            use vaelget_script::{
+                ScriptCapabilities, ScriptContext, ScriptOptions,
+                run_uninstall_script_with_capabilities,
+            };
+            let modules: BTreeMap<String, Vec<u8>> = serde_json::from_str(&rec.helper_files_json)
+                .map_err(|e| {
+                CoreError::Installer(format!("invalid uninstall script helpers: {e}"))
+            })?;
+            let context = ScriptContext {
+                package_id: id.as_str().to_owned(),
+                version: manifest.package.version.clone(),
+                name: manifest.package.name.clone(),
+                os: opts.target_os.as_str().to_owned(),
+                arch: opts.target_arch.as_str().to_owned(),
+                scope: scope.as_str().to_owned(),
+                staging_files: Vec::new(),
+                vars: BTreeMap::new(),
+            };
+            let output = run_uninstall_script_with_capabilities(
+                &rec.script_rel_path,
+                &rec.script_bytes,
+                &modules,
+                &context,
+                &ScriptOptions::default(),
+                scope,
+                &manifest.demands,
+                &ScriptCapabilities {
+                    accepted_modules: opts.accepted_script_modules.clone(),
+                },
+            )?;
+            if opts.roots.is_some() {
+                for action in output.actions {
+                    match action {
+                        InstallAction::KillProcess {
+                            name,
+                            graceful_timeout_ms,
+                            force,
+                        } if opts.features.kill_processes => {
+                            kill_matching_processes(
+                                &name,
+                                graceful_timeout_ms,
+                                force,
+                                opts.target_os,
+                                opts.sandboxed,
+                            )?;
+                        }
+                        _ => {
+                            return Err(CoreError::Installer(
+                                "unsupported uninstall script action".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "script"))]
+        {
+            let _ = manifest;
+            return Err(CoreError::Installer(
+                "stored uninstall script requires the `script` feature".into(),
+            ));
+        }
     }
     let artifacts = store.get_artifacts(id, scope)?;
     let mut removed = 0usize;
