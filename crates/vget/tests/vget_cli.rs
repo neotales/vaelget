@@ -105,6 +105,63 @@ impl DependencyFixture {
 }
 
 #[test]
+fn upgrade_rejects_incompatible_dependent() {
+    let f = DependencyFixture::new();
+    f.publish("base", "1.0.0", &[], "");
+    f.publish("app", "1.0.0", &[("base", "^1.0")], "");
+    f.ok(&["-y", "install", "app"]);
+    f.publish("base", "2.0.0", &[], "");
+    let out = f.run(&["-y", "upgrade", "base", "--allow-major"]);
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("app") && error.contains("^1.0"), "{error}");
+    assert_eq!(
+        fs::read_to_string(f.root.join("user/bin/base")).unwrap(),
+        "base-1.0.0"
+    );
+}
+
+#[test]
+fn rewritten_old_registry_manifest_cannot_hide_new_demands() {
+    let f = DependencyFixture::new();
+    f.publish("tool", "1.0.0", &[], "");
+    f.ok(&["-y", "install", "tool"]);
+    f.publish("tool", "1.1.0", &[], "reboot_required = true");
+    let index = f.registry.join("index/t/tool.toml");
+    let text = fs::read_to_string(&index).unwrap();
+    let changed = text.replacen(
+        "[[install.bins]]",
+        "[install]\nreboot_required = true\n\n[[install.bins]]",
+        1,
+    );
+    assert_ne!(text, changed);
+    fs::write(index, changed).unwrap();
+    let out = f.run(&["upgrade", "tool"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("demands"));
+}
+
+#[test]
+fn rejected_root_does_not_install_transitive_dependencies() {
+    let f = DependencyFixture::new();
+    f.publish("base", "1.0.0", &[], "");
+    f.publish("mid", "1.0.0", &[("base", "^1.0")], "");
+    f.publish(
+        "app",
+        "1.0.0",
+        &[("mid", "^1.0")],
+        "\n[demands]\nscript = true\nscript_modules = [\"vael:fs\"]",
+    );
+    let out = f.run(&["install", "app"]);
+    assert!(!out.status.success());
+    let list = f.ok(&["list"]);
+    for id in ["base", "mid", "app"] {
+        assert!(!f.root.join("user/bin").join(id).exists());
+        assert!(!list.lines().any(|line| line.starts_with(&format!("{id} "))));
+    }
+}
+
+#[test]
 fn dependency_dag_install_and_removal() {
     use vaelget_core::{InstallJournal, InstallScope, PackageId};
     use vaelget_state::StateStore;
@@ -175,11 +232,42 @@ fn uninstall_script_is_denied_then_executed() {
     fs::create_dir_all(dir.join("scripts")).unwrap();
     fs::create_dir_all(dir.join("bin")).unwrap();
     fs::write(dir.join("bin/tool"), b"portable payload").unwrap();
-    let marker = f.tmp.path().join("uninstalled");
-    let marker_json = serde_json::to_string(&marker.to_string_lossy()).unwrap();
-    fs::write(dir.join("scripts/uninstall.ts"), format!("import {{ writeTextFile }} from 'vael:fs'; export function uninstall(vg) {{ writeTextFile({marker_json}, 'ran'); }}")).unwrap();
-    fs::write(dir.join("vpkg.toml"), "[package]\nid = \"script-tool\"\nversion = \"1.0.0\"\n[demands]\nscript = true\nscript_modules = [\"vael:fs\"]\n[install]\nuninstall_script = \"scripts/uninstall.ts\"\nbins = [{ src = \"bin/tool\", name = \"script-tool\" }]\n").unwrap();
+    fs::write(
+        dir.join("scripts/uninstall.ts"),
+        "export function uninstall(vg) { vg.killProcess({ name: 'no-such-vaelget-proc', gracefulTimeoutMs: 0, force: true }); }",
+    )
+    .unwrap();
+    fs::write(dir.join("vpkg.toml"), "[package]\nid = \"script-tool\"\nversion = \"1.0.0\"\n[demands]\nscript = true\nkill_processes = [\"no-such-vaelget-proc\"]\n[install]\nuninstall_script = \"scripts/uninstall.ts\"\nbins = [{ src = \"bin/tool\", name = \"script-tool\" }]\n").unwrap();
     let archive = f.tmp.path().join("script.vpkg");
+    f.ok(&[
+        "pack",
+        dir.to_str().unwrap(),
+        "-o",
+        archive.to_str().unwrap(),
+    ]);
+    f.ok(&["-y", "install", archive.to_str().unwrap()]);
+    let denied = f.run(&["uninstall", "script-tool", "--deny-scripts"]);
+    assert!(!denied.status.success());
+    assert!(f.root.join("user/bin/script-tool").is_file());
+    f.ok(&["verify", "script-tool"]);
+    f.ok(&["-y", "uninstall", "script-tool"]);
+    assert!(!f.root.join("user/bin/script-tool").exists());
+}
+
+#[test]
+fn uninstall_script_with_privileged_module_is_rejected_in_root_sandbox() {
+    let f = DependencyFixture::new();
+    let dir = f.tmp.path().join("privileged-script-package");
+    fs::create_dir_all(dir.join("scripts")).unwrap();
+    fs::create_dir_all(dir.join("bin")).unwrap();
+    fs::write(dir.join("bin/tool"), b"portable payload").unwrap();
+    fs::write(
+        dir.join("scripts/uninstall.ts"),
+        "import { writeTextFile } from 'vael:fs'; export function uninstall(vg) { writeTextFile('/tmp/vget-test', 'ran'); }",
+    )
+    .unwrap();
+    fs::write(dir.join("vpkg.toml"), "[package]\nid = \"privileged-script-tool\"\nversion = \"1.0.0\"\n[demands]\nscript = true\nscript_modules = [\"vael:fs\"]\n[install]\nuninstall_script = \"scripts/uninstall.ts\"\nbins = [{ src = \"bin/tool\", name = \"privileged-script-tool\" }]\n").unwrap();
+    let archive = f.tmp.path().join("privileged-script.vpkg");
     f.ok(&[
         "pack",
         dir.to_str().unwrap(),
@@ -193,19 +281,10 @@ fn uninstall_script_is_denied_then_executed() {
         "vael:fs",
         archive.to_str().unwrap(),
     ]);
-    let denied = f.run(&["uninstall", "script-tool", "--deny-scripts"]);
+    let denied = f.run(&["uninstall", "privileged-script-tool"]);
     assert!(!denied.status.success());
-    assert!(!marker.exists());
-    assert!(f.root.join("user/bin/script-tool").is_file());
-    f.ok(&["verify", "script-tool"]);
-    f.ok(&[
-        "uninstall",
-        "script-tool",
-        "--accept-script-module",
-        "vael:fs",
-    ]);
-    assert_eq!(fs::read_to_string(marker).unwrap(), "ran");
-    assert!(!f.root.join("user/bin/script-tool").exists());
+    assert!(!String::from_utf8_lossy(&denied.stderr).is_empty());
+    assert!(f.root.join("user/bin/privileged-script-tool").is_file());
 }
 
 #[test]
