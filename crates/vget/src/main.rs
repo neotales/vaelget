@@ -457,6 +457,33 @@ fn main() -> ExitCode {
     }
 }
 
+fn staging_dir(
+    scope: InstallScope,
+    project_root: Option<&Path>,
+    sandbox_root: Option<&Path>,
+    os: TargetOs,
+) -> Outcome<tempfile::TempDir> {
+    if scope != InstallScope::Project {
+        return Ok(tempdir()?);
+    }
+    let roots = PlatformRoots::resolve_with_project(
+        scope,
+        os,
+        &PlatformEnvBases::from_env(),
+        &PackageId::new("vget")?,
+        sandbox_root,
+        project_root,
+    )?;
+    let root = roots
+        .get(SafeRoot::Tmp)
+        .parent()
+        .ok_or_else(|| CoreError::Installer("project temporary root has no parent".to_owned()))?;
+    fs::create_dir_all(root)?;
+    Ok(tempfile::Builder::new()
+        .prefix("staging-")
+        .tempdir_in(root)?)
+}
+
 fn run(cli: Cli) -> Outcome<()> {
     let scope: InstallScope = cli.scope.map(Into::into).unwrap_or_else(|| {
         if cli.project.is_some() {
@@ -806,7 +833,12 @@ fn run(cli: Cli) -> Outcome<()> {
         }
         Commands::Validate { manifest } => handle_validate(manifest, cli.json),
         Commands::Plan { target: tgt } => {
-            let staging = tempdir()?;
+            let staging = staging_dir(
+                scope,
+                project_root.as_deref(),
+                cli.root.as_deref(),
+                target.os,
+            )?;
             let compiled = prepare_target(
                 tgt,
                 scope,
@@ -924,7 +956,12 @@ fn run(cli: Cli) -> Outcome<()> {
                 )?;
             }
 
-            let staging = tempdir()?;
+            let staging = staging_dir(
+                scope,
+                project_root.as_deref(),
+                cli.root.as_deref(),
+                target.os,
+            )?;
             let compiled = prepare_target(
                 tgt,
                 scope,
@@ -1366,6 +1403,29 @@ fn run(cli: Cli) -> Outcome<()> {
                 let mut files = fs::read_dir(env_root)?.collect::<Result<Vec<_>, _>>()?;
                 files.sort_by_key(|entry| entry.path());
                 for file in files {
+                    if file.path().extension().is_some_and(|ext| ext == "json") {
+                        let content = fs::read(file.path())?;
+                        let actions: Vec<serde_json::Value> = serde_json::from_slice(&content)
+                            .map_err(|e| {
+                                CoreError::Installer(format!("invalid managed environment: {e}"))
+                            })?;
+                        for action in actions {
+                            if let Some(path) = action.get("path").and_then(|v| v.as_str()) {
+                                entries.insert(0, PathBuf::from(path));
+                            } else if let (Some(key), Some(value)) = (
+                                action.get("key").and_then(|v| v.as_str()),
+                                action.get("value").and_then(|v| v.as_str()),
+                            ) && !key.is_empty()
+                                && key.bytes().enumerate().all(|(i, b)| {
+                                    b == b'_'
+                                        || b.is_ascii_alphabetic()
+                                        || (i > 0 && b.is_ascii_digit())
+                                })
+                            {
+                                vars.insert(key.to_owned(), value.to_owned());
+                            }
+                        }
+                    }
                     if file.path().extension().is_some_and(|ext| ext == "env") {
                         for line in fs::read_to_string(file.path())?.lines() {
                             if let Some((key, value)) = line.split_once('=')
@@ -1529,7 +1589,7 @@ fn find_binary(
         vec![scope]
     } else {
         let mut scopes = Vec::new();
-        if project.is_some_and(|p| p.join(".vael/vget").is_dir()) {
+        if project.is_some() {
             scopes.push(InstallScope::Project);
         }
         scopes.extend([InstallScope::User, InstallScope::Global]);
