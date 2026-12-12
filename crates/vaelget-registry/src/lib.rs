@@ -157,12 +157,16 @@ pub enum ResolvedArtifact {
 pub struct ResolvedGraphNode {
     /// Registry package identifier.
     pub id: PackageId,
+    /// Concrete artifact identity (which may differ from the requested ID).
+    pub resolved_id: PackageId,
     /// Selected registry version.
     pub version: String,
     /// Target-specific artifact.
     pub artifact: ResolvedArtifact,
     /// Selected package manifest.
     pub manifest: Option<VaelManifest>,
+    /// Concrete manifest when the artifact exposes one.
+    pub concrete_manifest: Option<VaelManifest>,
     /// Dependency declarations active for the target.
     pub dependencies: Vec<DependencySpec>,
     /// Whether this is the requested registry root.
@@ -178,101 +182,195 @@ pub struct DependencyResolution {
     pub install_order: Vec<ResolvedGraphNode>,
 }
 
-type Requirements = BTreeMap<PackageId, Vec<String>>;
+const MAX_SOLVER_STEPS: usize = 10_000;
 
-struct GraphPass<'a> {
-    client: &'a RegistryClient,
-    target: &'a TargetTriple,
-    available: BTreeSet<PackageId>,
-    selected: &'a BTreeMap<PackageId, String>,
-    requirements: Requirements,
-    nodes: BTreeMap<PackageId, ResolvedGraphNode>,
+#[derive(Clone)]
+struct PendingDependency {
+    id: PackageId,
+    requirement: String,
+    optional: bool,
     path: Vec<PackageId>,
-    local_root: Option<PackageId>,
-    cycle: Option<String>,
 }
 
-impl GraphPass<'_> {
-    fn visit(&mut self, id: &PackageId, requirement: Option<&str>, optional: bool) -> Outcome<()> {
-        if optional && self.local_root.as_ref() != Some(id) && !self.available.contains(id) {
-            return Ok(());
+#[derive(Clone, Default)]
+struct SolverState {
+    requirements: BTreeMap<PackageId, Vec<String>>,
+    nodes: BTreeMap<PackageId, ResolvedGraphNode>,
+    pending: Vec<PendingDependency>,
+}
+
+struct GraphSolver<'a> {
+    client: &'a RegistryClient,
+    target: &'a TargetTriple,
+    installed: &'a BTreeMap<PackageId, String>,
+    available: BTreeSet<PackageId>,
+    root: Option<PackageId>,
+    local_root: Option<PackageId>,
+    steps: usize,
+}
+
+impl GraphSolver<'_> {
+    fn solve(&mut self, mut state: SolverState) -> Outcome<SolverState> {
+        self.steps += 1;
+        if self.steps > MAX_SOLVER_STEPS {
+            return Err(CoreError::Registry(
+                "dependency resolution exceeded search limit".to_owned(),
+            ));
         }
-        let req = requirement.unwrap_or("*");
-        let parsed_req = VersionReq::parse(req)
-            .map_err(|e| CoreError::Registry(format!("invalid version req {req:?}: {e}")))?;
-        if self.local_root.as_ref() != Some(id) {
-            self.requirements
-                .entry(id.clone())
-                .or_default()
-                .push(req.to_owned());
+        let Some(item) = state.pending.pop() else {
+            return Ok(state);
+        };
+        if item.optional
+            && self.local_root.as_ref() != Some(&item.id)
+            && !self.available.contains(&item.id)
+        {
+            return self.solve(state);
         }
-        if let Some(pos) = self.path.iter().position(|item| item == id) {
-            let mut cycle: Vec<_> = self.path[pos..].iter().map(ToString::to_string).collect();
-            cycle.push(id.to_string());
-            self.cycle.get_or_insert_with(|| cycle.join(" -> "));
-            return Ok(());
-        }
-        if self.nodes.contains_key(id) {
-            return Ok(());
-        }
-        let index = self.client.show(id)?;
-        if index.id != *id {
-            return Err(CoreError::Registry(format!("index id mismatch for {id}")));
-        }
-        let selected = self
-            .selected
-            .get(id)
-            .and_then(|version| {
-                index
-                    .versions
-                    .iter()
-                    .find(|v| !v.yanked && &v.version == version)
-            })
-            .or_else(|| {
-                index
-                    .versions
-                    .iter()
-                    .filter(|v| !v.yanked)
-                    .filter_map(|v| Version::parse(&v.version).ok().map(|ver| (ver, v)))
-                    .filter(|(version, _)| parsed_req.matches(version))
-                    .max_by(|a, b| a.0.cmp(&b.0))
-                    .map(|(_, v)| v)
-            })
-            .ok_or_else(|| {
-                CoreError::Registry(format!("no non-yanked version for {id} matching {req}"))
-            })?;
-        let manifest = VaelManifest::parse(&selected.manifest_toml, ManifestFormat::Toml)?;
-        if manifest.package.id != *id || manifest.package.version != selected.version {
+        let req = VersionReq::parse(&item.requirement).map_err(|e| {
+            CoreError::Registry(format!("invalid version req {:?}: {e}", item.requirement))
+        })?;
+        if let Some(pos) = item.path.iter().position(|id| id == &item.id) {
+            let mut cycle: Vec<_> = item.path[pos..].iter().map(ToString::to_string).collect();
+            cycle.push(item.id.to_string());
             return Err(CoreError::Registry(format!(
-                "manifest identity mismatch for {id}"
+                "dependency cycle: {}",
+                cycle.join(" -> ")
             )));
         }
-        let artifact =
-            self.client
-                .resolve(id, Some(&format!("={}", selected.version)), self.target)?;
-        let dependencies: Vec<_> = manifest
-            .active_dependencies(self.target)
-            .into_iter()
-            .cloned()
-            .collect();
-        self.path.push(id.clone());
-        for dep in &dependencies {
-            self.visit(&dep.id, dep.version_req.as_deref(), dep.optional)?;
+        let requirements = state.requirements.entry(item.id.clone()).or_default();
+        requirements.push(item.requirement.clone());
+        if let Some(node) = state.nodes.get(&item.id) {
+            if Version::parse(&node.version).is_ok_and(|v| req.matches(&v)) {
+                return self.solve(state);
+            }
+            return Err(CoreError::Registry(format!(
+                "version conflict for {}: {}",
+                item.id,
+                requirements.join(", ")
+            )));
         }
-        self.path.pop();
-        self.nodes.insert(
-            id.clone(),
-            ResolvedGraphNode {
-                id: id.clone(),
-                version: selected.version.clone(),
-                artifact,
-                manifest: Some(manifest),
-                dependencies,
-                is_root: false,
-                already_installed_version: None,
-            },
-        );
-        Ok(())
+        let index = self.client.show(&item.id)?;
+        if index.id != item.id {
+            return Err(CoreError::Registry(format!(
+                "index id mismatch for {}",
+                item.id
+            )));
+        }
+        let mut candidates: Vec<_> = index
+            .versions
+            .iter()
+            .filter(|v| !v.yanked)
+            .filter_map(|v| Version::parse(&v.version).ok().map(|ver| (ver, v)))
+            .filter(|(v, _)| req.matches(v))
+            .collect();
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        if self.root.as_ref() != Some(&item.id)
+            && let Some(installed) = self.installed.get(&item.id)
+            && let Some(pos) = candidates
+                .iter()
+                .position(|(_, entry)| &entry.version == installed)
+        {
+            let candidate = candidates.remove(pos);
+            candidates.insert(0, candidate);
+        }
+        let mut failure = None;
+        for (_, selected) in candidates {
+            let manifest = VaelManifest::parse(&selected.manifest_toml, ManifestFormat::Toml)?;
+            if manifest.package.id != item.id || manifest.package.version != selected.version {
+                return Err(CoreError::Registry(format!(
+                    "manifest identity mismatch for {}",
+                    item.id
+                )));
+            }
+            let artifact = match self.client.resolve(
+                &item.id,
+                Some(&format!("={}", selected.version)),
+                self.target,
+            ) {
+                Ok(artifact) => artifact,
+                Err(error) => {
+                    failure = Some(error);
+                    continue;
+                }
+            };
+            let mut dependencies: Vec<_> = manifest
+                .active_dependencies(self.target)
+                .into_iter()
+                .cloned()
+                .collect();
+            let (resolved_id, concrete_manifest) = match &artifact {
+                ResolvedArtifact::Vpkg {
+                    id,
+                    manifest: concrete,
+                    ..
+                }
+                | ResolvedArtifact::External {
+                    id,
+                    manifest: concrete,
+                    ..
+                } => {
+                    if id != &item.id {
+                        dependencies.extend(
+                            concrete
+                                .active_dependencies(self.target)
+                                .into_iter()
+                                .cloned(),
+                        );
+                    }
+                    (id.clone(), Some(concrete.clone()))
+                }
+                ResolvedArtifact::VpkgUrl { id, .. } | ResolvedArtifact::Ospm { id, .. } => {
+                    (id.clone(), None)
+                }
+            };
+            let mut next = state.clone();
+            let mut path = item.path.clone();
+            path.push(item.id.clone());
+            for dep in dependencies.iter().rev() {
+                next.pending.push(PendingDependency {
+                    id: dep.id.clone(),
+                    requirement: dep.version_req.clone().unwrap_or_else(|| "*".to_owned()),
+                    optional: dep.optional,
+                    path: path.clone(),
+                });
+            }
+            let is_root = self.root.as_ref() == Some(&item.id);
+            let already_installed_version = (!is_root
+                && self.installed.get(&item.id) == Some(&selected.version))
+            .then(|| selected.version.clone());
+            next.nodes.insert(
+                item.id.clone(),
+                ResolvedGraphNode {
+                    id: item.id.clone(),
+                    resolved_id,
+                    version: selected.version.clone(),
+                    artifact,
+                    manifest: Some(manifest),
+                    concrete_manifest,
+                    dependencies,
+                    is_root,
+                    already_installed_version,
+                },
+            );
+            match self.solve(next) {
+                Ok(solution) => return Ok(solution),
+                Err(error) => {
+                    if self.steps > MAX_SOLVER_STEPS {
+                        return Err(error);
+                    }
+                    if failure.is_none() {
+                        failure = Some(error);
+                    }
+                }
+            }
+        }
+        Err(failure.unwrap_or_else(|| {
+            CoreError::Registry(format!(
+                "version conflict for {}: {}",
+                item.id,
+                state.requirements[&item.id].join(", ")
+            ))
+        }))
     }
 }
 
@@ -525,111 +623,57 @@ impl RegistryClient {
         target: &TargetTriple,
         installed: &BTreeMap<PackageId, String>,
     ) -> Outcome<DependencyResolution> {
-        let available: BTreeSet<_> = self
+        let available = self
             .metadata()?
             .packages
             .into_iter()
             .map(|p| p.id)
             .collect();
-        let mut selected = BTreeMap::new();
-        for _ in 0..256 {
-            let mut pass = GraphPass {
-                client: self,
-                target,
-                available: available.clone(),
-                selected: &selected,
-                requirements: BTreeMap::new(),
-                nodes: BTreeMap::new(),
+        let mut state = SolverState::default();
+        if let Some((id, req)) = root {
+            state.pending.push(PendingDependency {
+                id: id.clone(),
+                requirement: req.unwrap_or("*").to_owned(),
+                optional: false,
                 path: Vec::new(),
-                local_root: local.map(|manifest| manifest.package.id.clone()),
-                cycle: None,
-            };
-            if let Some((id, req)) = root {
-                pass.visit(id, req, false)?;
-            }
-            if let Some(manifest) = local {
-                pass.path.push(manifest.package.id.clone());
-                for dep in manifest.active_dependencies(target) {
-                    pass.visit(&dep.id, dep.version_req.as_deref(), dep.optional)?;
-                }
-            }
-            let mut next = BTreeMap::new();
-            let mut conflict = None;
-            for (id, requirements) in &pass.requirements {
-                let parsed: Vec<_> = requirements
-                    .iter()
-                    .map(|r| VersionReq::parse(r).expect("validated requirement"))
-                    .collect();
-                let index = self.show(id)?;
-                let best = index
-                    .versions
-                    .iter()
-                    .filter(|v| !v.yanked)
-                    .filter_map(|v| Version::parse(&v.version).ok().map(|ver| (ver, v)))
-                    .filter(|(ver, _)| parsed.iter().all(|req| req.matches(ver)))
-                    .max_by(|a, b| a.0.cmp(&b.0));
-                if let Some((_, entry)) = best {
-                    next.insert(id.clone(), entry.version.clone());
-                } else {
-                    conflict = Some(format!(
-                        "version conflict for {id}: {}",
-                        requirements.join(", ")
-                    ));
-                    if let Some(node) = pass.nodes.get(id) {
-                        next.insert(id.clone(), node.version.clone());
-                    }
-                }
-            }
-            let stable = pass
-                .nodes
-                .iter()
-                .all(|(id, node)| next.get(id) == Some(&node.version));
-            if stable {
-                if let Some(message) = conflict {
-                    return Err(CoreError::Registry(message));
-                }
-                if let Some(cycle) = pass.cycle {
-                    return Err(CoreError::Registry(format!("dependency cycle: {cycle}")));
-                }
-                let mut ordered = Vec::new();
-                let mut nodes = pass.nodes;
-                while !nodes.is_empty() {
-                    let id = nodes
-                        .iter()
-                        .find(|(_, node)| {
-                            node.dependencies
-                                .iter()
-                                .all(|dep| !nodes.contains_key(&dep.id))
-                        })
-                        .map(|(id, _)| id.clone())
-                        .ok_or_else(|| CoreError::Registry("dependency cycle".to_owned()))?;
-                    let mut node = nodes.remove(&id).expect("selected node exists");
-                    node.is_root = root.is_some_and(|(root_id, _)| root_id == &id);
-                    if !node.is_root {
-                        node.already_installed_version = installed
-                            .get(&id)
-                            .filter(|v| {
-                                Version::parse(v).is_ok_and(|version| {
-                                    pass.requirements[&id].iter().all(|r| {
-                                        VersionReq::parse(r)
-                                            .expect("validated requirement")
-                                            .matches(&version)
-                                    })
-                                })
-                            })
-                            .cloned();
-                    }
-                    ordered.push(node);
-                }
-                return Ok(DependencyResolution {
-                    install_order: ordered,
+            });
+        }
+        if let Some(manifest) = local {
+            for dep in manifest.active_dependencies(target).into_iter().rev() {
+                state.pending.push(PendingDependency {
+                    id: dep.id.clone(),
+                    requirement: dep.version_req.clone().unwrap_or_else(|| "*".to_owned()),
+                    optional: dep.optional,
+                    path: vec![manifest.package.id.clone()],
                 });
             }
-            selected = next;
         }
-        Err(CoreError::Registry(
-            "dependency resolution exceeded iteration limit".to_owned(),
-        ))
+        let mut solver = GraphSolver {
+            client: self,
+            target,
+            installed,
+            available,
+            root: root.map(|(id, _)| id.clone()),
+            local_root: local.map(|m| m.package.id.clone()),
+            steps: 0,
+        };
+        let mut nodes = solver.solve(state)?.nodes;
+        let mut ordered = Vec::new();
+        while !nodes.is_empty() {
+            let id = nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.dependencies
+                        .iter()
+                        .all(|dep| !nodes.contains_key(&dep.id))
+                })
+                .map(|(id, _)| id.clone())
+                .ok_or_else(|| CoreError::Registry("dependency cycle".to_owned()))?;
+            ordered.push(nodes.remove(&id).expect("selected node exists"));
+        }
+        Ok(DependencyResolution {
+            install_order: ordered,
+        })
     }
 
     /// Opens a registry from a local path, `file://...` URI, or `https://...` URL.
