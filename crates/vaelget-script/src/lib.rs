@@ -187,6 +187,78 @@ pub fn run_install_script_with_capabilities(
     demands: &ManifestDemands,
     capabilities: &ScriptCapabilities,
 ) -> Outcome<ScriptOutput> {
+    run_lifecycle_script(
+        script_rel_path,
+        script_source,
+        extra_pkg_files,
+        context,
+        options,
+        scope,
+        demands,
+        capabilities,
+        "install",
+    )
+}
+
+/// Executes an uninstall script with no privileged module grants.
+pub fn run_uninstall_script_with_demands(
+    script_rel_path: &str,
+    script_source: &[u8],
+    extra_pkg_files: &BTreeMap<String, Vec<u8>>,
+    context: &ScriptContext,
+    options: &ScriptOptions,
+    scope: InstallScope,
+    demands: &ManifestDemands,
+) -> Outcome<ScriptOutput> {
+    run_uninstall_script_with_capabilities(
+        script_rel_path,
+        script_source,
+        extra_pkg_files,
+        context,
+        options,
+        scope,
+        demands,
+        &ScriptCapabilities::default(),
+    )
+}
+
+/// Executes an uninstall script with explicitly approved capabilities.
+#[allow(clippy::too_many_arguments)]
+pub fn run_uninstall_script_with_capabilities(
+    script_rel_path: &str,
+    script_source: &[u8],
+    extra_pkg_files: &BTreeMap<String, Vec<u8>>,
+    context: &ScriptContext,
+    options: &ScriptOptions,
+    scope: InstallScope,
+    demands: &ManifestDemands,
+    capabilities: &ScriptCapabilities,
+) -> Outcome<ScriptOutput> {
+    run_lifecycle_script(
+        script_rel_path,
+        script_source,
+        extra_pkg_files,
+        context,
+        options,
+        scope,
+        demands,
+        capabilities,
+        "uninstall",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_lifecycle_script(
+    script_rel_path: &str,
+    script_source: &[u8],
+    extra_pkg_files: &BTreeMap<String, Vec<u8>>,
+    context: &ScriptContext,
+    options: &ScriptOptions,
+    scope: InstallScope,
+    demands: &ManifestDemands,
+    capabilities: &ScriptCapabilities,
+    lifecycle: &str,
+) -> Outcome<ScriptOutput> {
     let normalized_script = normalize_script_path(script_rel_path)?;
     let demanded_privileged: BTreeSet<String> = privileged_script_modules(&demands.script_modules)
         .into_iter()
@@ -261,7 +333,11 @@ pub fn run_install_script_with_capabilities(
             vfs.insert(format!("/pkg/{rel}"), bytes.clone());
         }
         vfs.insert(format!("/pkg/{normalized_script}"), script_source.to_vec());
-        let runner_js = render_runner_js("/vaelget/sdk.js", &format!("/pkg/{normalized_script}"));
+        let runner_js = render_runner_js(
+            "/vaelget/sdk.js",
+            &format!("/pkg/{normalized_script}"),
+            lifecycle,
+        );
         vfs.insert("/vaelget/runner.js".to_owned(), runner_js.into_bytes());
         runtime_opts = runtime_opts.with_virtual_fs(vfs);
         entry_specifier = "/vaelget/runner.js".to_owned();
@@ -315,7 +391,11 @@ pub fn run_install_script_with_capabilities(
         }
         fs::write(script_dst, script_source)?;
 
-        let runner_js = render_runner_js("./sdk.js", &format!("../pkg/{normalized_script}"));
+        let runner_js = render_runner_js(
+            "./sdk.js",
+            &format!("../pkg/{normalized_script}"),
+            lifecycle,
+        );
         let runner_path = internal_dir.join("runner.js");
         fs::write(&runner_path, runner_js.as_bytes())?;
         entry_specifier = runner_path.to_string_lossy().into_owned();
@@ -362,18 +442,19 @@ pub fn run_install_script_with_capabilities(
     })
 }
 
-fn render_runner_js(sdk_specifier: &str, pkg_specifier: &str) -> String {
+fn render_runner_js(sdk_specifier: &str, pkg_specifier: &str, lifecycle: &str) -> String {
     format!(
         r#"import {{ submitActionsJson }} from "vaelget:internal";
 import sdk, {{ __serializeActions }} from "{sdk_specifier}";
 import * as pkgMod from "{pkg_specifier}";
 
-const entry = typeof pkgMod.install === "function"
-  ? pkgMod.install
-  : (typeof pkgMod.default === "function" ? pkgMod.default : null);
+const entry = typeof pkgMod.{lifecycle} === "function"
+  ? pkgMod.{lifecycle}
+  : (typeof pkgMod.default?.{lifecycle} === "function" ? pkgMod.default.{lifecycle}
+  : (typeof pkgMod.default === "function" ? pkgMod.default : null));
 
 if (!entry) {{
-  throw new Error("install script must export an `install(vg)` function or default function");
+  throw new Error("{lifecycle} script must export an `{lifecycle}(vg)` function or default function");
 }}
 
 await entry(sdk);

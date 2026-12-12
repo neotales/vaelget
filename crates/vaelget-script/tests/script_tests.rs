@@ -8,6 +8,7 @@ use vaelget_manifest::{FolderDemand, InstallAction, ManifestDemands};
 use vaelget_script::{
     ScriptCapabilities, ScriptContext, ScriptOptions, run_install_script,
     run_install_script_with_capabilities, run_install_script_with_demands,
+    run_uninstall_script_with_demands,
 };
 
 fn sample_ctx(os: &str) -> ScriptContext {
@@ -23,6 +24,54 @@ fn sample_ctx(os: &str) -> ScriptContext {
         staging_files: vec!["bin/hello".into(), "fonts/Inter.ttf".into()],
         vars,
     }
+}
+
+#[test]
+fn uninstall_lifecycle_enforces_demands_and_module_approval() {
+    let run = |src: &[u8], demands: &ManifestDemands| {
+        run_uninstall_script_with_demands(
+            "scripts/uninstall.js",
+            src,
+            &BTreeMap::new(),
+            &sample_ctx("linux"),
+            &ScriptOptions::default(),
+            InstallScope::User,
+            demands,
+        )
+    };
+    let empty = ManifestDemands::default();
+    let output = run(
+        b"export function uninstall(vg) { vg.mkdir('data', 'cleanup'); }",
+        &empty,
+    )
+    .unwrap();
+    assert_eq!(output.actions.len(), 1);
+    let action =
+        b"export function uninstall(vg) { vg.installDesktopIcon({name:'Hi',exec:'hello'}); }";
+    assert!(run(action, &empty).is_err());
+    assert!(
+        run(
+            action,
+            &ManifestDemands {
+                desktop_shortcuts: true,
+                ..Default::default()
+            }
+        )
+        .is_ok()
+    );
+    assert!(run(b"export function install() {}", &empty).is_err());
+    assert!(
+        run(
+            b"export default { uninstall(vg) { vg.mkdir('data','x'); } }",
+            &empty
+        )
+        .is_ok()
+    );
+    let privileged = ManifestDemands {
+        script_modules: vec!["vael:exec".into()],
+        ..Default::default()
+    };
+    assert!(run(b"export function uninstall() {}", &privileged).is_err());
 }
 
 #[test]

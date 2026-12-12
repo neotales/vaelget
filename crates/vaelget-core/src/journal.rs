@@ -9,6 +9,40 @@ use serde::{Deserialize, Serialize};
 
 use crate::{CoreError, InstallScope, Outcome, PackageId};
 
+/// A dependency edge recorded for an installed package.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InstalledDependency {
+    /// Owning package identifier.
+    pub package_id: String,
+    /// Installation scope.
+    pub scope: InstallScope,
+    /// Dependency identifier.
+    pub dep_id: String,
+    /// Optional version constraint.
+    pub version_req: Option<String>,
+    /// Whether the dependency is optional.
+    pub optional: bool,
+}
+
+/// Persisted uninstall script and its original execution context.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StoredUninstallScript {
+    /// Owning package identifier.
+    pub package_id: String,
+    /// Installation scope.
+    pub scope: InstallScope,
+    /// Relative script path.
+    pub script_rel_path: String,
+    /// SHA-256 digest of the script.
+    pub script_sha256: String,
+    /// Script contents.
+    pub script_bytes: Vec<u8>,
+    /// Serialized helper files.
+    pub helper_files_json: String,
+    /// Original manifest.
+    pub manifest_toml: String,
+}
+
 /// An installed Vaelget package record.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct InstalledPackage {
@@ -73,6 +107,63 @@ pub struct InstalledArtifact {
 /// and roll back or uninstall both singleton and side-by-side package installs
 /// without binding to SQLite.
 pub trait InstallJournal {
+    /// Lists installed singleton packages.
+    fn list_installed_packages(
+        &self,
+        _scope: Option<InstallScope>,
+    ) -> Outcome<Vec<InstalledPackage>> {
+        Ok(Vec::new())
+    }
+    /// Replaces dependency edges for a package.
+    fn record_dependencies(
+        &mut self,
+        _package_id: &PackageId,
+        _scope: InstallScope,
+        _deps: &[InstalledDependency],
+    ) -> Outcome<()> {
+        Ok(())
+    }
+    /// Lists dependency edges for a package.
+    fn get_dependencies(
+        &self,
+        _package_id: &PackageId,
+        _scope: InstallScope,
+    ) -> Outcome<Vec<InstalledDependency>> {
+        Ok(Vec::new())
+    }
+    /// Lists packages directly depending on a package.
+    fn get_dependents(&self, _dep_id: &PackageId, _scope: InstallScope) -> Outcome<Vec<PackageId>> {
+        Ok(Vec::new())
+    }
+    /// Sets whether a package was explicitly installed.
+    fn set_package_explicit(
+        &mut self,
+        _id: &PackageId,
+        _scope: InstallScope,
+        _explicit: bool,
+    ) -> Outcome<()> {
+        Ok(())
+    }
+    /// Defaults old packages to explicitly installed.
+    fn is_package_explicit(&self, _id: &PackageId, _scope: InstallScope) -> Outcome<bool> {
+        Ok(true)
+    }
+    /// Stores an uninstall script.
+    fn record_uninstall_script(&mut self, _record: &StoredUninstallScript) -> Outcome<()> {
+        Ok(())
+    }
+    /// Retrieves an uninstall script.
+    fn get_uninstall_script(
+        &self,
+        _id: &PackageId,
+        _scope: InstallScope,
+    ) -> Outcome<Option<StoredUninstallScript>> {
+        Ok(None)
+    }
+    /// Removes an uninstall script.
+    fn remove_uninstall_script(&mut self, _id: &PackageId, _scope: InstallScope) -> Outcome<()> {
+        Ok(())
+    }
     /// Returns the installed package record for `(id, scope)` if present.
     fn get_installed(
         &self,
@@ -144,6 +235,12 @@ pub struct MemoryJournal {
     entries: BTreeMap<(PackageId, InstallScope), (InstalledPackage, Vec<InstalledArtifact>)>,
     versions:
         BTreeMap<(PackageId, String, InstallScope), (InstalledVersion, Vec<InstalledArtifact>)>,
+    #[serde(default)]
+    dependencies: BTreeMap<(PackageId, InstallScope), Vec<InstalledDependency>>,
+    #[serde(default)]
+    explicit: BTreeMap<(PackageId, InstallScope), bool>,
+    #[serde(default)]
+    uninstall_scripts: BTreeMap<(PackageId, InstallScope), StoredUninstallScript>,
 }
 
 impl MemoryJournal {
@@ -163,6 +260,83 @@ impl MemoryJournal {
 }
 
 impl InstallJournal for MemoryJournal {
+    fn list_installed_packages(
+        &self,
+        scope: Option<InstallScope>,
+    ) -> Outcome<Vec<InstalledPackage>> {
+        Ok(self.list_installed(scope))
+    }
+    fn record_dependencies(
+        &mut self,
+        id: &PackageId,
+        scope: InstallScope,
+        deps: &[InstalledDependency],
+    ) -> Outcome<()> {
+        let mut sorted = BTreeMap::new();
+        for dep in deps {
+            if dep.package_id != id.as_str() || dep.scope != scope {
+                return Err(CoreError::InvalidIdentity("dependency owner mismatch"));
+            }
+            let dep_id = PackageId::new(&dep.dep_id)?;
+            if sorted.insert(dep_id, dep.clone()).is_some() {
+                return Err(CoreError::InvalidIdentity("duplicate dependency"));
+            }
+        }
+        self.dependencies
+            .insert((id.clone(), scope), sorted.into_values().collect());
+        Ok(())
+    }
+    fn get_dependencies(
+        &self,
+        id: &PackageId,
+        scope: InstallScope,
+    ) -> Outcome<Vec<InstalledDependency>> {
+        Ok(self
+            .dependencies
+            .get(&(id.clone(), scope))
+            .cloned()
+            .unwrap_or_default())
+    }
+    fn get_dependents(&self, dep_id: &PackageId, scope: InstallScope) -> Outcome<Vec<PackageId>> {
+        Ok(self
+            .dependencies
+            .iter()
+            .filter(|((_, sc), deps)| {
+                *sc == scope && deps.iter().any(|d| d.dep_id == dep_id.as_str())
+            })
+            .map(|((id, _), _)| id.clone())
+            .collect())
+    }
+    fn set_package_explicit(
+        &mut self,
+        id: &PackageId,
+        scope: InstallScope,
+        explicit: bool,
+    ) -> Outcome<()> {
+        self.explicit.insert((id.clone(), scope), explicit);
+        Ok(())
+    }
+    fn is_package_explicit(&self, id: &PackageId, scope: InstallScope) -> Outcome<bool> {
+        Ok(*self.explicit.get(&(id.clone(), scope)).unwrap_or(&true))
+    }
+    fn record_uninstall_script(&mut self, record: &StoredUninstallScript) -> Outcome<()> {
+        self.uninstall_scripts.insert(
+            (PackageId::new(&record.package_id)?, record.scope),
+            record.clone(),
+        );
+        Ok(())
+    }
+    fn get_uninstall_script(
+        &self,
+        id: &PackageId,
+        scope: InstallScope,
+    ) -> Outcome<Option<StoredUninstallScript>> {
+        Ok(self.uninstall_scripts.get(&(id.clone(), scope)).cloned())
+    }
+    fn remove_uninstall_script(&mut self, id: &PackageId, scope: InstallScope) -> Outcome<()> {
+        self.uninstall_scripts.remove(&(id.clone(), scope));
+        Ok(())
+    }
     fn get_installed(
         &self,
         id: &PackageId,
@@ -203,6 +377,9 @@ impl InstallJournal for MemoryJournal {
 
     fn remove_installed(&mut self, id: &PackageId, scope: InstallScope) -> Outcome<()> {
         self.entries.remove(&(id.clone(), scope));
+        self.dependencies.remove(&(id.clone(), scope));
+        self.explicit.remove(&(id.clone(), scope));
+        self.uninstall_scripts.remove(&(id.clone(), scope));
         Ok(())
     }
 

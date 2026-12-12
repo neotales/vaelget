@@ -3,6 +3,66 @@
 use std::collections::BTreeMap;
 
 use vaelget_core::{InstallScope, SafeRoot, TargetArch, TargetOs, TargetTriple};
+
+#[test]
+fn demand_diff_detects_additions_and_risk_escalation() {
+    use vaelget_manifest::{DemandCategory, DemandItem, DemandRisk, DemandsReport, diff_demands};
+    let item = DemandItem {
+        category: DemandCategory::Service,
+        risk: DemandRisk::Low,
+        summary: "service".into(),
+        detail: "details".into(),
+        declared: true,
+    };
+    let previous = DemandsReport {
+        package_id: vaelget_core::PackageId::new("test").unwrap(),
+        version: "1.0.0".into(),
+        scope: InstallScope::User,
+        target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
+        items: vec![item.clone()],
+        highest_risk: DemandRisk::Low,
+    };
+    assert!(!diff_demands(&previous, &previous).requires_reapproval());
+    let mut current = previous.clone();
+    current.items[0].risk = DemandRisk::High;
+    current.items.push(DemandItem {
+        category: DemandCategory::Reboot,
+        summary: "reboot".into(),
+        ..item
+    });
+    let diff = diff_demands(&previous, &current);
+    assert_eq!(diff.escalated.len(), 1);
+    assert_eq!(diff.added.len(), 1);
+    assert!(diff.requires_reapproval());
+}
+
+#[test]
+fn manifest_demand_addition_requires_reapproval() {
+    let base = "[package]\nid = 'test'\nversion = '1.0.0'\n";
+    let old = VaelManifest::parse(base, ManifestFormat::Toml).unwrap();
+    let new = VaelManifest::parse(
+        &format!("{base}\n[demands]\nservices = true\n"),
+        ManifestFormat::Toml,
+    )
+    .unwrap();
+    let target = TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap();
+    let previous = old.demands_report(InstallScope::User, &target);
+    assert!(
+        !vaelget_manifest::diff_demands(
+            &previous,
+            &old.demands_report(InstallScope::User, &target)
+        )
+        .requires_reapproval()
+    );
+    let diff =
+        vaelget_manifest::diff_demands(&previous, &new.demands_report(InstallScope::User, &target));
+    assert!(
+        diff.added
+            .iter()
+            .any(|item| item.category == vaelget_manifest::DemandCategory::Service)
+    );
+    assert!(diff.requires_reapproval());
+}
 use vaelget_manifest::{
     CompletionShell, DemandCategory, DemandRisk, InstallAction, ManifestDemands, ManifestFormat,
     PackageKind, RegistryHive, RegistryValueData, VaelManifest, compile_declarative_actions,

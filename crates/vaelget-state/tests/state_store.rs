@@ -2,7 +2,128 @@
 
 use tempfile::tempdir;
 use vaelget_core::{InstallJournal, InstallScope, PackageId, PackageIdentity, ProviderId};
-use vaelget_state::{InstalledArtifact, InstalledPackage, InstalledVersion, Source, StateStore};
+use vaelget_state::{
+    InstalledArtifact, InstalledDependency, InstalledPackage, InstalledVersion, Source, StateStore,
+    StoredUninstallScript,
+};
+
+#[test]
+fn v4_migrations_and_future_schema() {
+    let dir = tempdir().unwrap();
+    for version in [2, 3, 4, 5] {
+        let db = dir.path().join(format!("{version}.sqlite"));
+        drop(StateStore::open(&db).unwrap());
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        if version < 4 {
+            conn.execute_batch("DROP INDEX idx_package_dependencies_dep; DROP TABLE package_dependencies; DROP TABLE package_install_flags; DROP TABLE package_uninstall_scripts; DELETE FROM schema_migrations;").unwrap();
+            if version == 2 {
+                conn.execute_batch("DROP INDEX idx_versioned_artifacts_pkg; DROP TABLE versioned_artifacts; DROP TABLE installed_versions;").unwrap();
+            }
+            conn.execute("INSERT INTO schema_migrations VALUES(?1)", [version])
+                .unwrap();
+        } else if version == 5 {
+            conn.execute("INSERT INTO schema_migrations VALUES(5)", [])
+                .unwrap();
+        }
+        drop(conn);
+        if version == 5 {
+            assert!(
+                StateStore::open(&db)
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("STATE_SCHEMA_FUTURE")
+            );
+        } else {
+            drop(StateStore::open(&db).unwrap());
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            assert_eq!(
+                conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                4
+            );
+            drop(conn);
+            drop(StateStore::open(&db).unwrap());
+        }
+    }
+}
+
+#[test]
+fn dependency_orphans_and_uninstall_script_cleanup() {
+    let dir = tempdir().unwrap();
+    let mut store = StateStore::open(dir.path().join("state.sqlite")).unwrap();
+    let scope = InstallScope::User;
+    let ids: Vec<_> = ["a", "b", "c"]
+        .into_iter()
+        .map(|s| PackageId::new(s).unwrap())
+        .collect();
+    for id in &ids {
+        store
+            .record_install(
+                &InstalledPackage {
+                    id: id.to_string(),
+                    scope,
+                    version: "1".into(),
+                    kind: "package".into(),
+                    source: "local".into(),
+                    manifest_sha256: "hash".into(),
+                    installed_at: "1".into(),
+                },
+                &[],
+            )
+            .unwrap();
+    }
+    for index in 0..2 {
+        store
+            .record_dependencies(
+                &ids[index],
+                scope,
+                &[InstalledDependency {
+                    package_id: ids[index].to_string(),
+                    scope,
+                    dep_id: ids[index + 1].to_string(),
+                    version_req: Some("^1".into()),
+                    optional: false,
+                }],
+            )
+            .unwrap();
+        store
+            .set_package_explicit(&ids[index + 1], scope, false)
+            .unwrap();
+    }
+    assert_eq!(
+        store.get_dependents(&ids[1], scope).unwrap(),
+        vec![ids[0].clone()]
+    );
+    assert!(store.find_orphaned_packages(scope).unwrap().is_empty());
+    let script = StoredUninstallScript {
+        package_id: "a".into(),
+        scope,
+        script_rel_path: "scripts/uninstall.js".into(),
+        script_sha256: "hash".into(),
+        script_bytes: vec![0, 255],
+        helper_files_json: "{}".into(),
+        manifest_toml: "manifest".into(),
+    };
+    store.record_uninstall_script(&script).unwrap();
+    assert_eq!(
+        store.get_uninstall_script(&ids[0], scope).unwrap(),
+        Some(script)
+    );
+    store.remove_installed(&ids[0], scope).unwrap();
+    assert!(
+        store
+            .get_uninstall_script(&ids[0], scope)
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.get_dependencies(&ids[0], scope).unwrap().is_empty());
+    assert_eq!(
+        store.find_orphaned_packages(scope).unwrap(),
+        vec![ids[1].clone(), ids[2].clone()]
+    );
+}
 
 #[test]
 fn project_scope_standard_and_side_by_side_records_roundtrip() {
@@ -161,7 +282,7 @@ fn installed_package_journal_and_cleanup() {
 }
 
 #[test]
-fn migrates_v1_database_to_v2_without_losing_data() {
+fn migrates_v1_database_to_v4_without_losing_data() {
     let dir = tempdir().unwrap();
     let db = dir.path().join("legacy-v1.sqlite");
 
@@ -189,9 +310,61 @@ fn migrates_v1_database_to_v2_without_losing_data() {
     assert_eq!(pins[0].name, "git");
     drop(store);
 
-    // Reopening migrated v3 database succeeds cleanly.
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    assert_eq!(
+        connection
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        4
+    );
+    drop(connection);
+    // Reopening migrated v4 database succeeds cleanly.
     let reopened = StateStore::open(&db).unwrap();
     assert_eq!(reopened.pins().unwrap().len(), 1);
+}
+
+#[test]
+fn removal_rolls_back_all_metadata_on_failure() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("state.sqlite");
+    let mut store = StateStore::open(&db).unwrap();
+    let scope = InstallScope::User;
+    let id = PackageId::new("a").unwrap();
+    store
+        .record_install(
+            &InstalledPackage {
+                id: "a".into(),
+                scope,
+                version: "1".into(),
+                kind: "package".into(),
+                source: "local".into(),
+                manifest_sha256: "hash".into(),
+                installed_at: "1".into(),
+            },
+            &[],
+        )
+        .unwrap();
+    store
+        .record_dependencies(
+            &id,
+            scope,
+            &[InstalledDependency {
+                package_id: "a".into(),
+                scope,
+                dep_id: "b".into(),
+                version_req: None,
+                optional: false,
+            }],
+        )
+        .unwrap();
+    store.set_package_explicit(&id, scope, false).unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("CREATE TRIGGER deny_removal BEFORE DELETE ON installed_packages BEGIN SELECT RAISE(ABORT, 'denied'); END;").unwrap();
+    assert!(store.remove_installed(&id, scope).is_err());
+    assert_eq!(store.get_dependencies(&id, scope).unwrap().len(), 1);
+    assert!(!store.is_package_explicit(&id, scope).unwrap());
+    assert!(store.get_installed(&id, scope).unwrap().is_some());
 }
 
 #[test]
