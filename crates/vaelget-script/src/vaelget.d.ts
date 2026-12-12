@@ -414,6 +414,48 @@ export interface ConfigEvalContext {
   dirFiles: string[];
 }
 
+export type InstallScope = "project" | "user" | "machine" | "global" | "system" | "host";
+export type EnsureState = "present" | "absent" | "latest";
+export type RebootPolicy = "defer" | "prompt" | "auto" | "never";
+export type RebootBehavior = "none" | "if_required" | "required";
+export type DesiredPackageSource =
+  | { type: "vpkg"; package?: string; path?: string; registry?: string }
+  | { type: "ospm"; provider: string; package: string };
+export interface DesiredPackageSpec {
+  id: string;
+  source?: DesiredPackageSource;
+  scope?: InstallScope;
+  version?: string;
+  ensure?: EnsureState;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+  dependsOn?: string[];
+  depends_on?: string[];
+  reboot?: RebootBehavior;
+  rebootReason?: string;
+  reboot_reason?: string;
+  acceptDemands?: string[];
+  accept_demands?: string[];
+  sideBySide?: boolean;
+  side_by_side?: boolean;
+}
+export interface MachineProfileConfig {
+  schemaVersion?: 1;
+  schema_version?: 1;
+  machine: { id: string; name?: string; version?: string; description?: string };
+  defaults?: {
+    scope?: InstallScope;
+    rebootPolicy?: RebootPolicy;
+    reboot_policy?: RebootPolicy;
+    allowMajorUpgrades?: boolean;
+    allow_major_upgrades?: boolean;
+  };
+  registries?: Array<{ name: string; location: string }>;
+  packages?: DesiredPackageSpec[];
+}
+export type MachineConfigFactory<T extends MachineProfileConfig = MachineProfileConfig> =
+  (ctx: ConfigEvalContext) => T | Promise<T>;
+
 export type ConfigFactory<T extends VaelManifestConfig = VaelManifestConfig> = (
   ctx: ConfigEvalContext,
 ) => T | Promise<T>;
@@ -580,6 +622,10 @@ export interface VaelInstallSdk {
 }
 
 declare module "vaelget:config" {
+  export const ENSURE: { readonly PRESENT: "present"; readonly ABSENT: "absent"; readonly LATEST: "latest" };
+  export const REBOOT_POLICY: { readonly DEFER: "defer"; readonly PROMPT: "prompt"; readonly AUTO: "auto"; readonly NEVER: "never" };
+  export const REBOOT: { readonly NONE: "none"; readonly IF_REQUIRED: "if_required"; readonly REQUIRED: "required" };
+  export function defineMachineConfig<T extends MachineProfileConfig>(profile: T | MachineConfigFactory<T>): T | MachineConfigFactory<T>;
   export const OS: {
     readonly LINUX: "linux";
     readonly MACOS: "macos";
@@ -615,6 +661,10 @@ declare module "vaelget:config" {
   ): Out[];
   const _default: {
     defineConfig: typeof defineConfig;
+    defineMachineConfig: typeof defineMachineConfig;
+    ENSURE: typeof ENSURE;
+    REBOOT_POLICY: typeof REBOOT_POLICY;
+    REBOOT: typeof REBOOT;
     defineBundle: typeof defineBundle;
     defineTargetMatrix: typeof defineTargetMatrix;
     matrix: typeof matrix;
@@ -631,6 +681,7 @@ declare module "vaelget:vpkg" {
 }
 
 declare global {
+  function defineMachineConfig<T extends MachineProfileConfig>(profile: T | MachineConfigFactory<T>): T | MachineConfigFactory<T>;
   function defineConfig<T extends VaelManifestConfig>(
     config: T | ConfigFactory<T>,
   ): T | ConfigFactory<T>;

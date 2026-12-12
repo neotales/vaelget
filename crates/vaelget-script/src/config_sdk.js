@@ -28,6 +28,10 @@ export const KIND = freeze({
   EXTERNAL: "external",
 });
 
+export const ENSURE = freeze({ PRESENT: "present", ABSENT: "absent", LATEST: "latest" });
+export const REBOOT_POLICY = freeze({ DEFER: "defer", PROMPT: "prompt", AUTO: "auto", NEVER: "never" });
+export const REBOOT = freeze({ NONE: "none", IF_REQUIRED: "if_required", REQUIRED: "required" });
+
 export function defineConfig(config) {
   if (
     config === null ||
@@ -43,6 +47,18 @@ export function defineConfig(config) {
 
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !isArray(value);
+}
+
+export function defineMachineConfig(profileOrFactory) {
+  if (typeof profileOrFactory === "function") {
+    return async function (ctx) {
+      const profile = await profileOrFactory(ctx);
+      if (!isPlainObject(profile)) throw new TypeError("defineMachineConfig factory must return an object");
+      return { ...profile, __vaelgetKind: "machine_profile" };
+    };
+  }
+  if (!isPlainObject(profileOrFactory)) throw new TypeError("defineMachineConfig expects an object or factory");
+  return { ...profileOrFactory, __vaelgetKind: "machine_profile" };
 }
 
 export function defineBundle(bundleOrFactory) {
@@ -278,6 +294,10 @@ export function matrix(axes, mapFn) {
 
 export default freeze({
   defineConfig,
+  defineMachineConfig,
+  ENSURE,
+  REBOOT_POLICY,
+  REBOOT,
   defineBundle,
   defineTargetMatrix,
   matrix,
