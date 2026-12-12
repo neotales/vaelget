@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cargo_args=()
+if [[ "${CARGO_NET_OFFLINE:-false}" == "true" ]]; then
+  cargo_args+=(--offline)
+fi
+
+run_gate() {
+  printf '\n==> %s\n' "$*"
+  cargo "${cargo_args[@]}" "$@"
+}
+
+run_gate fmt --all -- --check
+run_gate clippy --workspace --all-targets -- -D warnings
+run_gate clippy -p vaelget-installer --no-default-features --features vpkg --all-targets -- -D warnings
+run_gate test -p vaelget-installer --no-default-features --features vpkg
+run_gate test --workspace

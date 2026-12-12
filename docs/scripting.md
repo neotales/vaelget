@@ -1,6 +1,6 @@
 # Constrained `vaeljs-lite` Scripting
 
-Vaelget embeds `vaeljs-lite-core` (QuickJS) instead of allowing arbitrary `bash` or `pwsh` installer scripts.
+Vaelget embeds `vaeljs-lite-core` 0.0.0-alpha.11 (QuickJS) instead of allowing arbitrary `bash` or `pwsh` installer scripts.
 
 ## Security Boundary
 
@@ -37,3 +37,11 @@ Install scripts export `install(vg)` (sync or `async` Promise-chain) and emit de
 - `vg.setRegistryValue({ hive, subkey, name, value, overwrite? })`
 
 Every emitted action is validated against `[demands]` and `InstallScope` by `vaelget-manifest::validate_action_with_demands` before `vaelget-installer` touches disk.
+
+## Privileged script modules and lifecycle
+
+Privileged `vael:*` `script_modules` are demand-gated. The default is a `VirtualFs`; host modules must be explicitly accepted with `--accept-script-module MODULE` (or approved by policy). Modules requiring host access are denied inside the `--root` sandbox. An optional `uninstall(vg)` lifecycle script is persisted and its complete bundle SHA-256 is verified at uninstall time.
+
+## Config authoring
+
+Package config scripts may use `defineConfig`, `defineBundle`, and `defineTargetMatrix`; machine profiles use `defineMachineConfig`. TypeScript declaration output is available through `vget types`, while `vget render` evaluates `vpkg.ts`/`vpkg.vts` into TOML, YAML, or JSON. `vget init --format ts|vts` scaffolds the package config and types.
