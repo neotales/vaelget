@@ -129,6 +129,10 @@ const OWNERS_FILE: &str = ".vaelget-owners.json";
 
 struct SlotLockGuard {
     _file: File,
+    #[cfg(unix)]
+    _parent: std::os::fd::OwnedFd,
+    slot_name: std::ffi::OsString,
+    slot_dir: PathBuf,
 }
 
 impl SlotLockGuard {
@@ -143,7 +147,11 @@ impl SlotLockGuard {
         lock_name.push(name);
         lock_name.push(".vaelget.lock");
         #[cfg(unix)]
-        let file = safety::open_lock_file_nofollow(parent, &lock_name)?;
+        let parent_fd =
+            safety::open_directory_nofollow(&safety::normalize_unix_system_root(parent), true)?
+                .ok_or_else(|| CoreError::Installer("missing lock directory".into()))?;
+        #[cfg(unix)]
+        let file = safety::open_lock_file_at(&parent_fd, &lock_name)?;
         #[cfg(not(unix))]
         let file = {
             verify_no_symlink_ancestors(parent)?;
@@ -174,7 +182,112 @@ impl SlotLockGuard {
             ));
         }
         file.lock()?;
-        Ok(Self { _file: file })
+        Ok(Self {
+            _file: file,
+            #[cfg(unix)]
+            _parent: parent_fd,
+            slot_name: name.to_owned(),
+            slot_dir: slot.to_path_buf(),
+        })
+    }
+
+    #[cfg(unix)]
+    fn read_owners(&self) -> Outcome<BTreeSet<String>> {
+        use rustix::fs::{Mode, OFlags, openat};
+        let dir = match self.open_slot_dir(false) {
+            Ok(dir) => dir,
+            Err(CoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BTreeSet::new());
+            }
+            Err(error) => return Err(error),
+        };
+        let file = match openat(
+            &dir,
+            OWNERS_FILE,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => File::from(fd),
+            Err(rustix::io::Errno::NOENT) => return Ok(BTreeSet::new()),
+            Err(error) => return Err(std::io::Error::from(error).into()),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(CoreError::Installer(
+                "shared slot owners file is not regular".into(),
+            ));
+        }
+        let mut bytes = Vec::new();
+        let mut file = file;
+        file.read_to_end(&mut bytes)?;
+        serde_json::from_slice::<SlotOwners>(&bytes)
+            .map(|record| record.owners)
+            .map_err(|error| CoreError::Installer(format!("invalid shared slot owners: {error}")))
+    }
+
+    #[cfg(unix)]
+    fn write_owners(&self, owners: &BTreeSet<String>) -> Outcome<()> {
+        use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
+        use std::io::Write;
+        let dir = self.open_slot_dir(true)?;
+        let bytes = serde_json::to_vec(&SlotOwners {
+            owners: owners.clone(),
+        })
+        .map_err(|error| CoreError::Installer(error.to_string()))?;
+        let temp_name = format!(".vaelget-owners-{}.tmp", std::process::id());
+        let fd = openat(
+            &dir,
+            temp_name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::from_raw_mode(0o600),
+        )
+        .map_err(std::io::Error::from)?;
+        let mut file = File::from(fd);
+        if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+            let _ = unlinkat(&dir, temp_name.as_str(), AtFlags::empty());
+            return Err(error.into());
+        }
+        if let Err(error) = renameat(&dir, temp_name.as_str(), &dir, OWNERS_FILE) {
+            let _ = unlinkat(&dir, temp_name.as_str(), AtFlags::empty());
+            return Err(std::io::Error::from(error).into());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn remove_owners(&self) -> Outcome<()> {
+        use rustix::fs::{AtFlags, unlinkat};
+        let dir = self.open_slot_dir(false)?;
+        match unlinkat(&dir, OWNERS_FILE, AtFlags::empty()) {
+            Ok(()) => Ok(()),
+            Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(error) => Err(std::io::Error::from(error).into()),
+        }
+    }
+
+    #[cfg(unix)]
+    fn open_slot_dir(&self, create: bool) -> Outcome<std::os::fd::OwnedFd> {
+        use rustix::fs::{Mode, OFlags, mkdirat, openat};
+        let open = || {
+            openat(
+                &self._parent,
+                &self.slot_name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        };
+        match open() {
+            Ok(dir) => Ok(dir),
+            Err(rustix::io::Errno::NOENT) if create => {
+                match mkdirat(&self._parent, &self.slot_name, Mode::from_raw_mode(0o755)) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(error) => return Err(std::io::Error::from(error).into()),
+                }
+                open()
+                    .map_err(std::io::Error::from)
+                    .map_err(CoreError::from)
+            }
+            Err(error) => Err(std::io::Error::from(error).into()),
+        }
     }
 }
 
@@ -217,19 +330,27 @@ fn slot_owners_path(slot_dir: &Path) -> PathBuf {
     slot_dir.join(OWNERS_FILE)
 }
 
-fn read_slot_owners(slot_dir: &Path) -> Outcome<BTreeSet<String>> {
-    let path = slot_owners_path(slot_dir);
-    match open_regular_nofollow(Some(slot_dir), &path)? {
-        Some(mut file) => {
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            serde_json::from_slice::<SlotOwners>(&bytes)
-                .map(|record| record.owners)
-                .map_err(|error| {
-                    CoreError::Installer(format!("invalid shared slot owners: {error}"))
-                })
+fn read_slot_owners(slot_dir: &Path, lock: &SlotLockGuard) -> Outcome<BTreeSet<String>> {
+    #[cfg(unix)]
+    {
+        let _ = slot_dir;
+        lock.read_owners()
+    }
+    #[cfg(not(unix))]
+    {
+        let path = slot_owners_path(slot_dir);
+        match open_regular_nofollow(Some(slot_dir), &path)? {
+            Some(mut file) => {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                serde_json::from_slice::<SlotOwners>(&bytes)
+                    .map(|record| record.owners)
+                    .map_err(|error| {
+                        CoreError::Installer(format!("invalid shared slot owners: {error}"))
+                    })
+            }
+            None => Ok(BTreeSet::new()),
         }
-        None => Ok(BTreeSet::new()),
     }
 }
 
@@ -239,24 +360,37 @@ fn read_slot_owners(slot_dir: &Path) -> Outcome<BTreeSet<String>> {
 /// The owner must be the same stable identifier used for later deregistration.
 /// A caller coordinating a larger transaction must not acquire this lock separately.
 pub fn register_slot_owner(slot_dir: &Path, owner: &str) -> Outcome<bool> {
-    let _lock = SlotLockGuard::acquire(slot_dir)?;
-    register_slot_owner_locked(slot_dir, owner)
+    let lock = SlotLockGuard::acquire(slot_dir)?;
+    register_slot_owner_locked(slot_dir, owner, &lock)
 }
 
-pub(crate) fn register_slot_owner_locked(slot_dir: &Path, owner: &str) -> Outcome<bool> {
+pub(crate) fn register_slot_owner_locked(
+    slot_dir: &Path,
+    owner: &str,
+    lock: &SlotLockGuard,
+) -> Outcome<bool> {
     if let Some(parent) = slot_dir.parent() {
         verify_no_symlinks_path(None, parent)?;
     }
+    #[cfg(not(unix))]
     fs::create_dir_all(slot_dir)?;
     if let Some(parent) = slot_dir.parent() {
         verify_no_symlinks_path(Some(parent), slot_dir)?;
     }
+    #[cfg(unix)]
+    let mut owners = lock.read_owners()?;
+    #[cfg(not(unix))]
     let mut owners = read_slot_owners(slot_dir)?;
     let inserted = owners.insert(owner.to_owned());
     if inserted {
-        let bytes = serde_json::to_vec(&SlotOwners { owners })
-            .map_err(|error| CoreError::Installer(error.to_string()))?;
-        atomic_write_bytes(&slot_owners_path(slot_dir), &bytes, false, true)?;
+        #[cfg(unix)]
+        lock.write_owners(&owners)?;
+        #[cfg(not(unix))]
+        {
+            let bytes = serde_json::to_vec(&SlotOwners { owners })
+                .map_err(|error| CoreError::Installer(error.to_string()))?;
+            atomic_write_bytes(&slot_owners_path(slot_dir), &bytes, false, true)?;
+        }
     }
     Ok(inserted)
 }
@@ -269,11 +403,15 @@ pub(crate) fn register_slot_owner_locked(slot_dir: &Path, owner: &str) -> Outcom
 /// use [`uninstall_package_with_options`], [`uninstall_version_with_project`], or
 /// [`upgrade_package_with_metadata`] for lock-held cleanup.
 pub fn deregister_slot_owner(slot_dir: &Path, owner: &str) -> Outcome<bool> {
-    let _lock = SlotLockGuard::acquire(slot_dir)?;
-    deregister_slot_owner_locked(slot_dir, owner)
+    let lock = SlotLockGuard::acquire(slot_dir)?;
+    deregister_slot_owner_locked(slot_dir, owner, &lock)
 }
 
-pub(crate) fn deregister_slot_owner_locked(slot_dir: &Path, owner: &str) -> Outcome<bool> {
+pub(crate) fn deregister_slot_owner_locked(
+    slot_dir: &Path,
+    owner: &str,
+    lock: &SlotLockGuard,
+) -> Outcome<bool> {
     let path = slot_owners_path(slot_dir);
     verify_no_symlinks_path(Some(slot_dir), &path)?;
     match fs::symlink_metadata(&path) {
@@ -286,15 +424,26 @@ pub(crate) fn deregister_slot_owner_locked(slot_dir: &Path, owner: &str) -> Outc
         }
         Ok(_) => {}
     }
+    #[cfg(unix)]
+    let mut owners = lock.read_owners()?;
+    #[cfg(not(unix))]
     let mut owners = read_slot_owners(slot_dir)?;
     owners.remove(owner);
     if owners.is_empty() {
+        #[cfg(unix)]
+        lock.remove_owners()?;
+        #[cfg(not(unix))]
         fs::remove_file(&path)?;
         Ok(true)
     } else {
-        let bytes = serde_json::to_vec(&SlotOwners { owners })
-            .map_err(|error| CoreError::Installer(error.to_string()))?;
-        atomic_write_bytes(&path, &bytes, false, true)?;
+        #[cfg(unix)]
+        lock.write_owners(&owners)?;
+        #[cfg(not(unix))]
+        {
+            let bytes = serde_json::to_vec(&SlotOwners { owners })
+                .map_err(|error| CoreError::Installer(error.to_string()))?;
+            atomic_write_bytes(&path, &bytes, false, true)?;
+        }
         Ok(false)
     }
 }
@@ -590,9 +739,15 @@ pub fn upgrade_package_with_metadata<J: InstallJournal>(
         .map(|slot| SlotLockGuard::acquire(slot))
         .collect::<Outcome<_>>()?;
     let preserve_old_slot = match old_slot.as_ref() {
-        Some(slot) if opts.shared_slot_dir.as_ref() != Some(slot) => read_slot_owners(slot)?
-            .iter()
-            .any(|owner| Some(owner.as_str()) != opts.shared_slot_owner.as_deref()),
+        Some(slot) if opts.shared_slot_dir.as_ref() != Some(slot) => read_slot_owners(
+            slot,
+            _locks
+                .iter()
+                .find(|lock| lock.slot_dir == *slot)
+                .ok_or_else(|| CoreError::Installer("missing shared slot lock".into()))?,
+        )?
+        .iter()
+        .any(|owner| Some(owner.as_str()) != opts.shared_slot_owner.as_deref()),
         _ => false,
     };
     let manifest_toml = compiled.manifest.to_toml_string()?;
@@ -637,12 +792,17 @@ pub fn upgrade_package_with_metadata<J: InstallJournal>(
     upgrade_opts.force_overwrite = true;
     let mut removed = 0;
     let mut integrations = Vec::new();
+    let new_lock = opts
+        .shared_slot_dir
+        .as_ref()
+        .and_then(|slot| _locks.iter().find(|lock| lock.slot_dir == *slot));
     let result = execute_plan_with_commit_locked(
         &compiled.plan,
         staging_dir,
         roots,
         &upgrade_opts,
         &artifacts,
+        new_lock,
         |new_artifacts| {
             let paths: BTreeSet<_> = new_artifacts
                 .iter()
@@ -735,7 +895,11 @@ pub fn upgrade_package_with_metadata<J: InstallJournal>(
     if let (Some(old_slot), Some(owner)) = (old_slot, opts.shared_slot_owner.as_deref())
         && opts.shared_slot_dir.as_ref() != Some(&old_slot)
     {
-        let _ = deregister_slot_owner_locked(&old_slot, owner)?;
+        let lock = _locks
+            .iter()
+            .find(|lock| lock.slot_dir == old_slot)
+            .ok_or_else(|| CoreError::Installer("missing shared slot lock".into()))?;
+        let _ = deregister_slot_owner_locked(&old_slot, owner, lock)?;
     }
     for art in &integrations {
         if revert_artifact(art).map_err(|e| {
@@ -916,7 +1080,15 @@ where
         .as_deref()
         .map(SlotLockGuard::acquire)
         .transpose()?;
-    execute_plan_with_commit_locked(plan, staging_dir, roots, opts, existing_artifacts, commit)
+    execute_plan_with_commit_locked(
+        plan,
+        staging_dir,
+        roots,
+        opts,
+        existing_artifacts,
+        _lock.as_ref(),
+        commit,
+    )
 }
 
 fn execute_plan_with_commit_locked<F>(
@@ -925,6 +1097,7 @@ fn execute_plan_with_commit_locked<F>(
     roots: &PlatformRoots,
     opts: &InstallOptions,
     existing_artifacts: &[InstalledArtifact],
+    lock: Option<&SlotLockGuard>,
     commit: F,
 ) -> Outcome<InstallReport>
 where
@@ -994,6 +1167,7 @@ where
         &effective_roots,
         opts,
         &mut journal,
+        lock,
     );
     if let Err(err) = result {
         journal.rollback();
@@ -1001,7 +1175,11 @@ where
     }
 
     let newly_registered = match (&opts.shared_slot_dir, &opts.shared_slot_owner) {
-        (Some(slot_dir), Some(owner)) => match register_slot_owner_locked(slot_dir, owner) {
+        (Some(slot_dir), Some(owner)) => match register_slot_owner_locked(
+            slot_dir,
+            owner,
+            lock.ok_or_else(|| CoreError::Installer("missing shared slot lock".into()))?,
+        ) {
             Ok(added) => added,
             Err(err) => {
                 journal.rollback();
@@ -1014,7 +1192,7 @@ where
         if newly_registered
             && let (Some(slot_dir), Some(owner)) = (&opts.shared_slot_dir, &opts.shared_slot_owner)
         {
-            let _ = deregister_slot_owner_locked(slot_dir, owner);
+            let _ = deregister_slot_owner_locked(slot_dir, owner, lock.unwrap());
         }
         journal.rollback();
         return Err(err);
@@ -1034,12 +1212,20 @@ fn apply_actions(
     roots: &PlatformRoots,
     opts: &InstallOptions,
     journal: &mut PendingJournal,
+    lock: Option<&SlotLockGuard>,
 ) -> Outcome<()> {
     let mut extract_budget = ExtractionBudget::default();
     let mut env_lines: Vec<String> = Vec::new();
     let mut env_metadata = Vec::new();
     let protected_slot = match (&opts.shared_slot_dir, &opts.shared_slot_owner) {
-        (Some(slot), Some(owner)) if read_slot_owners(slot)?.iter().any(|other| other != owner) => {
+        (Some(slot), Some(owner))
+            if read_slot_owners(
+                slot,
+                lock.ok_or_else(|| CoreError::Installer("missing shared slot lock".into()))?,
+            )?
+            .iter()
+            .any(|other| other != owner) =>
+        {
             Some(slot.as_path())
         }
         _ => None,
@@ -2373,12 +2559,14 @@ pub fn uninstall_package_with_options<J: InstallJournal>(
     } else {
         None
     };
-    let _lock = slot_dir
+    let lock = slot_dir
         .as_deref()
         .map(SlotLockGuard::acquire)
         .transpose()?;
     let last_owner = match (&slot_dir, opts.shared_slot_owner.as_deref()) {
-        (Some(slot), Some(owner)) => deregister_slot_owner_locked(slot, owner)?,
+        (Some(slot), Some(owner)) => {
+            deregister_slot_owner_locked(slot, owner, lock.as_ref().expect("slot lock"))?
+        }
         _ => true,
     };
     let mut removed = 0usize;
@@ -2414,11 +2602,13 @@ pub fn uninstall_package_with_options<J: InstallJournal>(
     })();
     if let Err(error) = result {
         if let (Some(slot), Some(owner)) = (&slot_dir, opts.shared_slot_owner.as_deref())
-            && let Err(comp_err) = register_slot_owner_locked(slot, owner)
+            && let Err(comp_err) =
+                register_slot_owner_locked(slot, owner, lock.as_ref().expect("slot lock"))
         {
-            return Err(CoreError::Installer(format!(
-                "{error} (failed to restore shared slot owner: {comp_err})"
-            )));
+            return Err(CoreError::CompensationFailed {
+                source: Box::new(error),
+                compensation: Box::new(comp_err),
+            });
         }
         return Err(error);
     }
@@ -2456,6 +2646,31 @@ pub(crate) fn remove_empty_directory_tree(path: &Path, depth: usize) -> Outcome<
             Ok(())
         }
         Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod slot_lock_anchor_tests {
+    use super::{SlotLockGuard, register_slot_owner_locked};
+    use std::fs;
+
+    #[test]
+    fn owner_registration_stays_in_the_locked_parent_after_path_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("parent");
+        fs::create_dir(&parent).unwrap();
+        let slot = parent.join("slot");
+        fs::create_dir(&slot).unwrap();
+
+        let lock = SlotLockGuard::acquire(&slot).unwrap();
+        let moved_parent = temp.path().join("moved-parent");
+        fs::rename(&parent, &moved_parent).unwrap();
+        fs::create_dir(&parent).unwrap();
+        fs::create_dir(parent.join("slot")).unwrap();
+
+        assert!(register_slot_owner_locked(&slot, "anchored-owner", &lock).unwrap());
+        assert!(moved_parent.join("slot").join(super::OWNERS_FILE).is_file());
+        assert!(!parent.join("slot").join(super::OWNERS_FILE).exists());
     }
 }
 

@@ -11,7 +11,7 @@ use vaelget_core::{CoreError, Outcome, SourceRef, sha256_hex, validate_relative_
 
 /// Normalize only macOS's root-volume system aliases, including missing descendants.
 #[cfg(unix)]
-fn normalize_unix_system_root(path: &Path) -> PathBuf {
+pub(crate) fn normalize_unix_system_root(path: &Path) -> PathBuf {
     #[cfg(target_os = "macos")]
     for (alias, actual) in [
         ("/var", "/private/var"),
@@ -27,7 +27,10 @@ fn normalize_unix_system_root(path: &Path) -> PathBuf {
 
 /// Walk from the filesystem root (or cwd) with pinned directory descriptors.
 #[cfg(unix)]
-fn open_directory_nofollow(path: &Path, create: bool) -> Outcome<Option<std::os::fd::OwnedFd>> {
+pub(crate) fn open_directory_nofollow(
+    path: &Path,
+    create: bool,
+) -> Outcome<Option<std::os::fd::OwnedFd>> {
     use rustix::fs::{CWD, Mode, OFlags, mkdirat, openat};
     use rustix::io::Errno;
 
@@ -69,7 +72,11 @@ fn open_directory_nofollow(path: &Path, create: bool) -> Outcome<Option<std::os:
 
 /// Ensures the parent exists and opens the lock through pinned directory descriptors.
 #[cfg(unix)]
-pub(crate) fn open_lock_file_nofollow(parent: &Path, name: &std::ffi::OsStr) -> Outcome<File> {
+#[cfg(test)]
+pub(crate) fn open_lock_file_nofollow(
+    parent: &Path,
+    name: &std::ffi::OsStr,
+) -> Outcome<(File, std::os::fd::OwnedFd)> {
     use rustix::fs::{Mode, OFlags, openat};
 
     if !matches!(
@@ -82,6 +89,27 @@ pub(crate) fn open_lock_file_nofollow(parent: &Path, name: &std::ffi::OsStr) -> 
         .ok_or_else(|| CoreError::Installer("missing lock directory".into()))?;
     let file = openat(
         &dir,
+        name,
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(std::io::Error::from)?;
+    let file = File::from(file);
+    if !file.metadata()?.is_file() {
+        return Err(CoreError::Installer("refusing non-regular file".into()));
+    }
+    Ok((file, dir))
+}
+
+#[cfg(unix)]
+pub(crate) fn open_lock_file_at(
+    dir: &std::os::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+) -> Outcome<File> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    let file = openat(
+        dir,
         name,
         OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::from_raw_mode(0o600),
