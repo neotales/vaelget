@@ -25,11 +25,27 @@ use vaelget_installer::{
     DscPlannedStep, DscRebootBoundary, DscRunStatus, DscStepAction, DscStepExecutor, DscStepResult,
     DscStepStatus, RebootDriver, execute_machine_profile, plan_machine_profile,
 };
+use vaelget_installer::{deregister_slot_owner, register_slot_owner};
 use vaelget_manifest::{
     ArchiveFormat, CompletionShell, ExternalSource, FolderDemand, InstallAction, InstallPlan,
     ManifestDemands, PermissionPreset, RegistryHive, RegistryValueData, ServiceSpec,
     ServiceTrigger,
 };
+
+#[test]
+fn shared_slot_owner_registration_is_idempotent_and_reference_counted() {
+    let temp = tempdir().unwrap();
+    let slot = temp.path().join("slot");
+
+    assert!(register_slot_owner(&slot, "project:a").unwrap());
+    assert!(!register_slot_owner(&slot, "project:a").unwrap());
+    assert!(register_slot_owner(&slot, "project:b").unwrap());
+    assert!(!deregister_slot_owner(&slot, "project:a").unwrap());
+    assert!(slot.join(".vaelget-owners.json").exists());
+    assert!(deregister_slot_owner(&slot, "project:b").unwrap());
+    assert!(!slot.join(".vaelget-owners.json").exists());
+    assert!(deregister_slot_owner(&slot, "missing").unwrap());
+}
 use vaelget_manifest::{
     DesiredPackageSource, DesiredPackageSpec, EnsureState, MachineDefaults, MachineMetadata,
     MachineProfile, RebootBehavior, RebootPolicy,
@@ -1065,7 +1081,10 @@ fn project_scope_install_side_by_side_and_strip_dir_from_path() {
     fs::create_dir_all(&project).unwrap();
     let source = tmp.path().join("hello");
     fs::write(&source, b"hello").unwrap();
-    let bases = PlatformEnvBases::default();
+    let bases = PlatformEnvBases {
+        home: Some(tmp.path().join("home")),
+        ..Default::default()
+    };
     let id = PackageId::new("hello").unwrap();
     let roots = PlatformRoots::resolve_with_project(
         InstallScope::Project,
@@ -1122,7 +1141,14 @@ fn project_scope_install_side_by_side_and_strip_dir_from_path() {
     )
     .unwrap();
     let shim = shims.join(if cfg!(windows) { "hello.cmd" } else { "hello" });
-    assert!(shim.exists());
+    assert!(!shim.exists());
+    assert!(!tmp.path().join("project/hello").exists());
+    assert!(!tmp.path().join("home/.local/bin/hello").exists());
+    assert!(
+        !tmp.path()
+            .join("home/.local/share/vael/shims/hello")
+            .exists()
+    );
     let unrelated = tmp.path().join("other");
     let path = std::env::join_paths([&unrelated, &shims]).unwrap();
     let stripped = strip_dir_from_path(&path.to_string_lossy(), &shims);
@@ -1142,6 +1168,235 @@ fn project_scope_install_side_by_side_and_strip_dir_from_path() {
     )
     .unwrap();
     assert!(!shim.exists());
+}
+
+#[test]
+fn project_owners_reuse_shared_slot_and_last_uninstall_removes_it() {
+    use vaelget_installer::{
+        install_binary_side_by_side_with_project, uninstall_version_with_project,
+    };
+
+    let temp = tempdir().unwrap();
+    let bases = PlatformEnvBases {
+        home: Some(temp.path().join("home")),
+        ..Default::default()
+    };
+    let project_a = temp.path().join("project-a");
+    let project_b = temp.path().join("project-b");
+    let project_c = temp.path().join("project-c");
+    for project in [&project_a, &project_b, &project_c] {
+        fs::create_dir_all(project).unwrap();
+    }
+    let source = temp.path().join("shared-bin");
+    fs::write(&source, b"shared executable").unwrap();
+    let id = PackageId::new("shared-tool").unwrap();
+    let opts = PrepareOptions {
+        scope: InstallScope::Project,
+        ..Default::default()
+    };
+    let spec = BinaryInstall {
+        path: &source,
+        id: id.clone(),
+        version: "1.0.0",
+        bin_name: Some("shared-tool"),
+    };
+    let mut journal_a = MemoryJournal::default();
+    let mut journal_b = MemoryJournal::default();
+    install_binary_side_by_side_with_project(
+        &spec,
+        &bases,
+        None,
+        Some(&project_a),
+        &mut journal_a,
+        &opts,
+        false,
+        false,
+    )
+    .unwrap();
+    install_binary_side_by_side_with_project(
+        &spec,
+        &bases,
+        None,
+        Some(&project_b),
+        &mut journal_b,
+        &opts,
+        false,
+        false,
+    )
+    .unwrap();
+
+    let slot = PlatformRoots::version_dir_with_project(
+        InstallScope::Project,
+        TargetOs::current(),
+        &bases,
+        &id,
+        "1.0.0",
+        None,
+        Some(&project_a),
+    )
+    .unwrap();
+    let binary = slot.join("bin/shared-tool");
+    assert_eq!(fs::read(&binary).unwrap(), b"shared executable");
+    fs::write(&binary, b"tampered").unwrap();
+    let mut journal_c = MemoryJournal::default();
+    assert!(
+        install_binary_side_by_side_with_project(
+            &spec,
+            &bases,
+            None,
+            Some(&project_c),
+            &mut journal_c,
+            &opts,
+            false,
+            false,
+        )
+        .is_err()
+    );
+    fs::write(&binary, b"shared executable").unwrap();
+
+    assert_eq!(
+        uninstall_version_with_project(
+            &id,
+            "1.0.0",
+            InstallScope::Project,
+            TargetOs::current(),
+            &bases,
+            None,
+            Some(&project_a),
+            &mut journal_a,
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(fs::read(&binary).unwrap(), b"shared executable");
+    uninstall_version_with_project(
+        &id,
+        "1.0.0",
+        InstallScope::Project,
+        TargetOs::current(),
+        &bases,
+        None,
+        Some(&project_b),
+        &mut journal_b,
+    )
+    .unwrap();
+    assert!(
+        !slot.exists(),
+        "slot remained: {:?}",
+        fs::read_dir(&slot)
+            .map(|entries| entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name())
+                .collect::<Vec<_>>())
+            .ok()
+    );
+}
+
+#[test]
+fn project_version_move_preserves_old_slot_while_another_owner_remains() {
+    use vaelget_installer::{
+        install_binary_side_by_side_with_project, uninstall_version_with_project,
+    };
+
+    let temp = tempdir().unwrap();
+    let bases = PlatformEnvBases {
+        home: Some(temp.path().join("home")),
+        ..Default::default()
+    };
+    let project_a = temp.path().join("project-a");
+    let project_b = temp.path().join("project-b");
+    fs::create_dir_all(&project_a).unwrap();
+    fs::create_dir_all(&project_b).unwrap();
+    let source = temp.path().join("tool");
+    fs::write(&source, b"tool binary").unwrap();
+    let id = PackageId::new("move-tool").unwrap();
+    let opts = PrepareOptions {
+        scope: InstallScope::Project,
+        ..Default::default()
+    };
+    let mut journal_a = MemoryJournal::default();
+    let mut journal_b = MemoryJournal::default();
+    let version_1 = BinaryInstall {
+        path: &source,
+        id: id.clone(),
+        version: "1.0.0",
+        bin_name: Some("move-tool"),
+    };
+    let version_2 = BinaryInstall {
+        path: &source,
+        id: id.clone(),
+        version: "2.0.0",
+        bin_name: Some("move-tool"),
+    };
+    install_binary_side_by_side_with_project(
+        &version_1,
+        &bases,
+        None,
+        Some(&project_a),
+        &mut journal_a,
+        &opts,
+        false,
+        false,
+    )
+    .unwrap();
+    install_binary_side_by_side_with_project(
+        &version_1,
+        &bases,
+        None,
+        Some(&project_b),
+        &mut journal_b,
+        &opts,
+        false,
+        false,
+    )
+    .unwrap();
+    install_binary_side_by_side_with_project(
+        &version_2,
+        &bases,
+        None,
+        Some(&project_a),
+        &mut journal_a,
+        &opts,
+        false,
+        false,
+    )
+    .unwrap();
+
+    let old_slot = PlatformRoots::version_dir_with_project(
+        InstallScope::Project,
+        TargetOs::current(),
+        &bases,
+        &id,
+        "1.0.0",
+        None,
+        Some(&project_a),
+    )
+    .unwrap();
+    let old_binary = old_slot.join("bin/move-tool");
+    uninstall_version_with_project(
+        &id,
+        "1.0.0",
+        InstallScope::Project,
+        TargetOs::current(),
+        &bases,
+        None,
+        Some(&project_a),
+        &mut journal_a,
+    )
+    .unwrap();
+    assert!(old_binary.is_file());
+    uninstall_version_with_project(
+        &id,
+        "1.0.0",
+        InstallScope::Project,
+        TargetOs::current(),
+        &bases,
+        None,
+        Some(&project_b),
+        &mut journal_b,
+    )
+    .unwrap();
+    assert!(!old_slot.exists());
 }
 
 #[test]
@@ -1242,6 +1497,9 @@ fn installs_verifies_and_cleanly_uninstalls_all_artifact_types() {
             sandboxed: true,
             demands: all_demands,
             features: FeatureFlags::default(),
+            allow_identical_existing: false,
+            shared_slot_dir: None,
+            shared_slot_owner: None,
         },
     )
     .unwrap();
@@ -1425,6 +1683,9 @@ fn nested_archive_tmp_chaining_permissions_services_and_registry_reverse_cleanly
             sandboxed: true,
             demands: demands.clone(),
             features: FeatureFlags::default(),
+            allow_identical_existing: false,
+            shared_slot_dir: None,
+            shared_slot_owner: None,
         },
     )
     .unwrap();
@@ -1546,6 +1807,9 @@ fn nested_archive_tmp_chaining_permissions_services_and_registry_reverse_cleanly
             sandboxed: true,
             demands,
             features: FeatureFlags::default(),
+            allow_identical_existing: false,
+            shared_slot_dir: None,
+            shared_slot_owner: None,
         },
     )
     .unwrap();
@@ -1643,6 +1907,9 @@ fn rollback_restores_overwritten_files_instead_of_deleting_them() {
                 sandboxed: true,
                 demands: ManifestDemands::default(),
                 features: FeatureFlags::default(),
+                allow_identical_existing: false,
+                shared_slot_dir: None,
+                shared_slot_owner: None,
             },
         )
         .is_err()
@@ -1955,12 +2222,12 @@ fn side_by_side_multi_version_installs_switch_shims_and_uninstall_cleanly() {
     assert!(r2.version.active);
     assert!(
         sandbox
-            .join("user/installs/mytool/1.0.0/bin/mytool")
+            .join("vael/installs/vpkg/mytool/1.0.0/bin/mytool")
             .is_file()
     );
     assert!(
         sandbox
-            .join("user/installs/mytool/2.0.0/bin/mytool")
+            .join("vael/installs/vpkg/mytool/2.0.0/bin/mytool")
             .is_file()
     );
     assert!(
@@ -2002,7 +2269,7 @@ fn side_by_side_multi_version_installs_switch_shims_and_uninstall_cleanly() {
     .unwrap();
     assert!(
         !sandbox
-            .join("user/installs/mytool/1.0.0/bin/mytool")
+            .join("vael/installs/vpkg/mytool/1.0.0/bin/mytool")
             .exists()
     );
     assert!(
@@ -2144,6 +2411,9 @@ fn installs_completions_man_env_extended_schedulers_and_machine_scope() {
                 sandboxed: true,
                 demands: demands.clone(),
                 features: FeatureFlags::default(),
+                allow_identical_existing: false,
+                shared_slot_dir: None,
+                shared_slot_owner: None,
             },
         )
         .is_err()
@@ -2173,6 +2443,9 @@ fn installs_completions_man_env_extended_schedulers_and_machine_scope() {
             sandboxed: true,
             demands: demands.clone(),
             features: FeatureFlags::default(),
+            allow_identical_existing: false,
+            shared_slot_dir: None,
+            shared_slot_owner: None,
         },
     )
     .unwrap();
@@ -2374,6 +2647,9 @@ fn desktop_shortcut_executable_scheduled_task_mime_handler_and_process_kill() {
             sandboxed: true,
             demands: demands.clone(),
             features: FeatureFlags::default(),
+            allow_identical_existing: false,
+            shared_slot_dir: None,
+            shared_slot_owner: None,
         },
     )
     .unwrap();

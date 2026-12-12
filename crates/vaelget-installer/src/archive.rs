@@ -14,6 +14,7 @@ use xz2::read::XzDecoder;
 use zip::ZipArchive;
 
 use crate::safety::{OverwrittenFileBackup, atomic_write_bytes, resolve_contained_file};
+use crate::write_install_bytes;
 
 /// Maximum single extracted file size (256 MiB).
 pub const MAX_EXTRACTED_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -49,6 +50,8 @@ pub struct ExtractedFileRecord {
     pub sha256: String,
     /// Optional backup if an existing file was overwritten.
     pub backup: Option<OverwrittenFileBackup>,
+    /// Whether identical pre-existing bytes were reused instead of written.
+    pub shared: bool,
 }
 
 /// Sink abstraction so extraction works identically for staging/tmp AND journaled persistent roots.
@@ -82,6 +85,8 @@ pub struct PersistentRootSink<'a> {
     pub dest_prefix: &'a Path,
     /// Allow overwriting pre-existing files.
     pub overwrite: bool,
+    /// Reuse identical pre-existing regular files without taking ownership.
+    pub allow_identical: bool,
     /// Newly created directories (forwarded to `PendingJournal`).
     pub created_dirs: &'a mut Vec<PathBuf>,
     /// Extracted file records (forwarded to `PendingJournal`).
@@ -96,11 +101,19 @@ impl ExtractionSink for PersistentRootSink<'_> {
             self.dest_prefix.join(rel_path)
         };
         let abs = resolve_contained_file(self.root, &combined, self.created_dirs)?;
-        let (sha256, backup) = atomic_write_bytes(&abs, bytes, executable, self.overwrite)?;
+        let (sha256, backup, shared) = write_install_bytes(
+            &abs,
+            self.root,
+            bytes,
+            executable,
+            self.overwrite,
+            self.allow_identical,
+        )?;
         self.extracted_files.push(ExtractedFileRecord {
             abs_path: abs,
             sha256,
             backup,
+            shared,
         });
         Ok(())
     }

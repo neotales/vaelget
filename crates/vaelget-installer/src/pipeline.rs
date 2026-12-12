@@ -178,6 +178,9 @@ impl CompiledPackage {
             sandboxed,
             demands: self.plan.demands.clone(),
             features,
+            allow_identical_existing: false,
+            shared_slot_dir: None,
+            shared_slot_owner: None,
         }
     }
 }
