@@ -25,6 +25,8 @@ Downloads existing upstream software (`raw`, `tar`, `tar.gz`, `tar.zst`, `tar.xz
 
 ## `[demands]` Capability Gate
 
+Dependencies are declared as `[[dependencies]]` with package IDs and optional SemVer constraints; registry installs resolve the transitive dependency DAG. An upgrade recalculates the demands report and requires approval when `DemandsDiff` detects new capabilities. Project-scoped state and files are confined to the project Vaelget directory (`<project>/.vael/vget/`).
+
 Privileged operations must be declared upfront in `[demands]`:
 
 ```toml
@@ -32,6 +34,15 @@ Privileged operations must be declared upfront in `[demands]`:
 tmp = true
 services = true
 win_registry = ["Software\\NeoTales\\MyApp"]
+scheduled_tasks = true
+kill_processes = true
+file_extensions = true
+desktop_shortcuts = true
+menu_entries = true
+script_modules = ["vael:fs"]
+reboot = true
+machine = true
+env = true
 
 [[demands.folders]]
 root = "data"
@@ -40,6 +51,18 @@ allow_chmod = true
 allow_acl = true
 allow_extract = true
 ```
+
+The full demand categories are `scheduled_tasks`, `kill_processes`, `file_extensions`, `desktop_shortcuts`, `menu_entries`, `script_modules`, `reboot`, `machine`, `env`, `tmp`, `folders`, and `win_registry` (as well as service demands). Signature trust is configured in `config.toml` under `[trust]`, including `require_signatures` and trusted keys optionally restricted to package IDs.
+
+Package installation may declare reboot metadata:
+
+```toml
+[install]
+reboot_required = true
+reboot_reason = "System component update"
+```
+
+See the [machine desired-state guide](desired-state.md) for profile-level reboot behavior and resumable application.
 
 ## Safe Root Categories
 

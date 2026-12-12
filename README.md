@@ -1,13 +1,16 @@
 # Vaelget (`prototypes`)
 
-Cross-platform universal package manager, `.vpkg` package format, registry, and application installer.
+Cross-platform universal package manager, deterministic `.vpkg` package format, registry, application installer, and desired-state convergence.
 
 > **Branch note:** The `dev` branch intentionally holds only `README.md` and `LICENSE.md`. Active prototyping lives here on `prototypes` while `vendor/rs-ospm`, `.vpkg`, and the `vaeljs-lite` installer runtime are built out.
 
 ## Two CLIs
 
 - **`vget`** — Native Vaelget `.vpkg` & manifest package manager:
-  - Packs, inspects, validates, plans, installs, verifies, and uninstalls `.vpkg` archives and standalone manifests.
+  - Installs in `project`, `user`, or `machine` scope; `which`, `exec`, and `env` inspect and use installed commands.
+  - Packs (`pack`, `pack-bin`), renders (`render`), generates types (`types`), initializes (`init`), inspects, validates, plans, verifies, and installs packages.
+  - Manages registries (`registry`), resolves transitive install dependencies, reports `outdated` packages, supports `upgrade`/`autoremove`, and removes dependencies with `uninstall --cascade`.
+  - Signs artifacts (`keygen`, `sign`, `verify-sig`), supports side-by-side `use`/`versions`, and applies machine profiles with `apply` and resumable reboot checkpoints.
   - Supports **metapackages** (`kind = "meta"`) that resolve to OS/arch-specific `.vpkg` packages, direct `.vpkg` URLs, or `ospm` fallback packages.
   - Supports **external software manifests** (`kind = "external"`) that download upstream archives over HTTPS (or `file://` when explicitly enabled), verify mandatory SHA-256 checksums before extraction, and run safe install actions.
   - Executes constrained **QuickJS (`vaeljs-lite-core`)** install scripts inside an in-memory `VirtualFs` with strict CPU/memory budgets and **no** shell (`bash`/`pwsh`), process spawning, host FS, or network modules.
@@ -20,7 +23,7 @@ Cross-platform universal package manager, `.vpkg` package format, registry, and 
 | --- | --- |
 | [`vaelget-core`](crates/vaelget-core) | Shared identities, target triples, checksums, safe roots, and path safety |
 | [`vaelget-config`](crates/vaelget-config) | Ported `neoget` strict Bundle v1 / Neoenv config validators & pure platform root resolution |
-| [`vaelget-state`](crates/vaelget-state) | Strict SQLite `StateStore` for sources, pins, plans, and install/artifact journals |
+| [`vaelget-state`](crates/vaelget-state) | SQLite `StateStore` for sources, pins, install/artifact journals, and DSC run/step checkpoints |
 | [`vaelget-manifest`](crates/vaelget-manifest) | Cross-platform `VaelManifest`, metapackage resolution, external sources, and `InstallAction` IR |
 | [`vaelget-script`](crates/vaelget-script) | Sandboxed `vaeljs-lite-core` (QuickJS) script runner emitting validated `InstallAction` plans |
 | [`vaelget-installer`](crates/vaelget-installer) | Transactional cross-platform installer, hardened archive extractor, verify & rollback/uninstall |
@@ -36,15 +39,14 @@ Cross-platform universal package manager, `.vpkg` package format, registry, and 
 - [`.vpkg` Package Format](docs/vpkg-format.md)
 - [Cross-Platform Manifests & Metapackages](docs/manifest.md)
 - [Constrained `vaeljs-lite` Scripting](docs/scripting.md)
+- [Machine Desired State Configuration](docs/desired-state.md)
 - [OSPM Providers (`vpm`)](docs/ospm-providers.md)
+- [Runnable examples](examples/README.md)
 
 ## Quality Gates
 
 ```sh
-cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo build --workspace
+./eng/ci.sh
 ```
 
 ## License
