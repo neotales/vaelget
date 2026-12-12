@@ -27,6 +27,95 @@ use vaelget_manifest::{
 use vaelget_state::StateStore;
 
 #[test]
+fn project_scope_install_side_by_side_and_strip_dir_from_path() {
+    use vaelget_installer::{
+        activate_version_with_project, install_binary_side_by_side_with_project,
+        strip_dir_from_path, uninstall_version_with_project,
+    };
+    let tmp = tempdir().unwrap();
+    let project = tmp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let source = tmp.path().join("hello");
+    fs::write(&source, b"hello").unwrap();
+    let bases = PlatformEnvBases::default();
+    let id = PackageId::new("hello").unwrap();
+    let roots = PlatformRoots::resolve_with_project(
+        InstallScope::Project,
+        TargetOs::current(),
+        &bases,
+        &id,
+        None,
+        Some(&project),
+    )
+    .unwrap();
+    let mut journal = MemoryJournal::default();
+    let opts = PrepareOptions {
+        scope: InstallScope::Project,
+        ..Default::default()
+    };
+    let spec = BinaryInstall {
+        path: &source,
+        id: id.clone(),
+        version: "1.0.0",
+        bin_name: None,
+    };
+    install_binary(&spec, &roots, &mut journal, &opts, false, false).unwrap();
+    assert!(roots.get(SafeRoot::Bin).join("hello").is_file());
+    uninstall_package(&id, InstallScope::Project, &mut journal).unwrap();
+    assert!(!roots.get(SafeRoot::Bin).join("hello").exists());
+    install_binary_side_by_side_with_project(
+        &spec,
+        &bases,
+        None,
+        Some(&project),
+        &mut journal,
+        &opts,
+        true,
+        false,
+    )
+    .unwrap();
+    activate_version_with_project(
+        &id,
+        "1.0.0",
+        InstallScope::Project,
+        TargetOs::current(),
+        &bases,
+        None,
+        Some(&project),
+        &mut journal,
+    )
+    .unwrap();
+    let shims = PlatformRoots::shims_dir_with_project(
+        InstallScope::Project,
+        TargetOs::current(),
+        &bases,
+        None,
+        Some(&project),
+    )
+    .unwrap();
+    assert!(shims.join("hello").exists());
+    let unrelated = tmp.path().join("other");
+    let path = std::env::join_paths([&unrelated, &shims]).unwrap();
+    let stripped = strip_dir_from_path(&path.to_string_lossy(), &shims);
+    assert_eq!(
+        std::env::split_paths(&stripped).collect::<Vec<_>>(),
+        vec![unrelated]
+    );
+    uninstall_version_with_project(
+        &id,
+        "1.0.0",
+        InstallScope::Project,
+        TargetOs::current(),
+        &bases,
+        None,
+        Some(&project),
+        &mut journal,
+    )
+    .unwrap();
+    assert!(!shims.join("hello").exists());
+}
+
+#[test]
 fn installs_verifies_and_cleanly_uninstalls_all_artifact_types() {
     let tmp = tempdir().unwrap();
     let staging = tmp.path().join("staging");
