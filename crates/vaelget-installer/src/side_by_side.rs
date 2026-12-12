@@ -38,6 +38,22 @@ pub struct SideBySideInstallReport {
     pub report: InstallReport,
 }
 
+/// Removes every `PATH` entry naming `dir`, comparing canonical paths when available.
+pub fn strip_dir_from_path(path_env: &str, dir: &Path) -> String {
+    let canonical = fs::canonicalize(dir).ok();
+    let kept = std::env::split_paths(std::ffi::OsStr::new(path_env)).filter(|entry| {
+        let same = canonical
+            .as_ref()
+            .and_then(|wanted| fs::canonicalize(entry).ok().map(|got| got == *wanted))
+            .unwrap_or_else(|| entry == dir);
+        !same
+    });
+    std::env::join_paths(kept)
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// Installs `source` into an isolated side-by-side directory `<installs>/<id>/<version>/`
 /// for `options.scope` and records it in `journal`. When `activate` is `true`, updates the
 /// shared `SafeRoot::Bin` shims to point to this version.
@@ -74,13 +90,38 @@ pub fn install_binary_side_by_side<J: InstallJournal>(
     activate: bool,
     force_overwrite: bool,
 ) -> Outcome<SideBySideInstallReport> {
+    install_binary_side_by_side_with_project(
+        bin,
+        bases,
+        sandbox_root,
+        None,
+        journal,
+        options,
+        activate,
+        force_overwrite,
+    )
+}
+
+/// Installs a standalone binary side-by-side within the requested project or host scope.
+#[allow(clippy::too_many_arguments)]
+pub fn install_binary_side_by_side_with_project<J: InstallJournal>(
+    bin: &BinaryInstall<'_>,
+    bases: &PlatformEnvBases,
+    sandbox_root: Option<&Path>,
+    project_root: Option<&Path>,
+    journal: &mut J,
+    options: &PrepareOptions,
+    activate: bool,
+    force_overwrite: bool,
+) -> Outcome<SideBySideInstallReport> {
     let staging = tempdir()?;
     let compiled = prepare_binary(bin, staging.path(), options)?;
-    commit_compiled_side_by_side(
+    commit_compiled_side_by_side_with_project(
         compiled,
         staging.path(),
         bases,
         sandbox_root,
+        project_root,
         journal,
         activate,
         force_overwrite,
@@ -98,13 +139,41 @@ pub fn commit_compiled_side_by_side<J: InstallJournal>(
     activate: bool,
     force_overwrite: bool,
 ) -> Outcome<SideBySideInstallReport> {
+    commit_compiled_side_by_side_with_project(
+        compiled,
+        staging_dir,
+        bases,
+        sandbox_root,
+        None,
+        journal,
+        activate,
+        force_overwrite,
+    )
+}
+
+/// Commits a side-by-side package into the selected project or host scope.
+#[allow(clippy::too_many_arguments)]
+pub fn commit_compiled_side_by_side_with_project<J: InstallJournal>(
+    compiled: CompiledPackage,
+    staging_dir: &Path,
+    bases: &PlatformEnvBases,
+    sandbox_root: Option<&Path>,
+    project_root: Option<&Path>,
+    journal: &mut J,
+    activate: bool,
+    force_overwrite: bool,
+) -> Outcome<SideBySideInstallReport> {
     let id = &compiled.manifest.package.id;
     let version = &compiled.manifest.package.version;
     let scope = compiled.plan.scope;
     let os = compiled.plan.target.os;
-    let version_dir = PlatformRoots::version_dir(scope, os, bases, id, version, sandbox_root)?;
+    let version_dir =
+        PlatformRoots::installs_root_with_project(scope, os, bases, sandbox_root, project_root)?
+            .join(id.as_str())
+            .join(version);
     let versioned_roots =
-        PlatformRoots::resolve_versioned(scope, os, bases, id, version, sandbox_root)?;
+        PlatformRoots::resolve_with_project(scope, os, bases, id, sandbox_root, project_root)?;
+    let versioned_roots = versioned_roots.with_override(SafeRoot::Bin, version_dir.join("bin"));
 
     let install_opts = compiled.install_options(force_overwrite, sandbox_root.is_some());
     let plan = compiled.plan.clone();
@@ -156,7 +225,16 @@ pub fn commit_compiled_side_by_side<J: InstallJournal>(
     )?;
 
     let version_record = if activate {
-        activate_version(id, version, scope, os, bases, sandbox_root, journal)?
+        activate_version_with_project(
+            id,
+            version,
+            scope,
+            os,
+            bases,
+            sandbox_root,
+            project_root,
+            journal,
+        )?
     } else {
         journal
             .get_version(id, version, scope)?
@@ -180,6 +258,30 @@ pub fn activate_version<J: InstallJournal>(
     sandbox_root: Option<&Path>,
     journal: &mut J,
 ) -> Outcome<InstalledVersion> {
+    activate_version_with_project(
+        id,
+        version,
+        scope,
+        target_os,
+        bases,
+        sandbox_root,
+        None,
+        journal,
+    )
+}
+
+/// Activates a side-by-side version using project-confined roots when requested.
+#[allow(clippy::too_many_arguments)]
+pub fn activate_version_with_project<J: InstallJournal>(
+    id: &PackageId,
+    version: &str,
+    scope: InstallScope,
+    target_os: TargetOs,
+    bases: &PlatformEnvBases,
+    sandbox_root: Option<&Path>,
+    project_root: Option<&Path>,
+    journal: &mut J,
+) -> Outcome<InstalledVersion> {
     let target = journal.get_version(id, version, scope)?.ok_or_else(|| {
         CoreError::Installer(format!(
             "version {} {} ({}) is not installed",
@@ -188,8 +290,8 @@ pub fn activate_version<J: InstallJournal>(
     })?;
 
     let all_versions = journal.list_versions(Some(id), Some(scope))?;
-    let shared_roots = PlatformRoots::resolve(scope, target_os, bases, id, sandbox_root)?;
-    let shim_dir = shared_roots.get(SafeRoot::Bin);
+    let shim_dir =
+        PlatformRoots::shims_dir_with_project(scope, target_os, bases, sandbox_root, project_root)?;
 
     // Collect binary names from previously active version(s) that are no longer provided by target.
     let target_bins: BTreeSet<&str> = target.bins.iter().map(String::as_str).collect();
@@ -197,7 +299,7 @@ pub fn activate_version<J: InstallJournal>(
         if old.active && old.version != version {
             for old_bin in &old.bins {
                 if !target_bins.contains(old_bin.as_str()) {
-                    remove_shim_file(shim_dir, old_bin, target_os)?;
+                    remove_shim_file(&shim_dir, old_bin, target_os)?;
                 }
             }
         }
@@ -209,7 +311,7 @@ pub fn activate_version<J: InstallJournal>(
         let safe_bin = validate_filename(bin_name)?;
         let target_exe = version_bin_dir.join(&safe_bin);
         write_version_shim(
-            shim_dir,
+            &shim_dir,
             &safe_bin,
             &target_exe,
             target_os,
@@ -236,6 +338,30 @@ pub fn uninstall_version<J: InstallJournal>(
     sandbox_root: Option<&Path>,
     journal: &mut J,
 ) -> Outcome<usize> {
+    uninstall_version_with_project(
+        id,
+        version,
+        scope,
+        target_os,
+        bases,
+        sandbox_root,
+        None,
+        journal,
+    )
+}
+
+/// Removes a side-by-side version and its project-confined activation shim.
+#[allow(clippy::too_many_arguments)]
+pub fn uninstall_version_with_project<J: InstallJournal>(
+    id: &PackageId,
+    version: &str,
+    scope: InstallScope,
+    target_os: TargetOs,
+    bases: &PlatformEnvBases,
+    sandbox_root: Option<&Path>,
+    project_root: Option<&Path>,
+    journal: &mut J,
+) -> Outcome<usize> {
     let target = journal.get_version(id, version, scope)?.ok_or_else(|| {
         CoreError::Installer(format!(
             "version {} {} ({}) is not installed",
@@ -260,22 +386,28 @@ pub fn uninstall_version<J: InstallJournal>(
     journal.remove_version(id, version, scope)?;
 
     if target.active {
-        let shared_roots = PlatformRoots::resolve(scope, target_os, bases, id, sandbox_root)?;
-        let shim_dir = shared_roots.get(SafeRoot::Bin);
+        let shim_dir = PlatformRoots::shims_dir_with_project(
+            scope,
+            target_os,
+            bases,
+            sandbox_root,
+            project_root,
+        )?;
         for bin_name in &target.bins {
-            remove_shim_file(shim_dir, bin_name, target_os)?;
+            remove_shim_file(&shim_dir, bin_name, target_os)?;
         }
 
         let mut remaining = journal.list_versions(Some(id), Some(scope))?;
         remaining.sort_by(|a, b| compare_versions(&b.version, &a.version));
         if let Some(next_best) = remaining.first() {
-            let _ = activate_version(
+            let _ = activate_version_with_project(
                 id,
                 &next_best.version,
                 scope,
                 target_os,
                 bases,
                 sandbox_root,
+                project_root,
                 journal,
             )?;
         }

@@ -759,6 +759,11 @@ pub fn validate_action_with_demands(
 ) -> Outcome<()> {
     validate_action(action)?;
 
+    if scope == InstallScope::Project && demands.machine {
+        return Err(CoreError::Manifest(
+            "demands.machine = true is forbidden in project scope".to_owned(),
+        ));
+    }
     if demands.machine && scope != InstallScope::Global {
         return Err(CoreError::Manifest(
             "manifest declares `[demands] machine = true`, which requires machine/global install scope"
@@ -805,6 +810,41 @@ pub fn validate_action_with_demands(
     }
 
     match action {
+        InstallAction::InstallService(_) if scope == InstallScope::Project => {
+            return Err(CoreError::Manifest(
+                "install_service is forbidden in project scope".to_owned(),
+            ));
+        }
+        InstallAction::InstallScheduledTask(_) if scope == InstallScope::Project => {
+            return Err(CoreError::Manifest(
+                "install_scheduled_task is forbidden in project scope".to_owned(),
+            ));
+        }
+        InstallAction::KillProcess { .. } if scope == InstallScope::Project => {
+            return Err(CoreError::Manifest(
+                "kill_process is forbidden in project scope".to_owned(),
+            ));
+        }
+        InstallAction::SetRegistryValue { .. } if scope == InstallScope::Project => {
+            return Err(CoreError::Manifest(
+                "set_registry_value is forbidden in project scope".to_owned(),
+            ));
+        }
+        InstallAction::InstallDesktopIcon { .. } if scope == InstallScope::Project => {
+            return Err(CoreError::Manifest(
+                "install_desktop_icon is forbidden in project scope".to_owned(),
+            ));
+        }
+        InstallAction::InstallMenuEntry { .. } if scope == InstallScope::Project => {
+            return Err(CoreError::Manifest(
+                "install_menu_entry is forbidden in project scope".to_owned(),
+            ));
+        }
+        InstallAction::RegisterFileExtension { .. } if scope == InstallScope::Project => {
+            return Err(CoreError::Manifest(
+                "register_file_extension is forbidden in project scope".to_owned(),
+            ));
+        }
         InstallAction::ExtractArchive { root, dest, .. } if *root != SafeRoot::Tmp => {
             let covered = demands
                 .folders
@@ -837,18 +877,23 @@ pub fn validate_action_with_demands(
                     "set_permissions on {root}/{path} requires matching `[demands.folders]` permissions (`allow_chmod` / `allow_acl`)"
                 )));
             }
-            if let Some(acl) = windows_acl
-                && scope == InstallScope::User
-                && acl.grants.iter().any(|g| {
-                    matches!(
-                        g.principal,
-                        WindowsAclPrincipal::Administrators | WindowsAclPrincipal::System
-                    )
-                })
-            {
-                return Err(CoreError::Manifest(
-                    "windows_acl cannot grant Administrators or System principals under user scope; use machine/global scope".to_owned(),
-                ));
+            if let Some(acl) = windows_acl {
+                let invalid_principal = acl.grants.iter().any(|grant| {
+                    if scope == InstallScope::Project {
+                        grant.principal != WindowsAclPrincipal::CurrentUser
+                    } else {
+                        matches!(
+                            grant.principal,
+                            WindowsAclPrincipal::Administrators | WindowsAclPrincipal::System
+                        )
+                    }
+                });
+                if invalid_principal && matches!(scope, InstallScope::User | InstallScope::Project)
+                {
+                    return Err(CoreError::Manifest(
+                        "windows_acl principals are restricted under user/project scope; use current_user (or machine/global scope)".to_owned(),
+                    ));
+                }
             }
         }
         InstallAction::InstallDesktopIcon { .. } if !demands.desktop_shortcuts => {

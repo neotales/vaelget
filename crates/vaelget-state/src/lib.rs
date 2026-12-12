@@ -72,7 +72,7 @@ pub struct StateStore {
 pub struct Source {
     /// Driver / provider ID.
     pub driver: String,
-    /// Scope (e.g. `"user"` or `"global"`).
+    /// Install scope (`"project"`, `"user"`, or `"global"`).
     pub scope: String,
     /// Unique source name.
     pub name: String,
@@ -871,6 +871,7 @@ impl InstallJournal for StateStore {
 fn read_installed_version(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstalledVersion> {
     let scope_str: String = row.get(2)?;
     let scope = match scope_str.as_str() {
+        "project" => InstallScope::Project,
         "user" => InstallScope::User,
         "global" => InstallScope::Global,
         other => {
@@ -906,6 +907,7 @@ fn read_installed_version(row: &rusqlite::Row<'_>) -> rusqlite::Result<Installed
 fn read_installed_package(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstalledPackage> {
     let scope_str: String = row.get(1)?;
     let scope = match scope_str.as_str() {
+        "project" => InstallScope::Project,
         "user" => InstallScope::User,
         "global" => InstallScope::Global,
         other => {
@@ -949,7 +951,7 @@ fn read_pin(row: &rusqlite::Row<'_>) -> rusqlite::Result<Pin> {
 
 fn validate_source(source: &Source) -> Outcome<()> {
     ProviderId::new(&source.driver)?;
-    if source.scope.trim().is_empty()
+    if source.scope.parse::<InstallScope>().is_err()
         || source.name.trim().is_empty()
         || source.location.trim().is_empty()
         || source.location.chars().any(char::is_control)

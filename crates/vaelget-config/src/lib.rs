@@ -22,7 +22,8 @@ pub use policy::{
 };
 pub use roots::{
     BinDirectories, BinRootOverrides, BinRootPlatform, PlatformEnvBases, PlatformRoots,
-    ResolvedBinRoot, XdgPaths, parse_xdg_user_dirs_desktop, resolve_bin_root,
+    ResolvedBinRoot, XdgPaths, discover_project_root, parse_xdg_user_dirs_desktop,
+    resolve_bin_root,
 };
 
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;

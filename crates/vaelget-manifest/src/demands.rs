@@ -176,7 +176,24 @@ impl VaelManifest {
             .filter(|r| matches_target(r.os.as_deref(), r.arch.as_deref(), target))
             .any(|r| r.hive == RegistryHive::Hklm);
         let machine_required = self.demands.machine || uses_hklm;
-        if scope == InstallScope::Global || machine_required {
+        if scope == InstallScope::Project {
+            items.push(DemandItem {
+                category: DemandCategory::Scope,
+                risk: if self.demands.machine {
+                    DemandRisk::High
+                } else {
+                    DemandRisk::Low
+                },
+                summary: if self.demands.machine {
+                    "demands.machine = true is incompatible with project scope".to_owned()
+                } else {
+                    "project-scoped installation".to_owned()
+                },
+                detail: "confined to <project>/.vael/vget/; no system or user-global mutations"
+                    .to_owned(),
+                declared: self.demands.machine,
+            });
+        } else if scope == InstallScope::Global || machine_required {
             let summary = if machine_required && scope != InstallScope::Global {
                 "requires machine (global) scope — current scope is user".to_owned()
             } else {

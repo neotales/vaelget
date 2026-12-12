@@ -5,6 +5,76 @@ use vaelget_core::{InstallJournal, InstallScope, PackageId, PackageIdentity, Pro
 use vaelget_state::{InstalledArtifact, InstalledPackage, InstalledVersion, Source, StateStore};
 
 #[test]
+fn project_scope_standard_and_side_by_side_records_roundtrip() {
+    let dir = tempdir().unwrap();
+    let mut store = StateStore::open(dir.path().join("project.sqlite")).unwrap();
+    let id = PackageId::new("project-tool").unwrap();
+    let package = InstalledPackage {
+        id: id.as_str().into(),
+        scope: InstallScope::Project,
+        version: "1.0".into(),
+        kind: "package".into(),
+        source: "local".into(),
+        manifest_sha256: "a".repeat(64),
+        installed_at: "1700000000".into(),
+    };
+    store.record_install(&package, &[]).unwrap();
+    assert_eq!(
+        store.get_installed(&id, InstallScope::Project).unwrap(),
+        Some(package)
+    );
+    assert_eq!(
+        store
+            .list_installed(Some(InstallScope::Project))
+            .unwrap()
+            .len(),
+        1
+    );
+    let version = InstalledVersion {
+        id: id.as_str().into(),
+        version: "2.0".into(),
+        scope: InstallScope::Project,
+        kind: "package".into(),
+        source: "local".into(),
+        manifest_sha256: "b".repeat(64),
+        install_dir: "/project/.vael/vget".into(),
+        bins: vec!["tool".into()],
+        active: true,
+        installed_at: "1700000001".into(),
+    };
+    store.record_version(&version, &[]).unwrap();
+    assert_eq!(
+        store
+            .get_version(&id, "2.0", InstallScope::Project)
+            .unwrap(),
+        Some(version)
+    );
+    assert_eq!(
+        store
+            .list_versions(Some(&id), Some(InstallScope::Project))
+            .unwrap()
+            .len(),
+        1
+    );
+    store
+        .remove_version(&id, "2.0", InstallScope::Project)
+        .unwrap();
+    store.remove_installed(&id, InstallScope::Project).unwrap();
+    assert!(
+        store
+            .list_versions(Some(&id), Some(InstallScope::Project))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_installed(Some(InstallScope::Project))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn sources_pins_and_bundle_plans_roundtrip() {
     let dir = tempdir().unwrap();
     let db = dir.path().join("state.sqlite");

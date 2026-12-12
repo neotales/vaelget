@@ -1,13 +1,37 @@
 //! Integration tests for `vaelget-core` contracts.
 
 use std::io::Write;
+use std::str::FromStr;
 use tempfile::NamedTempFile;
 use vaelget_core::{
-    Checksum, PackageId, PackageTarget, ProviderId, Sha256Hasher, SourceRef, TargetArch, TargetOs,
-    TargetTriple, is_dangerous_file_extension, is_reserved_system_binary, sha256_hex,
-    validate_env_key, validate_exec_ref, validate_extension, validate_filename, validate_mime_type,
-    validate_registry_subkey, validate_relative_path, validate_safe_label, validate_service_name,
+    Checksum, InstallScope, PackageId, PackageTarget, ProviderId, Sha256Hasher, SourceRef,
+    TargetArch, TargetOs, TargetTriple, is_dangerous_file_extension, is_reserved_system_binary,
+    sha256_hex, validate_env_key, validate_exec_ref, validate_extension, validate_filename,
+    validate_mime_type, validate_registry_subkey, validate_relative_path, validate_safe_label,
+    validate_service_name,
 };
+
+#[test]
+fn project_scope_and_host_alias_contract() {
+    assert_eq!(
+        InstallScope::from_str("project").unwrap(),
+        InstallScope::Project
+    );
+    assert_eq!(InstallScope::Project.as_str(), "project");
+    assert_eq!(InstallScope::Project.display_label(), "project");
+    assert_eq!(
+        InstallScope::from_str("host").unwrap(),
+        InstallScope::Global
+    );
+    assert_eq!(
+        serde_json::to_string(&InstallScope::Project).unwrap(),
+        "\"project\""
+    );
+    assert_eq!(
+        serde_json::from_str::<InstallScope>("\"host\"").unwrap(),
+        InstallScope::Global
+    );
+}
 
 #[test]
 fn target_parsing_preserves_scoped_and_exact_versions() {

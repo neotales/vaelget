@@ -53,9 +53,13 @@ struct Cli {
     #[arg(long, global = true)]
     root: Option<PathBuf>,
 
-    /// Installation scope (`user`, `global`, or `machine`).
-    #[arg(long, global = true, default_value = "user")]
-    scope: ScopeArg,
+    /// Installation scope (`project`, `user`, `global`, or `machine`).
+    #[arg(long, global = true)]
+    scope: Option<ScopeArg>,
+
+    /// Project directory for project-scoped installs.
+    #[arg(long, global = true)]
+    project: Option<PathBuf>,
 
     /// Override target OS (`linux`, `macos`, `windows`).
     #[arg(long, global = true)]
@@ -103,14 +107,16 @@ struct Cli {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum ScopeArg {
+    Project,
     User,
-    #[value(alias = "machine", alias = "system")]
+    #[value(alias = "machine", alias = "system", alias = "host")]
     Global,
 }
 
 impl From<ScopeArg> for InstallScope {
     fn from(value: ScopeArg) -> Self {
         match value {
+            ScopeArg::Project => Self::Project,
             ScopeArg::User => Self::User,
             ScopeArg::Global => Self::Global,
         }
@@ -439,7 +445,13 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Outcome<()> {
-    let scope: InstallScope = cli.scope.into();
+    let scope: InstallScope = cli.scope.map(Into::into).unwrap_or_else(|| {
+        if cli.project.is_some() {
+            InstallScope::Project
+        } else {
+            InstallScope::User
+        }
+    });
     let target = resolve_target(cli.os.as_deref(), cli.arch.as_deref(), cli.abi.as_deref())?;
 
     match &cli.command {

@@ -56,14 +56,16 @@ struct Cli {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum ScopeArg {
+    Project,
     User,
-    #[value(alias = "machine", alias = "system")]
+    #[value(alias = "machine", alias = "system", alias = "host")]
     Global,
 }
 
 impl From<ScopeArg> for InstallScope {
     fn from(value: ScopeArg) -> Self {
         match value {
+            ScopeArg::Project => Self::Project,
             ScopeArg::User => Self::User,
             ScopeArg::Global => Self::Global,
         }

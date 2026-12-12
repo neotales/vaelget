@@ -281,6 +281,7 @@ pub fn render_file_extension_with_scope(
         }
         TargetOs::Windows => {
             let hive = match scope {
+                InstallScope::Project => "HKEY_CURRENT_USER",
                 InstallScope::User => "HKEY_CURRENT_USER",
                 InstallScope::Global => "HKEY_LOCAL_MACHINE",
             };
