@@ -131,6 +131,10 @@ struct SlotLockGuard {
     _file: File,
     #[cfg(unix)]
     _parent: std::os::fd::OwnedFd,
+    #[cfg(unix)]
+    lock_dir_fd: std::os::fd::OwnedFd,
+    lock_dir: PathBuf,
+    #[cfg(unix)]
     slot_name: std::ffi::OsString,
     slot_dir: PathBuf,
     lock_name: std::ffi::OsString,
@@ -146,35 +150,28 @@ impl SlotLockGuard {
         let name = slot
             .file_name()
             .ok_or_else(|| CoreError::Installer("shared slot has no name".into()))?;
-        let mut lock_name = std::ffi::OsString::from(".");
-        lock_name.push(name);
-        lock_name.push(".vaelget.lock");
-        #[cfg(windows)]
-        let parent_identity = {
-            verify_no_symlink_ancestors(parent)?;
-            safety::ensure_root_dir(parent, &mut Vec::new())?;
-            verify_no_symlink_ancestors(parent)?;
-            let metadata = fs::symlink_metadata(parent)?;
-            if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                return Err(CoreError::Installer(
-                    "shared slot parent is not a regular directory".into(),
-                ));
-            }
-            windows_file_identity(&metadata)?
-        };
+        let parent_name = parent
+            .file_name()
+            .ok_or_else(|| CoreError::Installer("shared slot parent has no name".into()))?;
+        let mut key = parent_name.as_encoded_bytes().to_vec();
+        key.push(0);
+        key.extend_from_slice(name.as_encoded_bytes());
+        let hash = vaelget_core::sha256_hex(&key);
+        let lock_name = std::ffi::OsString::from(format!("{}.lock", &hash[..24]));
+        let lock_dir = parent.parent().unwrap_or(parent).join(".locks");
         #[cfg(unix)]
-        let parent_fd =
-            safety::open_directory_nofollow(&safety::normalize_unix_system_root(parent), true)?
+        let lock_dir_fd =
+            safety::open_directory_nofollow(&safety::normalize_unix_system_root(&lock_dir), true)?
                 .ok_or_else(|| CoreError::Installer("missing lock directory".into()))?;
         #[cfg(unix)]
-        let file = safety::open_slot_lock(&parent_fd, &lock_name)?;
+        let file = safety::open_slot_lock(&lock_dir_fd, &lock_name)?;
         #[cfg(not(unix))]
         let file = {
-            verify_no_symlink_ancestors(parent)?;
-            safety::ensure_root_dir(parent, &mut Vec::new())?;
-            verify_no_symlink_ancestors(parent)?;
-            let path = parent.join(&lock_name);
-            verify_no_symlinks_path(Some(parent), &path)?;
+            verify_no_symlink_ancestors(&lock_dir)?;
+            safety::ensure_root_dir(&lock_dir, &mut Vec::new())?;
+            verify_no_symlink_ancestors(&lock_dir)?;
+            let path = lock_dir.join(&lock_name);
+            verify_no_symlinks_path(Some(&lock_dir), &path)?;
             let mut options = OpenOptions::new();
             options.read(true).write(true).create(true);
             #[cfg(windows)]
@@ -198,10 +195,31 @@ impl SlotLockGuard {
             ));
         }
         file.lock()?;
+        #[cfg(windows)]
+        let parent_identity = {
+            verify_no_symlink_ancestors(parent)?;
+            safety::ensure_root_dir(parent, &mut Vec::new())?;
+            verify_no_symlink_ancestors(parent)?;
+            let metadata = fs::symlink_metadata(parent)?;
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                return Err(CoreError::Installer(
+                    "shared slot parent is not a regular directory".into(),
+                ));
+            }
+            windows_file_identity(&metadata)?
+        };
+        #[cfg(unix)]
+        let parent_fd =
+            safety::open_directory_nofollow(&safety::normalize_unix_system_root(parent), true)?
+                .ok_or_else(|| CoreError::Installer("missing lock directory".into()))?;
         let guard = Self {
             _file: file,
             #[cfg(unix)]
             _parent: parent_fd,
+            #[cfg(unix)]
+            lock_dir_fd,
+            lock_dir,
+            #[cfg(unix)]
             slot_name: name.to_owned(),
             slot_dir: slot.to_path_buf(),
             lock_name,
@@ -234,8 +252,24 @@ impl SlotLockGuard {
             ));
         }
 
-        let entry = statat(&self._parent, &self.lock_name, AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(std::io::Error::from)?;
+        let live_lock_dir = safety::open_directory_nofollow(
+            &safety::normalize_unix_system_root(&self.lock_dir),
+            false,
+        )?
+        .ok_or_else(|| CoreError::Installer("shared lock directory was replaced".into()))?;
+        let pinned = fstat(&self.lock_dir_fd).map_err(std::io::Error::from)?;
+        let live = fstat(&live_lock_dir).map_err(std::io::Error::from)?;
+        if pinned.st_dev != live.st_dev || pinned.st_ino != live.st_ino {
+            return Err(CoreError::Installer(
+                "shared lock directory was replaced".into(),
+            ));
+        }
+        let entry = statat(
+            &self.lock_dir_fd,
+            &self.lock_name,
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .map_err(std::io::Error::from)?;
         let opened = self._file.metadata()?;
         if !FileType::from_raw_mode(entry.st_mode).is_file()
             || entry.st_dev != opened.dev()
@@ -273,8 +307,9 @@ impl SlotLockGuard {
             }
         }
 
-        let lock_path = parent.join(&self.lock_name);
-        verify_no_symlinks_path(Some(parent), &lock_path)?;
+        verify_no_symlink_ancestors(&self.lock_dir)?;
+        let lock_path = self.lock_dir.join(&self.lock_name);
+        verify_no_symlinks_path(Some(&self.lock_dir), &lock_path)?;
         let lock_meta = fs::symlink_metadata(&lock_path)?;
         if !lock_meta.is_file() || lock_meta.file_type().is_symlink() {
             return Err(CoreError::Installer(
@@ -513,7 +548,7 @@ pub(crate) fn register_slot_owner_locked(
     #[cfg(unix)]
     let mut owners = lock.read_owners()?;
     #[cfg(not(unix))]
-    let mut owners = read_slot_owners(slot_dir)?;
+    let mut owners = read_slot_owners(slot_dir, lock)?;
     let inserted = owners.insert(owner.to_owned());
     if inserted {
         #[cfg(unix)]
@@ -561,7 +596,7 @@ pub(crate) fn deregister_slot_owner_locked(
     #[cfg(unix)]
     let mut owners = lock.read_owners()?;
     #[cfg(not(unix))]
-    let mut owners = read_slot_owners(slot_dir)?;
+    let mut owners = read_slot_owners(slot_dir, lock)?;
     owners.remove(owner);
     if owners.is_empty() {
         #[cfg(unix)]
@@ -2706,6 +2741,9 @@ pub fn uninstall_package_with_options<J: InstallJournal>(
     let mut removed = 0usize;
     let result = (|| -> Outcome<()> {
         for art in artifacts.iter().rev() {
+            if let Some(lock) = &lock {
+                lock.verify_anchored()?;
+            }
             if !last_owner
                 && slot_dir
                     .as_ref()
@@ -2726,6 +2764,9 @@ pub fn uninstall_package_with_options<J: InstallJournal>(
             }
         }
         if let Some(slot_dir) = slot_dir.as_ref().filter(|_| last_owner) {
+            if let Some(lock) = &lock {
+                lock.verify_anchored()?;
+            }
             remove_empty_directory_tree(slot_dir, 0)?;
             if let Some(package_dir) = slot_dir.parent() {
                 remove_empty_directory_tree(package_dir, 0)?;
@@ -2789,6 +2830,38 @@ mod slot_lock_anchor_tests {
     use std::fs;
 
     #[test]
+    fn replacement_parent_does_not_split_lock() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        use std::time::Duration;
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("id");
+        let slot = parent.join("version");
+        let guard = SlotLockGuard::acquire(&slot).unwrap();
+        fs::rename(&parent, temp.path().join("moved")).unwrap();
+        fs::create_dir(&parent).unwrap();
+        let acquired = Arc::new(AtomicBool::new(false));
+        let flag = acquired.clone();
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            tx.send(()).unwrap();
+            let _guard = SlotLockGuard::acquire(&slot).unwrap();
+            flag.store(true, Ordering::SeqCst);
+        });
+        rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let blocked = !acquired.load(Ordering::SeqCst);
+        assert!(guard.verify_anchored().is_err());
+        drop(guard);
+        thread.join().unwrap();
+        assert!(blocked, "replacement parent split the lock");
+        assert!(acquired.load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn owner_registration_stays_in_the_locked_parent_after_path_replacement() {
         let temp = tempfile::tempdir().unwrap();
         let parent = temp.path().join("parent");
@@ -2820,7 +2893,7 @@ mod slot_lock_anchor_tests {
         fs::create_dir(&slot).unwrap();
         let lock = SlotLockGuard::acquire(&slot).unwrap();
 
-        let lock_path = parent.join(".slot.vaelget.lock");
+        let lock_path = lock.lock_dir.join(&lock.lock_name);
         fs::remove_file(&lock_path).unwrap();
         fs::write(&lock_path, b"replacement").unwrap();
 
