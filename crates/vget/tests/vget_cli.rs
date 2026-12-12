@@ -1161,8 +1161,12 @@ fn project_staging_and_demanded_tmp_do_not_use_host_tmp() {
         "[[install.files]]\nsrc = \"payload\"\nroot = \"tmp\"\ndest = \"payload\"",
         "tmp = true",
     );
+    let isolated_home = tmp.path().join("home");
+    let isolated_data = tmp.path().join("vael-data");
     for command in ["plan", "install"] {
-        let out = Command::new(vget_bin())
+        let mut cmd = Command::new(vget_bin());
+        isolate_host_env(&mut cmd, &isolated_home, &isolated_data);
+        let out = cmd
             .arg("--project")
             .arg(&project)
             .arg("--root")

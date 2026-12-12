@@ -28,8 +28,8 @@ use crate::safety::{
     verify_no_symlinks_path,
 };
 use crate::{
-    InstallReport, deregister_slot_owner, execute_plan_with_commit, remove_empty_directory_tree,
-    revert_artifact, slot_owner_key,
+    InstallReport, deregister_slot_owner_locked, execute_plan_with_commit,
+    remove_empty_directory_tree, revert_artifact, slot_owner_key,
 };
 
 /// Result returned by [`install_side_by_side`] and [`install_binary_side_by_side`].
@@ -415,7 +415,7 @@ pub fn uninstall_version_with_project<J: InstallJournal>(
         None
     };
     let last_owner = if let Some(owner) = owner.as_deref() {
-        deregister_slot_owner(ver_dir, owner)?
+        deregister_slot_owner_locked(ver_dir, owner)?
     } else {
         true
     };
@@ -456,7 +456,7 @@ pub fn uninstall_version_with_project<J: InstallJournal>(
     })();
     if let Err(error) = cleanup {
         if let Some(owner) = owner.as_deref() {
-            crate::register_slot_owner(ver_dir, owner)?;
+            crate::register_slot_owner_locked(ver_dir, owner)?;
         }
         return Err(error);
     }

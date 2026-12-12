@@ -839,6 +839,23 @@ fn shared_slot_upgrade_preserves_other_owner_and_uninstall_cleans_private_artifa
     let mut c = MemoryJournal::default();
     opts.shared_slot_owner = Some(owner_b.clone());
     execute_plan(&new.plan, &staging, &roots("2.0.0"), &mut c, &opts).unwrap();
+    fs::write(&source, b"conflicting").unwrap();
+    let conflicting = prepare_binary(
+        &BinaryInstall {
+            path: &source,
+            id: id.clone(),
+            version: "2.0.0",
+            bin_name: Some("tool"),
+        },
+        &staging,
+        &prepare_opts,
+    )
+    .unwrap();
+    opts.shared_slot_owner = Some(owner_a.clone());
+    assert!(upgrade_package(&conflicting, &staging, &roots("2.0.0"), &mut a, &opts).is_err());
+    assert_eq!(fs::read(slot("2.0.0").join("bin/tool")).unwrap(), b"new");
+    assert!(verify_package(&id, scope, &a).unwrap().is_ok());
+    assert!(verify_package(&id, scope, &c).unwrap().is_ok());
     let private = tmp.path().join("private-artifact");
     fs::write(&private, b"private").unwrap();
     let mut artifacts = a.get_artifacts(&id, scope).unwrap();

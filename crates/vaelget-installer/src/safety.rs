@@ -1,13 +1,99 @@
 //! Containment, no-symlink traversal, backup snapshots, and atomic file write helpers.
 
-use std::fs::{self, File, OpenOptions};
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use tempfile::NamedTempFile;
 use vaelget_core::{CoreError, Outcome, SourceRef, sha256_hex, validate_relative_path};
 
+/// Ensures the parent directory exists, then opens the lock relative to its pinned descriptor.
+/// Unlike path-based `ensure_root_dir`, the descriptor walk also prevents an ancestor
+/// replacement from redirecting creation through a symlink.
+#[cfg(unix)]
+pub(crate) fn open_lock_file_nofollow(parent: &Path, name: &std::ffi::OsStr) -> Outcome<File> {
+    use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut dir = open(
+        if parent.is_absolute() { "/" } else { "." },
+        flags,
+        Mode::empty(),
+    )
+    .map_err(std::io::Error::from)?;
+    for component in parent.components() {
+        let name = match component {
+            Component::RootDir | Component::CurDir => continue,
+            Component::Normal(name) => name,
+            _ => return Err(CoreError::Installer("unsafe lock path".into())),
+        };
+        match mkdirat(&dir, name, Mode::from_raw_mode(0o755)) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(error) => return Err(std::io::Error::from(error).into()),
+        }
+        dir = openat(&dir, name, flags, Mode::empty()).map_err(std::io::Error::from)?;
+    }
+    let file = openat(
+        &dir,
+        name,
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(std::io::Error::from)?;
+    Ok(File::from(file))
+}
+
 /// Opens a regular file without following a final symlink, or returns `None` if absent.
+#[cfg(unix)]
+pub(crate) fn open_regular_nofollow(root: Option<&Path>, path: &Path) -> Outcome<Option<File>> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+
+    if let Some(root) = root {
+        path.strip_prefix(root)
+            .map_err(|_| CoreError::Installer("path escapes root".into()))?;
+    }
+    let mut components = path.components().peekable();
+    let absolute = path.is_absolute();
+    let mut dir = open(
+        if absolute { "/" } else { "." },
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(std::io::Error::from)?;
+    while let Some(component) = components.next() {
+        let name = match component {
+            Component::RootDir | Component::CurDir => continue,
+            Component::Normal(name) => name,
+            _ => return Err(CoreError::Installer("unsafe path component".into())),
+        };
+        let final_component = components.peek().is_none();
+        let flags = OFlags::RDONLY
+            | OFlags::CLOEXEC
+            | OFlags::NOFOLLOW
+            | if final_component {
+                OFlags::NONBLOCK
+            } else {
+                OFlags::DIRECTORY
+            };
+        match openat(&dir, name, flags, Mode::empty()) {
+            Ok(next) if final_component => {
+                let file = File::from(next);
+                if !file.metadata()?.is_file() {
+                    return Err(CoreError::Installer("refusing non-regular file".into()));
+                }
+                return Ok(Some(file));
+            }
+            Ok(next) => dir = next,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(std::io::Error::from(error).into()),
+        }
+    }
+    Err(CoreError::Installer("missing file name".into()))
+}
+
+#[cfg(not(unix))]
 pub(crate) fn open_regular_nofollow(root: Option<&Path>, path: &Path) -> Outcome<Option<File>> {
     verify_no_symlinks_path(root, path)?;
     let mut options = OpenOptions::new();
@@ -15,7 +101,7 @@ pub(crate) fn open_regular_nofollow(root: Option<&Path>, path: &Path) -> Outcome
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
     }
     #[cfg(windows)]
     {
@@ -26,7 +112,7 @@ pub(crate) fn open_regular_nofollow(root: Option<&Path>, path: &Path) -> Outcome
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         #[cfg(unix)]
-        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+        Err(error) if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
             return Err(CoreError::Installer("refusing symlink".into()));
         }
         Err(error) => return Err(error.into()),
@@ -61,6 +147,26 @@ mod nofollow_tests {
         let link = dir.path().join("link");
         symlink(target, &link).unwrap();
         assert!(open_regular_nofollow(Some(dir.path()), &link).is_err());
+    }
+
+    #[test]
+    fn refuses_intermediate_symlink_for_read_and_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("owners"), b"data").unwrap();
+        let link = dir.path().join("link");
+        symlink(outside.path(), &link).unwrap();
+        assert!(open_regular_nofollow(Some(dir.path()), &link.join("owners")).is_err());
+        assert!(open_lock_file_nofollow(&link, std::ffi::OsStr::new("lock")).is_err());
+        assert!(!outside.path().join("lock").exists());
+    }
+
+    #[test]
+    fn lock_file_creates_missing_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("missing").join("nested");
+        open_lock_file_nofollow(&parent, std::ffi::OsStr::new("lock")).unwrap();
+        assert!(parent.join("lock").is_file());
     }
 }
 
