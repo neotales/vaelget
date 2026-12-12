@@ -1,6 +1,8 @@
 //! Machine profile convergence entry point.
 
 use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,11 +14,12 @@ use vaelget_core::{
     CoreError, InstallJournal, InstallScope, Outcome, PackageId, TargetOs, TargetTriple, sha256_hex,
 };
 use vaelget_installer::{
-    CompiledPackage, DscCheckpointStore, DscExecuteOptions, DscExecutionOutcome, DscPlan,
-    DscPlannedStep, DscRunStatus, DscStepAction, DscStepExecutor, DscStepResult, DscStepStatus,
-    PlatformRebootDriver, PrepareOptions, execute_compiled_install_with_metadata,
+    CompiledPackage, DscCheckpoint, DscCheckpointStore, DscExecuteOptions, DscExecutionOutcome,
+    DscPlan, DscPlannedStep, DscRebootBoundary, DscRunStatus, DscStepAction, DscStepExecutor,
+    DscStepResult, DscStepStatus, PlatformRebootDriver, PrepareOptions, RebootDriver,
+    commit_compiled_side_by_side_with_project, execute_compiled_install_with_metadata,
     execute_machine_profile, plan_machine_profile, uninstall_package_with_options,
-    upgrade_package_with_metadata,
+    uninstall_version_with_project, upgrade_package_with_metadata, verify_dsc_reboot_barrier,
 };
 use vaelget_manifest::{
     DesiredPackageSource, DesiredPackageSpec, EnsureState, MachineProfile, ManifestFormat,
@@ -82,43 +85,81 @@ fn timestamp() -> String {
 /// Adapts durable state records to the installer's checkpoint contract.
 struct StateDscCheckpointStore<'a>(&'a mut StateStore);
 
+fn stored_scope(value: &str) -> Outcome<InstallScope> {
+    match value {
+        "user" => Ok(InstallScope::User),
+        "project" => Ok(InstallScope::Project),
+        "global" => Ok(InstallScope::Global),
+        _ => Err(CoreError::InvalidIdentity("invalid DSC checkpoint scope")),
+    }
+}
+
+fn checkpoint_step(
+    run_id: &str,
+    step: &DscPlannedStep,
+    status: DscStepStatus,
+    detail: Option<&str>,
+    reboot_triggered: bool,
+    now: String,
+) -> DscStepRecord {
+    let status = match status {
+        DscStepStatus::Completed => vaelget_state::DscStepStatus::Completed,
+        DscStepStatus::Skipped => vaelget_state::DscStepStatus::Skipped,
+        DscStepStatus::RebootPending => vaelget_state::DscStepStatus::RebootPending,
+        DscStepStatus::Failed => vaelget_state::DscStepStatus::Failed,
+        DscStepStatus::Pending => vaelget_state::DscStepStatus::Pending,
+        DscStepStatus::Running => vaelget_state::DscStepStatus::Running,
+    };
+    DscStepRecord {
+        run_id: run_id.into(),
+        seq: step.seq as i64,
+        step_id: step.id.to_string(),
+        scope: step.scope.to_string(),
+        ensure: format!("{:?}", step.ensure).to_lowercase(),
+        status,
+        action: format!("{:?}", step.action).to_lowercase(),
+        detail: detail.map(str::to_owned),
+        reboot_triggered,
+        updated_at: now,
+        target_version: step.target_version.clone(),
+    }
+}
+
 impl DscCheckpointStore for StateDscCheckpointStore<'_> {
     fn create_run(&mut self, options: &DscExecuteOptions, plan: &DscPlan) -> Outcome<()> {
         let now = timestamp();
         let record = DscRunRecord {
             run_id: options.run_id.clone(),
-            profile_id: plan.profile_id.to_string(),
-            profile_sha256: plan.profile_sha256.clone(),
+            profile_id: plan.profile_id().to_string(),
+            profile_sha256: plan.profile_sha256().to_owned(),
             profile_path: options.profile_path.clone(),
             status: vaelget_state::DscRunStatus::Running,
             reboot_policy: options.reboot_policy.to_string(),
             reboot_reason: None,
             started_at: now.clone(),
             updated_at: now.clone(),
+            boot_id: None,
+            resume_scope: None,
+            target_triple: plan.target_triple().to_owned(),
         };
         let steps = plan
-            .steps
+            .steps()
             .iter()
-            .map(|step| DscStepRecord {
-                run_id: options.run_id.clone(),
-                seq: step.seq as i64,
-                step_id: step.id.to_string(),
-                scope: step.scope.to_string(),
-                ensure: format!("{:?}", step.ensure).to_lowercase(),
-                status: vaelget_state::DscStepStatus::Pending,
-                action: format!("{:?}", step.action).to_lowercase(),
-                detail: None,
-                reboot_triggered: false,
-                updated_at: now.clone(),
+            .map(|step| {
+                checkpoint_step(
+                    &options.run_id,
+                    step,
+                    DscStepStatus::Pending,
+                    None,
+                    false,
+                    now.clone(),
+                )
             })
             .collect::<Vec<_>>();
         self.0.create_dsc_run(&record, &steps)
     }
 
-    fn load_run(
-        &self,
-        run_id: &str,
-    ) -> Outcome<Option<(DscPlan, BTreeMap<PackageId, DscStepStatus>)>> {
+    fn load_run(&self, run_id: &str) -> Outcome<Option<DscCheckpoint>> {
         let Some((run, records)) = self.0.get_dsc_run(run_id)? else {
             return Ok(None);
         };
@@ -126,22 +167,20 @@ impl DscCheckpointStore for StateDscCheckpointStore<'_> {
             .iter()
             .map(|r| {
                 let id = PackageId::new(&r.step_id)?;
-                let scope = match r.scope.as_str() {
-                    "project" => InstallScope::Project,
-                    "user" => InstallScope::User,
-                    _ => InstallScope::Global,
-                };
+                let scope = stored_scope(&r.scope)?;
                 let ensure = match r.ensure.as_str() {
                     "absent" => EnsureState::Absent,
                     "latest" => EnsureState::Latest,
-                    _ => EnsureState::Present,
+                    "present" => EnsureState::Present,
+                    _ => return Err(CoreError::InvalidIdentity("invalid DSC checkpoint ensure")),
                 };
                 let action = match r.action.as_str() {
                     "install" => DscStepAction::Install,
                     "upgrade" => DscStepAction::Upgrade,
                     "remove" => DscStepAction::Remove,
                     "skiposmismatch" => DscStepAction::SkipOsMismatch,
-                    _ => DscStepAction::AlreadyConverged,
+                    "alreadyconverged" => DscStepAction::AlreadyConverged,
+                    _ => return Err(CoreError::InvalidIdentity("invalid DSC checkpoint action")),
                 };
                 Ok(DscPlannedStep {
                     seq: r.seq as usize,
@@ -150,7 +189,7 @@ impl DscCheckpointStore for StateDscCheckpointStore<'_> {
                     ensure,
                     action,
                     current_version: None,
-                    target_version: None,
+                    target_version: r.target_version.clone(),
                     reboot_behavior: Default::default(),
                     reason: None,
                 })
@@ -165,18 +204,26 @@ impl DscCheckpointStore for StateDscCheckpointStore<'_> {
                     vaelget_state::DscStepStatus::RebootPending => DscStepStatus::RebootPending,
                     vaelget_state::DscStepStatus::Failed => DscStepStatus::Failed,
                     vaelget_state::DscStepStatus::Pending => DscStepStatus::Pending,
+                    vaelget_state::DscStepStatus::Running => DscStepStatus::Running,
                 };
                 Ok((PackageId::new(&r.step_id)?, status))
             })
             .collect::<Outcome<BTreeMap<_, _>>>()?;
-        Ok(Some((
-            DscPlan {
-                profile_id: PackageId::new(&run.profile_id)?,
-                profile_sha256: run.profile_sha256,
-                steps,
+        Ok(Some(DscCheckpoint {
+            profile_id: PackageId::new(&run.profile_id)?,
+            profile_sha256: run.profile_sha256,
+            target_triple: run.target_triple,
+            steps,
+            status: match run.status {
+                vaelget_state::DscRunStatus::Running => DscRunStatus::Running,
+                vaelget_state::DscRunStatus::AwaitingReboot => DscRunStatus::AwaitingReboot,
+                vaelget_state::DscRunStatus::Completed => DscRunStatus::Completed,
+                vaelget_state::DscRunStatus::Failed => DscRunStatus::Failed,
             },
             statuses,
-        )))
+            boot_id: run.boot_id,
+            resume_scope: run.resume_scope.as_deref().map(stored_scope).transpose()?,
+        }))
     }
 
     fn update_step(
@@ -187,27 +234,36 @@ impl DscCheckpointStore for StateDscCheckpointStore<'_> {
         detail: Option<&str>,
         reboot_triggered: bool,
     ) -> Outcome<()> {
-        let status = match status {
-            DscStepStatus::Completed => vaelget_state::DscStepStatus::Completed,
-            DscStepStatus::Skipped => vaelget_state::DscStepStatus::Skipped,
-            DscStepStatus::RebootPending => vaelget_state::DscStepStatus::RebootPending,
-            DscStepStatus::Failed => vaelget_state::DscStepStatus::Failed,
-            DscStepStatus::Pending => vaelget_state::DscStepStatus::Pending,
-        };
         self.0.update_dsc_step(
             run_id,
-            &DscStepRecord {
-                run_id: run_id.into(),
-                seq: step.seq as i64,
-                step_id: step.id.to_string(),
-                scope: step.scope.to_string(),
-                ensure: format!("{:?}", step.ensure).to_lowercase(),
-                status,
-                action: format!("{:?}", step.action).to_lowercase(),
-                detail: detail.map(str::to_owned),
-                reboot_triggered,
-                updated_at: timestamp(),
-            },
+            &checkpoint_step(run_id, step, status, detail, reboot_triggered, timestamp()),
+        )
+    }
+
+    fn record_step_and_status(
+        &mut self,
+        run_id: &str,
+        step: &DscPlannedStep,
+        detail: Option<&str>,
+        boundary: &DscRebootBoundary<'_>,
+    ) -> Outcome<()> {
+        self.0.record_dsc_step_and_run_status(
+            run_id,
+            &checkpoint_step(
+                run_id,
+                step,
+                DscStepStatus::Completed,
+                detail,
+                true,
+                timestamp(),
+            ),
+            vaelget_state::DscRunStatus::AwaitingReboot,
+            Some(boundary.reason),
+            boundary.boot_id,
+            boundary
+                .resume_scope
+                .map(|scope| scope.to_string())
+                .as_deref(),
         )
     }
 
@@ -293,7 +349,12 @@ impl CliDscExecutor<'_> {
         let manifest = input.manifest()?;
         let id = &manifest.package.id;
         let mut approved = self.cli.yes;
-        let installed = store.get_installed(id, scope)?;
+        let side_by_side = spec.side_by_side && id == vpkg_id(spec);
+        let installed = if side_by_side {
+            None
+        } else {
+            store.get_installed(id, scope)?
+        };
         if let Some(current) = &installed {
             check_upgrade_dependents(store, id, scope, &parse_version(&manifest.package.version)?)?;
             match installed_manifest(store, id, &current.version, scope)? {
@@ -352,6 +413,7 @@ impl CliDscExecutor<'_> {
             staging,
             compiled,
             upgrade: installed.is_some(),
+            side_by_side,
             explicit: id == vpkg_id(spec) || store.is_package_explicit(id, scope)?,
         })
     }
@@ -375,7 +437,13 @@ impl CliDscExecutor<'_> {
             .ok_or_else(|| CoreError::Installer(format!("no planned version for {id}")))?;
         let verify = self.verify_sig || !self.pub_keys.is_empty() || cfg.trust.require_signatures;
         let mut installed = installed_versions(store, scope)?;
-        if installed.get(id).is_some_and(|current| current == version) {
+        let already_installed = if spec.side_by_side {
+            installed.remove(id);
+            store.get_version(id, version, scope)?.is_some()
+        } else {
+            installed.get(id).is_some_and(|current| current == version)
+        };
+        if already_installed {
             return Ok(DscStepResult {
                 detail: Some(format!("{id} {version} is already installed")),
                 ..Default::default()
@@ -444,6 +512,40 @@ impl CliDscExecutor<'_> {
         let mut result = DscStepResult::default();
         for change in changes {
             let manifest = &change.compiled.manifest;
+            if manifest.install.reboot_required {
+                result.reboot_required = true;
+                if let Some(reason) = &manifest.install.reboot_reason {
+                    result.reboot_reason = Some(reason.clone());
+                }
+            }
+            if &manifest.package.id == id {
+                result.detail = Some(format!(
+                    "{} {id} {version}",
+                    if change.upgrade {
+                        "upgraded"
+                    } else {
+                        "installed"
+                    }
+                ));
+                if manifest.install.reboot_reason.is_some() {
+                    result
+                        .reboot_reason
+                        .clone_from(&manifest.install.reboot_reason);
+                }
+            }
+            if change.side_by_side {
+                commit_compiled_side_by_side_with_project(
+                    change.compiled,
+                    change.staging.path(),
+                    &PlatformEnvBases::from_env(),
+                    self.cli.root.as_deref(),
+                    project,
+                    store,
+                    true,
+                    self.cli.force,
+                )?;
+                continue;
+            }
             let roots = PlatformRoots::resolve_with_project(
                 scope,
                 self.target.os,
@@ -478,27 +580,6 @@ impl CliDscExecutor<'_> {
                     &deps,
                     change.explicit,
                 )?;
-            }
-            if manifest.install.reboot_required {
-                result.reboot_required = true;
-                if let Some(reason) = &manifest.install.reboot_reason {
-                    result.reboot_reason = Some(reason.clone());
-                }
-            }
-            if &manifest.package.id == id {
-                result.detail = Some(format!(
-                    "{} {id} {version}",
-                    if change.upgrade {
-                        "upgraded"
-                    } else {
-                        "installed"
-                    }
-                ));
-                if manifest.install.reboot_reason.is_some() {
-                    result
-                        .reboot_reason
-                        .clone_from(&manifest.install.reboot_reason);
-                }
             }
         }
         Ok(result)
@@ -555,6 +636,13 @@ impl CliDscExecutor<'_> {
                 "cannot execute OS package manager {provider} with --root: it would modify the host OS"
             )));
         }
+        let project = self.project_for_scope(step.scope)?;
+        let cfg = active_config(self.cli, step.scope, project.as_deref())?;
+        if cfg.trust.require_signatures || self.verify_sig || !self.pub_keys.is_empty() {
+            return Err(CoreError::Installer(format!(
+                "OS package manager {provider} cannot meet DSC signature verification policy"
+            )));
+        }
         let op = match step.action {
             DscStepAction::Install => ProviderOp::Install,
             DscStepAction::Upgrade => ProviderOp::Update,
@@ -570,6 +658,19 @@ impl CliDscExecutor<'_> {
                 exact_version: step.target_version.clone(),
             },
         )?;
+        if !self.cli.yes
+            && !confirm(
+                self.cli.json,
+                &format!(
+                    "Allow {provider} to {op:?} {package:?} in {} scope?",
+                    step.scope
+                ),
+            )?
+        {
+            return Err(CoreError::Installer(format!(
+                "OS package manager {provider} requires explicit approval; pass --yes or confirm interactively"
+            )));
+        }
         let output = SystemRunner::default()
             .capture(&invocation)
             .map_err(|err| CoreError::Installer(format!("{provider}: {err}")))?;
@@ -590,10 +691,125 @@ impl CliDscExecutor<'_> {
     }
 }
 
+fn ospm_installed_version(
+    provider: &str,
+    package: &str,
+    scope: InstallScope,
+) -> Outcome<Option<String>> {
+    let provider = vaelget_ospm::normalize_provider_name(provider);
+    let mut invocation = vaelget_ospm::plan_invocation_with_ctx(
+        provider,
+        ProviderOp::List,
+        None,
+        &ProviderContext {
+            scope: Some(scope),
+            exact_version: None,
+        },
+    )?;
+    match provider {
+        "apt" => {
+            // dpkg-query also lists residual configs and partial installs.
+            invocation.args[1] = "-f=${Package}\\t${Version}\\t${db:Status-Status}\\n".into();
+        }
+        "pacman" | "aur" | "dnf" | "yum" | "flatpak" | "chocolatey" | "macports" | "brew"
+        | "scoop" => {}
+        _ => {
+            return Err(CoreError::Installer(format!(
+                "DSC cannot verify installed state for OS package manager {provider}"
+            )));
+        }
+    }
+    let output = SystemRunner::default()
+        .capture(&invocation)
+        .map_err(|err| CoreError::Installer(format!("{provider}: {err}")))?;
+    if output.code != 0 {
+        return Err(CoreError::Installer(format!(
+            "{provider} could not list installed packages (exit {}): {}",
+            output.code,
+            output.stderr.trim()
+        )));
+    }
+    if provider == "brew" {
+        let entries: serde_json::Value = serde_json::from_str(&output.stdout)
+            .map_err(|err| CoreError::Installer(format!("invalid brew installed list: {err}")))?;
+        for (section, name_key, full_name_key) in [
+            ("formulae", "name", "full_name"),
+            ("casks", "token", "full_token"),
+        ] {
+            let items = entries[section].as_array().ok_or_else(|| {
+                CoreError::Installer(format!("brew installed list is missing {section}"))
+            })?;
+            for item in items
+                .iter()
+                .filter(|item| item[name_key] == package || item[full_name_key] == package)
+            {
+                let version = if section == "formulae" {
+                    item["installed"]
+                        .as_array()
+                        .and_then(|versions| versions.last())
+                        .and_then(|version| version["version"].as_str())
+                } else {
+                    item["installed"].as_str()
+                };
+                if let Some(version) = version {
+                    return Ok(Some(version.to_owned()));
+                }
+                if !item["installed"].is_null() {
+                    return Err(CoreError::Installer(
+                        "invalid brew installed version".into(),
+                    ));
+                }
+            }
+        }
+        return Ok(None);
+    }
+    if provider == "apt" {
+        for line in output.stdout.lines() {
+            let mut columns = line.split('\t');
+            if columns.next() != Some(package) {
+                continue;
+            }
+            let version = columns.next().unwrap_or_default();
+            match columns.next() {
+                Some("installed") if !version.is_empty() => return Ok(Some(version.to_owned())),
+                Some("config-files" | "not-installed") => {}
+                _ => {
+                    return Err(CoreError::Installer(format!(
+                        "apt reports an incomplete installation of {package:?}"
+                    )));
+                }
+            }
+        }
+        return Ok(None);
+    }
+    Ok(output.stdout.lines().find_map(|line| {
+        let (name, version) = match provider {
+            "chocolatey" => line.split_once('|')?,
+            "flatpak" => line.split_once('\t')?,
+            _ => {
+                let mut columns = line.split_whitespace();
+                (columns.next()?, columns.next()?)
+            }
+        };
+        let matches = match provider {
+            "dnf" | "yum" => name
+                .rsplit_once('.')
+                .is_some_and(|(name, _)| name == package),
+            "chocolatey" | "scoop" => name.eq_ignore_ascii_case(package),
+            _ => name == package,
+        };
+        matches.then(|| match provider {
+            "macports" => version.trim_start_matches('@').to_owned(),
+            _ => version.to_owned(),
+        })
+    }))
+}
+
 struct PreparedChange {
     staging: tempfile::TempDir,
     compiled: CompiledPackage,
     upgrade: bool,
+    side_by_side: bool,
     explicit: bool,
 }
 
@@ -605,21 +821,89 @@ impl DscStepExecutor for CliDscExecutor<'_> {
         target: &TargetTriple,
     ) -> Outcome<(DscStepAction, Option<String>, Option<String>)> {
         let DesiredPackageSource::Vpkg { path, registry, .. } = &spec.source else {
-            let DesiredPackageSource::Ospm { provider, .. } = &spec.source else {
+            let DesiredPackageSource::Ospm { provider, package } = &spec.source else {
                 unreachable!();
             };
+            if spec.side_by_side {
+                return Err(CoreError::Manifest(format!(
+                    "{}: side_by_side is only supported for vpkg steps",
+                    spec.id
+                )));
+            }
             vaelget_ospm::validate_provider_scope(provider.as_str(), scope)?;
-            let action = match spec.ensure {
-                EnsureState::Present => DscStepAction::Install,
-                EnsureState::Latest => DscStepAction::Upgrade,
-                EnsureState::Absent => DscStepAction::Remove,
+            let provider = vaelget_ospm::normalize_provider_name(provider.as_str());
+            let target_version = spec
+                .version
+                .clone()
+                .filter(|_| spec.ensure != EnsureState::Absent);
+            if let Some(version) = &target_version
+                && (!matches!(provider, "apt" | "dnf" | "yum" | "chocolatey")
+                    || version.is_empty()
+                    || !version.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric()
+                            || matches!(byte, b'.' | b'+' | b'-' | b':' | b'_' | b'~')
+                    }))
+            {
+                return Err(CoreError::Installer(format!(
+                    "{provider} cannot enforce DSC version {version:?}"
+                )));
+            }
+            if self.cli.root.is_some() {
+                let action = if spec.ensure == EnsureState::Absent {
+                    DscStepAction::Remove
+                } else {
+                    DscStepAction::Install
+                };
+                return Ok((action, None, target_version));
+            }
+            if !vaelget_ospm::provider_applies(provider, TargetOs::current()) {
+                return Err(CoreError::Installer(format!(
+                    "{provider} is not available for this host OS"
+                )));
+            }
+            let current = ospm_installed_version(provider, package, scope)?;
+            let action = match (spec.ensure, current.as_deref(), target_version.as_deref()) {
+                (EnsureState::Absent, None, _) => DscStepAction::AlreadyConverged,
+                (EnsureState::Absent, Some(_), _) => DscStepAction::Remove,
+                (_, Some(current), Some(desired)) if current == desired => {
+                    DscStepAction::AlreadyConverged
+                }
+                (EnsureState::Present, Some(_), None) => DscStepAction::AlreadyConverged,
+                (EnsureState::Latest, Some(_), None) => DscStepAction::Upgrade,
+                _ => DscStepAction::Install,
             };
-            return Ok((action, None, spec.version.clone()));
+            return Ok((action, current, target_version));
         };
         let project = self.project_for_scope(scope)?;
         let store = open_command_store(self.cli, scope, project.as_deref())?;
         let id = vpkg_id(spec);
-        let current = store.get_installed(id, scope)?.map(|pkg| pkg.version);
+        let req = spec.version.as_deref().map(parse_requirement).transpose()?;
+        let matches = |version: &Version| req.as_ref().is_none_or(|req| req.matches(version));
+        let current = if spec.side_by_side {
+            if spec.ensure == EnsureState::Absent {
+                let version = side_by_side_removal_version(spec)?;
+                let current = store
+                    .get_version(id, &version, scope)?
+                    .map(|pkg| pkg.version);
+                let action = if current.is_some() {
+                    DscStepAction::Remove
+                } else {
+                    DscStepAction::AlreadyConverged
+                };
+                return Ok((action, current, Some(version)));
+            }
+            store
+                .list_versions(Some(id), Some(scope))?
+                .into_iter()
+                .map(|pkg| Ok((parse_version(&pkg.version)?, pkg.version)))
+                .collect::<Outcome<Vec<_>>>()?
+                .into_iter()
+                .filter(|(version, _)| matches(version))
+                .max_by(|(a, _), (b, _)| a.cmp(b))
+                .map(|(_, version)| version)
+        } else {
+            store.get_installed(id, scope)?.map(|pkg| pkg.version)
+        };
         if spec.ensure == EnsureState::Absent {
             let action = if current.is_some() {
                 DscStepAction::Remove
@@ -628,9 +912,7 @@ impl DscStepExecutor for CliDscExecutor<'_> {
             };
             return Ok((action, current, None));
         }
-        let req = spec.version.as_deref().map(parse_requirement).transpose()?;
         let current_version = current.as_deref().map(parse_version).transpose()?;
-        let matches = |version: &Version| req.as_ref().is_none_or(|req| req.matches(version));
         let satisfied = current_version.as_ref().is_some_and(matches);
         let desired = if let Some(path) = path {
             // A local input can be inspected without staging or downloading anything.
@@ -653,11 +935,25 @@ impl DscStepExecutor for CliDscExecutor<'_> {
                     "local package {id} {version} does not match the profile version requirement"
                 )));
             }
-            (!satisfied
-                || current_version
-                    .as_ref()
-                    .is_some_and(|current| current < &parsed))
-            .then(|| version.clone())
+            let needs_change = if spec.side_by_side {
+                store.get_version(id, version, scope)?.is_none()
+                    && (spec.ensure != EnsureState::Latest
+                        || current_version
+                            .as_ref()
+                            .is_none_or(|current| current < &parsed))
+            } else {
+                !satisfied
+                    || current_version
+                        .as_ref()
+                        .is_some_and(|current| current < &parsed)
+            };
+            if spec.side_by_side
+                && !needs_change
+                && store.get_version(id, version, scope)?.is_some()
+            {
+                return Ok((DscStepAction::AlreadyConverged, Some(version.clone()), None));
+            }
+            needs_change.then(|| version.clone())
         } else if satisfied && spec.ensure == EnsureState::Present {
             None
         } else {
@@ -671,11 +967,15 @@ impl DscStepExecutor for CliDscExecutor<'_> {
                     self.profile.defaults.allow_major_upgrades,
                 )?
             } else {
+                let mut installed = installed_versions(&store, scope)?;
+                if spec.side_by_side {
+                    installed.remove(id);
+                }
                 let graph = client.resolve_dependency_graph(
                     id,
                     spec.version.as_deref(),
                     target,
-                    &installed_versions(&store, scope)?,
+                    &installed,
                 )?;
                 Some(
                     graph
@@ -695,6 +995,30 @@ impl DscStepExecutor for CliDscExecutor<'_> {
             (Some(_), Some(_)) => DscStepAction::Upgrade,
         };
         Ok((action, current, desired))
+    }
+
+    fn verify_completed_step(
+        &self,
+        original: &DscPlannedStep,
+        current: &DscPlannedStep,
+        spec: &DesiredPackageSpec,
+    ) -> bool {
+        if current.action == DscStepAction::SkipOsMismatch {
+            return original.action == current.action;
+        }
+        if matches!(spec.source, DesiredPackageSource::Ospm { .. })
+            && spec.ensure == EnsureState::Latest
+            && spec.version.is_none()
+        {
+            // The provider checks for updates during the update operation.
+            return current.current_version.is_some();
+        }
+        current.action == DscStepAction::AlreadyConverged
+            && (spec.ensure == EnsureState::Absent
+                || original
+                    .target_version
+                    .as_ref()
+                    .is_none_or(|version| current.current_version.as_ref() == Some(version)))
     }
 
     fn execute_step(
@@ -721,6 +1045,23 @@ impl DscStepExecutor for CliDscExecutor<'_> {
                     .auto_accept
                     .extend(spec.accept_demands.iter().cloned());
                 if step.action == DscStepAction::Remove {
+                    if spec.side_by_side {
+                        let version = side_by_side_removal_version(spec)?;
+                        uninstall_version_with_project(
+                            vpkg_id(spec),
+                            &version,
+                            step.scope,
+                            self.target.os,
+                            &PlatformEnvBases::from_env(),
+                            self.cli.root.as_deref(),
+                            project,
+                            &mut store,
+                        )?;
+                        return Ok(DscStepResult {
+                            detail: Some(format!("removed {} {version}", vpkg_id(spec))),
+                            ..Default::default()
+                        });
+                    }
                     self.remove_vpkg(vpkg_id(spec), step.scope, project, &mut store, &cfg)
                 } else {
                     self.change_vpkg(
@@ -736,6 +1077,19 @@ impl DscStepExecutor for CliDscExecutor<'_> {
             }
         }
     }
+}
+
+fn side_by_side_removal_version(spec: &DesiredPackageSpec) -> Outcome<String> {
+    spec.version
+        .as_deref()
+        .and_then(|value| Version::parse(value.trim().trim_start_matches('=').trim()).ok())
+        .map(|version| version.to_string())
+        .ok_or_else(|| {
+            CoreError::Manifest(format!(
+                "{}: side_by_side with ensure = absent requires an exact version",
+                spec.id
+            ))
+        })
 }
 
 fn vpkg_id(spec: &DesiredPackageSpec) -> &PackageId {
@@ -853,6 +1207,100 @@ fn writable_store(cli: &Cli, scope: InstallScope, project: Option<&Path>) -> Out
     StateStore::open(path)
 }
 
+fn lock_checkpoints(cli: &Cli, scope: InstallScope, project: Option<&Path>) -> Outcome<File> {
+    let lock_path = resolve_state_db_path(
+        scope,
+        &PlatformEnvBases::from_env(),
+        cli.root.as_deref(),
+        project,
+    )?
+    .with_extension("dsc.lock");
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    lock.try_lock().map_err(|err| {
+        CoreError::Installer(format!(
+            "cannot lock DSC checkpoints at {}: {err}",
+            lock_path.display()
+        ))
+    })?;
+    Ok(lock)
+}
+
+fn confirm(json_mode: bool, question: &str) -> Outcome<bool> {
+    if json_mode || !io::stdin().is_terminal() {
+        return Ok(false);
+    }
+    let mut stderr = io::stderr().lock();
+    write!(stderr, "{question} [y/N] ")?;
+    stderr.flush()?;
+    drop(stderr);
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+struct CliRebootDriver {
+    platform: PlatformRebootDriver,
+    checkpoint_scope: InstallScope,
+    json: bool,
+}
+
+impl RebootDriver for CliRebootDriver {
+    fn sandboxed(&self) -> bool {
+        self.platform.sandboxed()
+    }
+
+    fn boot_id(&self) -> Option<String> {
+        self.platform.boot_id()
+    }
+
+    fn prompt_reboot(&self, reason: &str) -> Outcome<bool> {
+        confirm(self.json, &format!("{reason}. Reboot now?"))
+    }
+
+    fn validate_resume_scope(&self, scope: InstallScope) -> Outcome<()> {
+        if !self.sandboxed() && (scope == InstallScope::Global || scope != self.checkpoint_scope) {
+            return Err(CoreError::Installer(
+                "resume-on-boot cannot preserve the checkpoint's scope or host elevation and environment"
+                    .into(),
+            ));
+        }
+        self.platform.validate_resume_scope(scope)
+    }
+
+    fn os_reboot_pending(&self) -> bool {
+        self.platform.os_reboot_pending()
+    }
+
+    fn schedule_resume_on_boot(
+        &self,
+        run_id: &str,
+        command: &[String],
+        scope: InstallScope,
+    ) -> Outcome<Option<String>> {
+        self.platform
+            .schedule_resume_on_boot(run_id, command, scope)
+    }
+
+    fn clear_resume_on_boot(&self, run_id: &str, scope: InstallScope) -> Outcome<()> {
+        self.platform.clear_resume_on_boot(run_id, scope)
+    }
+
+    fn trigger_reboot(&self, reason: &str) -> Outcome<()> {
+        self.platform.trigger_reboot(reason)
+    }
+}
+
 pub(crate) fn handle_apply(
     cli: &Cli,
     scope: InstallScope,
@@ -865,6 +1313,7 @@ pub(crate) fn handle_apply(
         reboot_policy,
         resume,
         resume_on_boot,
+        ignore_reboot_barrier,
         vars,
         deny_scripts,
         accept_script_modules,
@@ -875,6 +1324,13 @@ pub(crate) fn handle_apply(
     else {
         unreachable!("expected apply command");
     };
+    // Hold the lock across planning, package effects, and checkpoint updates so
+    // an unattended continuation cannot race a manual resume of the same run.
+    let _checkpoint_lock = if *diff || cli.dry_run {
+        None
+    } else {
+        Some(lock_checkpoints(cli, scope, project)?)
+    };
     let saved = resume
         .as_ref()
         .map(|id| {
@@ -882,6 +1338,33 @@ pub(crate) fn handle_apply(
             load_resume_run(&store, id.as_deref())
         })
         .transpose()?;
+    if let Some(run) = &saved
+        && run.target_triple != target.to_string()
+    {
+        return Err(CoreError::Installer(format!(
+            "DSC checkpoint target triple is {}; current target is {target}",
+            run.target_triple
+        )));
+    }
+    if !(*diff || cli.dry_run) && cli.root.is_none() && target.os != TargetOs::current() {
+        return Err(CoreError::Installer(
+            "refusing cross-OS apply without --root <sandbox>".into(),
+        ));
+    }
+    let driver = CliRebootDriver {
+        platform: PlatformRebootDriver {
+            sandboxed: cli.root.is_some(),
+            sandbox_dir: cli.root.as_ref().map(|root| root.join("dsc-resume")),
+        },
+        checkpoint_scope: scope,
+        json: cli.json,
+    };
+    if !(*diff || cli.dry_run)
+        && let Some(run) = &saved
+        && run.status == vaelget_state::DscRunStatus::AwaitingReboot
+    {
+        verify_dsc_reboot_barrier(run.boot_id.as_deref(), *ignore_reboot_barrier, &driver)?;
+    }
     let path = profile
         .clone()
         .or_else(|| saved.as_ref()?.profile_path.as_deref().map(PathBuf::from))
@@ -916,11 +1399,6 @@ pub(crate) fn handle_apply(
         print_plan(&plan, cli.json);
         return Ok(ExitCode::SUCCESS);
     }
-    if cli.root.is_none() && target.os != TargetOs::current() {
-        return Err(CoreError::Installer(
-            "refusing cross-OS apply without --root <sandbox>".into(),
-        ));
-    }
     let run_id = saved
         .as_ref()
         .map(|run| run.run_id.clone())
@@ -940,30 +1418,21 @@ pub(crate) fn handle_apply(
     let profile_path = path
         .to_str()
         .ok_or_else(|| CoreError::Installer("profile path is not valid UTF-8".into()))?;
-    let driver = PlatformRebootDriver {
-        sandboxed: cli.root.is_some(),
-        sandbox_dir: cli.root.as_ref().map(|root| root.join("dsc-resume")),
-    };
-    let resume_command = if *resume_on_boot {
-        let project = if plan
-            .steps
-            .iter()
-            .any(|step| step.scope == InstallScope::Project)
-        {
-            executor.project_for_scope(InstallScope::Project)?
-        } else {
-            project.map(Path::to_path_buf)
-        };
-        boot_command(cli, scope, project.as_deref(), &run_id, &path)?
+    let resume_project = if plan.steps().iter().any(|step| {
+        step.scope == InstallScope::Project && step.action != DscStepAction::SkipOsMismatch
+    }) {
+        executor.project_for_scope(InstallScope::Project)?
     } else {
-        Vec::new()
+        project.map(Path::to_path_buf)
     };
+    let resume_command = resume_command(cli, scope, resume_project.as_deref(), &run_id, &path)?;
     let options = DscExecuteOptions {
         resume_command,
         run_id,
         profile_path: Some(profile_path.to_owned()),
         reboot_policy,
         resume: saved.is_some(),
+        ignore_reboot_barrier: *ignore_reboot_barrier,
         schedule_resume_on_boot: *resume_on_boot,
     };
     let mut store = writable_store(cli, scope, project)?;
@@ -975,7 +1444,7 @@ pub(crate) fn handle_apply(
         &mut executor,
         &driver,
     )?;
-    Ok(print_outcome(outcome, cli.json))
+    Ok(print_outcome(outcome, cli.json, &options.resume_command))
 }
 
 fn load_resume_run(store: &StateStore, run_id: Option<&str>) -> Outcome<DscRunRecord> {
@@ -1018,7 +1487,7 @@ fn load_profile(path: &Path, vars: &[String]) -> Outcome<MachineProfile> {
     )
 }
 
-fn boot_command(
+fn resume_command(
     cli: &Cli,
     scope: InstallScope,
     project: Option<&Path>,
@@ -1031,7 +1500,6 @@ fn boot_command(
         profile_path.to_string_lossy().into_owned(),
         "--resume".into(),
         run_id.into(),
-        "--resume-on-boot".into(),
         "--scope".into(),
         scope.to_string(),
     ];
@@ -1042,6 +1510,7 @@ fn boot_command(
         verify_sig,
         pub_key,
         reboot_policy,
+        resume_on_boot,
         ..
     } = &cli.command
     else {
@@ -1086,6 +1555,8 @@ fn boot_command(
         ("--yes", cli.yes),
         ("--deny-scripts", *deny_scripts),
         ("--verify-sig", *verify_sig),
+        ("--resume-on-boot", *resume_on_boot),
+        ("--json", cli.json),
     ] {
         if enabled {
             command.push(flag.to_owned());
@@ -1112,7 +1583,7 @@ fn print_plan(plan: &DscPlan, json_mode: bool) {
     }
     if json_mode {
         let steps: Vec<_> = plan
-            .steps
+            .steps()
             .iter()
             .map(|step| {
                 json!({
@@ -1126,13 +1597,14 @@ fn print_plan(plan: &DscPlan, json_mode: bool) {
         println!(
             "{}",
             json!({
-                "profile_id": plan.profile_id, "profile_sha256": plan.profile_sha256, "steps": steps,
+                "profile_id": plan.profile_id(), "profile_sha256": plan.profile_sha256(),
+                "target_triple": plan.target_triple(), "steps": steps,
             })
         );
     } else {
-        println!("Plan for {}", plan.profile_id);
+        println!("Plan for {}", plan.profile_id());
         println!("STEP\tSCOPE\tACTION\tCURRENT\tTARGET");
-        for step in &plan.steps {
+        for step in plan.steps() {
             println!(
                 "{}\t{}\t{}\t{}\t{}",
                 step.id,
@@ -1145,7 +1617,40 @@ fn print_plan(plan: &DscPlan, json_mode: bool) {
     }
 }
 
-fn print_outcome(outcome: DscExecutionOutcome, json_mode: bool) -> ExitCode {
+fn format_resume_command(command: &[String]) -> String {
+    #[cfg(windows)]
+    {
+        // PowerShell invocation of a quoted executable and literal arguments.
+        format!(
+            "& {}",
+            command
+                .iter()
+                .map(|arg| format!("'{}'", arg.replace('\'', "''")))
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        command
+            .iter()
+            .map(|arg| {
+                if !arg.is_empty()
+                    && arg
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"/_.-=:".contains(&byte))
+                {
+                    arg.clone()
+                } else {
+                    format!("'{}'", arg.replace('\'', "'\\''"))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+fn print_outcome(outcome: DscExecutionOutcome, json_mode: bool, command: &[String]) -> ExitCode {
     match outcome {
         DscExecutionOutcome::Converged {
             run_id,
@@ -1178,7 +1683,7 @@ fn print_outcome(outcome: DscExecutionOutcome, json_mode: bool) -> ExitCode {
             resume_scheduled,
             reboot_triggered,
         } => {
-            let resume_command = format!("vget apply --resume {run_id}");
+            let resume_command = format_resume_command(command);
             if json_mode {
                 println!(
                     "{}",
@@ -1196,6 +1701,53 @@ fn print_outcome(outcome: DscExecutionOutcome, json_mode: bool) -> ExitCode {
                 }
             }
             ExitCode::from(3)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_rejects_invalid_scope_and_ensure() {
+        let mut store = StateStore::open(":memory:").unwrap();
+        for (id, scope, ensure) in [
+            ("bad-scope", "machine", "present"),
+            ("bad-ensure", "global", "unknown"),
+        ] {
+            let run = DscRunRecord {
+                run_id: id.into(),
+                profile_id: "profile".into(),
+                profile_sha256: "digest".into(),
+                profile_path: None,
+                status: vaelget_state::DscRunStatus::Running,
+                reboot_policy: "defer".into(),
+                reboot_reason: None,
+                started_at: "1".into(),
+                updated_at: "1".into(),
+                boot_id: None,
+                resume_scope: None,
+                target_triple: "linux-x86_64-gnu".into(),
+            };
+            let step = DscStepRecord {
+                run_id: id.into(),
+                seq: 0,
+                step_id: "pkg".into(),
+                scope: scope.into(),
+                ensure: ensure.into(),
+                status: vaelget_state::DscStepStatus::Pending,
+                action: "install".into(),
+                detail: None,
+                reboot_triggered: false,
+                updated_at: "1".into(),
+                target_version: None,
+            };
+            store.create_dsc_run(&run, &[step]).unwrap();
+            assert!(matches!(
+                StateDscCheckpointStore(&mut store).load_run(id),
+                Err(CoreError::InvalidIdentity(_))
+            ));
         }
     }
 }

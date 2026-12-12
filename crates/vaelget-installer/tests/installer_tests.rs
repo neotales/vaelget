@@ -20,9 +20,9 @@ use vaelget_installer::{
     plan_package, uninstall_package, uninstall_version, verify_package,
 };
 use vaelget_installer::{
-    DscCheckpointStore, DscExecuteOptions, DscExecutionOutcome, DscPlan, DscPlannedStep,
-    DscRunStatus, DscStepAction, DscStepExecutor, DscStepResult, DscStepStatus, RebootDriver,
-    execute_machine_profile, plan_machine_profile,
+    DscCheckpoint, DscCheckpointStore, DscExecuteOptions, DscExecutionOutcome, DscPlan,
+    DscPlannedStep, DscRebootBoundary, DscRunStatus, DscStepAction, DscStepExecutor, DscStepResult,
+    DscStepStatus, RebootDriver, execute_machine_profile, plan_machine_profile,
 };
 use vaelget_manifest::{
     ArchiveFormat, CompletionShell, ExternalSource, FolderDemand, InstallAction, InstallPlan,
@@ -46,6 +46,8 @@ mod dsc_tests {
         plan: Option<DscPlan>,
         steps: BTreeMap<PackageId, DscStepStatus>,
         status: Option<DscRunStatus>,
+        boot_id: Option<String>,
+        resume_scope: Option<InstallScope>,
         events: Rc<RefCell<Vec<String>>>,
     }
     impl DscCheckpointStore for Store {
@@ -54,11 +56,17 @@ mod dsc_tests {
             self.plan = Some(plan.clone());
             Ok(())
         }
-        fn load_run(
-            &self,
-            _: &str,
-        ) -> Outcome<Option<(DscPlan, BTreeMap<PackageId, DscStepStatus>)>> {
-            Ok(self.plan.clone().map(|p| (p, self.steps.clone())))
+        fn load_run(&self, _: &str) -> Outcome<Option<DscCheckpoint>> {
+            Ok(self.plan.as_ref().map(|plan| DscCheckpoint {
+                profile_id: plan.profile_id().clone(),
+                profile_sha256: plan.profile_sha256().to_owned(),
+                target_triple: plan.target_triple().to_owned(),
+                steps: plan.steps().to_vec(),
+                statuses: self.steps.clone(),
+                status: self.status.unwrap_or(DscRunStatus::Running),
+                boot_id: self.boot_id.clone(),
+                resume_scope: self.resume_scope,
+            }))
         }
         fn update_step(
             &mut self,
@@ -74,6 +82,20 @@ mod dsc_tests {
             self.steps.insert(step.id.clone(), status);
             Ok(())
         }
+        fn record_step_and_status(
+            &mut self,
+            _: &str,
+            step: &DscPlannedStep,
+            _: Option<&str>,
+            boundary: &DscRebootBoundary<'_>,
+        ) -> Outcome<()> {
+            self.events.borrow_mut().push("boundary".into());
+            self.steps.insert(step.id.clone(), DscStepStatus::Completed);
+            self.status = Some(DscRunStatus::AwaitingReboot);
+            self.boot_id = boundary.boot_id.map(str::to_owned);
+            self.resume_scope = boundary.resume_scope;
+            Ok(())
+        }
         fn update_run_status(
             &mut self,
             _: &str,
@@ -82,6 +104,10 @@ mod dsc_tests {
         ) -> Outcome<()> {
             self.events.borrow_mut().push(format!("status:{status:?}"));
             self.status = Some(status);
+            if status == DscRunStatus::Completed {
+                self.boot_id = None;
+                self.resume_scope = None;
+            }
             Ok(())
         }
     }
@@ -120,12 +146,26 @@ mod dsc_tests {
             })
         }
     }
+    #[derive(Default)]
     struct Driver {
         pending: bool,
+        sandboxed: bool,
+        boot: Option<String>,
+        prompt: bool,
         events: Rc<RefCell<Vec<String>>>,
-        clears: Rc<RefCell<Vec<String>>>,
+        clears: Rc<RefCell<Vec<(String, InstallScope)>>>,
     }
     impl RebootDriver for Driver {
+        fn sandboxed(&self) -> bool {
+            self.sandboxed
+        }
+        fn boot_id(&self) -> Option<String> {
+            self.boot.clone()
+        }
+        fn prompt_reboot(&self, _: &str) -> Outcome<bool> {
+            self.events.borrow_mut().push("prompt".into());
+            Ok(self.prompt)
+        }
         fn os_reboot_pending(&self) -> bool {
             self.pending
         }
@@ -138,8 +178,8 @@ mod dsc_tests {
             self.events.borrow_mut().push("schedule".into());
             Ok(Some(format!("mock:{id}")))
         }
-        fn clear_resume_on_boot(&self, id: &str, _: InstallScope) -> Outcome<()> {
-            self.clears.borrow_mut().push(id.into());
+        fn clear_resume_on_boot(&self, id: &str, scope: InstallScope) -> Outcome<()> {
+            self.clears.borrow_mut().push((id.into(), scope));
             Ok(())
         }
         fn trigger_reboot(&self, _: &str) -> Outcome<()> {
@@ -191,6 +231,7 @@ mod dsc_tests {
             profile_path: None,
             reboot_policy: policy,
             resume,
+            ignore_reboot_barrier: false,
             schedule_resume_on_boot: true,
             resume_command: vec!["resume".into()],
         }
@@ -228,6 +269,12 @@ mod dsc_tests {
                 s.os = Some(vec![TargetOs::Windows]);
                 s
             },
+            spec(
+                "needs-other-os",
+                EnsureState::Present,
+                RebootBehavior::None,
+                &["other-os"],
+            ),
         ]);
         let mut e = executor(&[
             ("first", DscStepAction::Install),
@@ -238,21 +285,19 @@ mod dsc_tests {
         ]);
         let plan = plan_machine_profile(&p, &target(), &e).unwrap();
         assert!(
-            plan.steps
+            plan.steps()
                 .iter()
                 .position(|s| s.id.as_str() == "first")
                 .unwrap()
                 < plan
-                    .steps
+                    .steps()
                     .iter()
                     .position(|s| s.id.as_str() == "last")
                     .unwrap()
         );
-        assert!(
-            plan.steps
-                .iter()
-                .any(|s| s.action == DscStepAction::SkipOsMismatch)
-        );
+        assert!(plan.steps().iter().any(
+            |s| s.id.as_str() == "needs-other-os" && s.action == DscStepAction::SkipOsMismatch
+        ));
         let events = Rc::new(RefCell::new(vec![]));
         let mut store = Store {
             events: events.clone(),
@@ -268,6 +313,7 @@ mod dsc_tests {
                 pending: false,
                 events,
                 clears: Rc::new(RefCell::new(vec![])),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -275,7 +321,7 @@ mod dsc_tests {
             out,
             DscExecutionOutcome::Converged {
                 applied: 4,
-                skipped: 2,
+                skipped: 3,
                 ..
             }
         ));
@@ -284,7 +330,7 @@ mod dsc_tests {
 
     #[test]
     fn defer_resume_skips_completed_step_and_clears_registration() {
-        let p = profile(vec![
+        let mut p = profile(vec![
             spec("before", EnsureState::Present, RebootBehavior::None, &[]),
             spec(
                 "restart",
@@ -300,8 +346,8 @@ mod dsc_tests {
             ),
         ]);
         let mut e = executor(&[]);
-        let restart = e.reboot.clone();
-        let _ = restart;
+        p.packages[1].scope = Some(InstallScope::User);
+        p.packages[2].scope = Some(InstallScope::Global);
         let plan = plan_machine_profile(&p, &target(), &e).unwrap();
         let events = Rc::new(RefCell::new(vec![]));
         let clears = Rc::new(RefCell::new(vec![]));
@@ -309,6 +355,8 @@ mod dsc_tests {
             pending: false,
             events: events.clone(),
             clears: clears.clone(),
+            sandboxed: true,
+            ..Default::default()
         };
         let mut store = Store {
             events: events.clone(),
@@ -331,18 +379,20 @@ mod dsc_tests {
             Some(&DscStepStatus::Completed)
         );
         assert_eq!(e.ran.borrow().as_slice(), ["before", "restart"]);
-        let out = execute_machine_profile(
-            &p,
-            &plan,
-            &options(RebootPolicy::Defer, true),
-            &mut store,
-            &mut e,
-            &driver,
-        )
-        .unwrap();
+        e.actions
+            .insert("before".into(), DscStepAction::AlreadyConverged);
+        e.actions
+            .insert("restart".into(), DscStepAction::AlreadyConverged);
+        let plan = plan_machine_profile(&p, &target(), &e).unwrap();
+        let mut resume = options(RebootPolicy::Defer, true);
+        resume.schedule_resume_on_boot = false;
+        let out = execute_machine_profile(&p, &plan, &resume, &mut store, &mut e, &driver).unwrap();
         assert!(matches!(out, DscExecutionOutcome::Converged { .. }));
         assert_eq!(e.ran.borrow().as_slice(), ["before", "restart", "after"]);
-        assert_eq!(clears.borrow().as_slice(), ["run-1"]);
+        assert_eq!(
+            clears.borrow().as_slice(),
+            [("run-1".into(), InstallScope::User)]
+        );
     }
 
     #[test]
@@ -378,7 +428,7 @@ mod dsc_tests {
                 &Driver {
                     pending: false,
                     events: events.clone(),
-                    clears: Rc::new(RefCell::new(vec![]))
+                    ..Default::default()
                 }
             )
             .unwrap(),
@@ -388,15 +438,181 @@ mod dsc_tests {
             }
         ));
         let events = events.borrow();
-        let persisted = events
-            .iter()
-            .position(|x| x == "step:restart:Completed")
-            .unwrap();
+        let persisted = events.iter().position(|x| x == "boundary").unwrap();
         assert!(persisted < events.iter().position(|x| x == "schedule").unwrap());
         assert!(
             events.iter().position(|x| x == "schedule").unwrap()
                 < events.iter().position(|x| x == "trigger").unwrap()
         );
+    }
+
+    #[test]
+    fn prompt_commits_final_step_before_asking_and_respects_the_answer() {
+        for prompt in [false, true] {
+            let p = profile(vec![spec(
+                "restart",
+                EnsureState::Present,
+                RebootBehavior::None,
+                &[],
+            )]);
+            let mut e = executor(&[]);
+            e.reboot.insert("restart".into(), true);
+            let plan = plan_machine_profile(&p, &target(), &e).unwrap();
+            let events = Rc::new(RefCell::new(vec![]));
+            let mut store = Store {
+                events: events.clone(),
+                ..Default::default()
+            };
+            let driver = Driver {
+                events: events.clone(),
+                prompt,
+                ..Default::default()
+            };
+            let out = execute_machine_profile(
+                &p,
+                &plan,
+                &options(RebootPolicy::Prompt, false),
+                &mut store,
+                &mut e,
+                &driver,
+            )
+            .unwrap();
+            assert!(matches!(out, DscExecutionOutcome::RebootRequired {
+                remaining_steps: 0, reboot_triggered, ..
+            } if reboot_triggered == prompt));
+            let events = events.borrow();
+            let boundary = events.iter().position(|event| event == "boundary").unwrap();
+            let asked = events.iter().position(|event| event == "prompt").unwrap();
+            assert!(boundary < asked);
+            assert_eq!(
+                events.iter().position(|event| event == "trigger"),
+                prompt.then_some(asked + 1)
+            );
+        }
+    }
+
+    #[test]
+    fn reboot_barrier_rejects_same_boot_and_allows_override_or_changed_boot() {
+        for ignore_reboot_barrier in [false, true] {
+            let p = profile(vec![spec(
+                "restart",
+                EnsureState::Present,
+                RebootBehavior::Required,
+                &[],
+            )]);
+            let mut e = executor(&[]);
+            let plan = plan_machine_profile(&p, &target(), &e).unwrap();
+            let mut store = Store::default();
+            let mut driver = Driver {
+                boot: Some("boot-1".into()),
+                ..Default::default()
+            };
+            execute_machine_profile(
+                &p,
+                &plan,
+                &options(RebootPolicy::Defer, false),
+                &mut store,
+                &mut e,
+                &driver,
+            )
+            .unwrap();
+            assert_eq!(store.boot_id.as_deref(), Some("boot-1"));
+            e.actions
+                .insert("restart".into(), DscStepAction::AlreadyConverged);
+            let plan = plan_machine_profile(&p, &target(), &e).unwrap();
+            let mut resume = options(RebootPolicy::Defer, true);
+            let error = execute_machine_profile(&p, &plan, &resume, &mut store, &mut e, &driver)
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("reboot first or pass --ignore-reboot-barrier")
+            );
+            assert_eq!(store.status, Some(DscRunStatus::AwaitingReboot));
+            resume.ignore_reboot_barrier = ignore_reboot_barrier;
+            if !ignore_reboot_barrier {
+                driver.boot = Some("boot-2".into());
+            }
+            assert!(matches!(
+                execute_machine_profile(&p, &plan, &resume, &mut store, &mut e, &driver).unwrap(),
+                DscExecutionOutcome::Converged { applied: 0, .. }
+            ));
+            assert_eq!(e.ran.borrow().as_slice(), ["restart"]);
+        }
+    }
+
+    #[test]
+    fn mixed_scope_host_run_checkpoints_without_registering_or_rebooting() {
+        let mut p = profile(vec![
+            spec(
+                "restart",
+                EnsureState::Present,
+                RebootBehavior::Required,
+                &[],
+            ),
+            spec(
+                "after",
+                EnsureState::Present,
+                RebootBehavior::None,
+                &["restart"],
+            ),
+        ]);
+        p.packages[0].scope = Some(InstallScope::User);
+        p.packages[1].scope = Some(InstallScope::Global);
+        let mut e = executor(&[]);
+        let plan = plan_machine_profile(&p, &target(), &e).unwrap();
+        let mut store = Store::default();
+        let driver = Driver::default();
+        let error = execute_machine_profile(
+            &p,
+            &plan,
+            &options(RebootPolicy::Auto, false),
+            &mut store,
+            &mut e,
+            &driver,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("resume run run-1 manually"));
+        assert_eq!(store.status, Some(DscRunStatus::AwaitingReboot));
+        assert_eq!(store.resume_scope, None);
+        assert!(driver.events.borrow().is_empty());
+    }
+
+    #[test]
+    fn resumed_interrupted_effect_conservatively_checkpoints_a_reboot() {
+        let p = profile(vec![spec(
+            "install",
+            EnsureState::Present,
+            RebootBehavior::None,
+            &[],
+        )]);
+        let mut e = executor(&[]);
+        let plan = plan_machine_profile(&p, &target(), &e).unwrap();
+        let mut store = Store {
+            plan: Some(plan),
+            steps: [(PackageId::new("install").unwrap(), DscStepStatus::Running)].into(),
+            ..Default::default()
+        };
+        e.actions
+            .insert("install".into(), DscStepAction::AlreadyConverged);
+        let plan = plan_machine_profile(&p, &target(), &e).unwrap();
+        let outcome = execute_machine_profile(
+            &p,
+            &plan,
+            &options(RebootPolicy::Defer, true),
+            &mut store,
+            &mut e,
+            &Driver::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            DscExecutionOutcome::RebootRequired {
+                remaining_steps: 0,
+                ..
+            }
+        ));
+        assert!(e.ran.borrow().is_empty());
     }
 
     #[test]
@@ -428,6 +644,7 @@ mod dsc_tests {
                 pending: false,
                 events: Rc::new(RefCell::new(vec![])),
                 clears: Rc::new(RefCell::new(vec![])),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -472,6 +689,7 @@ mod dsc_tests {
                     pending,
                     events: Rc::new(RefCell::new(vec![])),
                     clears: Rc::new(RefCell::new(vec![])),
+                    ..Default::default()
                 },
             )
             .unwrap();

@@ -179,6 +179,9 @@ enum Commands {
         resume: Option<Option<String>>,
         #[arg(long)]
         resume_on_boot: bool,
+        /// Resume even if this machine has not rebooted since the checkpoint.
+        #[arg(long, requires = "resume")]
+        ignore_reboot_barrier: bool,
         #[arg(long, num_args = 0..=1)]
         status: Option<Option<String>>,
         #[arg(long = "var", value_name = "KEY=VALUE")]

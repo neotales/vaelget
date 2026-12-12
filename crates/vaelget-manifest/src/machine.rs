@@ -1,5 +1,5 @@
 //! Desired machine state profiles.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::str::FromStr;
 
@@ -273,7 +273,21 @@ impl MachineProfile {
                 self.schema_version
             )));
         }
-        let mut indexes = BTreeMap::new();
+        let mut registries = HashSet::new();
+        for registry in &self.registries {
+            if registry.name.trim().is_empty() || registry.location.trim().is_empty() {
+                return Err(CoreError::Manifest(
+                    "registry name and location must not be empty".into(),
+                ));
+            }
+            if !registries.insert(&registry.name) {
+                return Err(CoreError::Manifest(format!(
+                    "duplicate registry name {}",
+                    registry.name
+                )));
+            }
+        }
+        let mut indexes = HashMap::new();
         for (i, p) in self.packages.iter().enumerate() {
             if indexes.insert(&p.id, i).is_some() {
                 return Err(CoreError::Manifest(format!(
@@ -281,7 +295,22 @@ impl MachineProfile {
                     p.id
                 )));
             }
-            if let DesiredPackageSource::Vpkg { path, .. } = &p.source {
+            if let DesiredPackageSource::Vpkg { path, registry, .. } = &p.source {
+                if path.is_some() && registry.is_some() {
+                    return Err(CoreError::Manifest(format!(
+                        "{} specifies both path and registry",
+                        p.id
+                    )));
+                }
+                if registry
+                    .as_ref()
+                    .is_some_and(|name| !registries.contains(name))
+                {
+                    return Err(CoreError::Manifest(format!(
+                        "unknown registry for {}",
+                        p.id
+                    )));
+                }
                 if let Some(path) = path {
                     validate_relative_path(path)?;
                 }
@@ -293,6 +322,13 @@ impl MachineProfile {
                         ))
                     })?;
                 }
+            } else if let DesiredPackageSource::Ospm { package, .. } = &p.source
+                && package.trim().is_empty()
+            {
+                return Err(CoreError::Manifest(format!(
+                    "empty OS package name for {}",
+                    p.id
+                )));
             }
         }
         for p in &self.packages {
@@ -305,60 +341,62 @@ impl MachineProfile {
                 }
             }
         }
-        let mut states = vec![0u8; self.packages.len()];
-        let mut stack = Vec::new();
-        for i in 0..self.packages.len() {
-            self.visit(i, &indexes, &mut states, &mut stack)?;
-        }
+        self.topological_order(&indexes)?;
         Ok(())
     }
-    fn visit(
-        &self,
-        i: usize,
-        indexes: &BTreeMap<&PackageId, usize>,
-        states: &mut [u8],
-        stack: &mut Vec<usize>,
-    ) -> Outcome<()> {
-        if states[i] == 2 {
-            return Ok(());
+    fn topological_order(&self, indexes: &HashMap<&PackageId, usize>) -> Outcome<Vec<usize>> {
+        let mut incoming = vec![0usize; self.packages.len()];
+        let mut outgoing = vec![Vec::new(); self.packages.len()];
+        for (i, package) in self.packages.iter().enumerate() {
+            for dependency in &package.depends_on {
+                let Some(&parent) = indexes.get(dependency) else {
+                    return Err(CoreError::Manifest(format!(
+                        "unknown depends_on {dependency} for {}",
+                        package.id
+                    )));
+                };
+                incoming[i] += 1;
+                outgoing[parent].push(i);
+            }
         }
-        if states[i] == 1 {
-            let start = stack
-                .iter()
-                .position(|&x| x == i)
-                .expect("visiting node in stack");
-            let path = stack[start..]
-                .iter()
-                .chain(std::iter::once(&i))
-                .map(|&n| self.packages[n].id.to_string())
-                .collect::<Vec<_>>()
-                .join(" -> ");
-            return Err(CoreError::Manifest(format!("depends_on cycle: {path}")));
+        let mut ready: VecDeque<_> = (0..incoming.len()).filter(|&i| incoming[i] == 0).collect();
+        let mut order = Vec::with_capacity(incoming.len());
+        while let Some(i) = ready.pop_front() {
+            order.push(i);
+            for &child in &outgoing[i] {
+                incoming[child] -= 1;
+                if incoming[child] == 0 {
+                    ready.push_back(child);
+                }
+            }
         }
-        states[i] = 1;
-        stack.push(i);
-        for dep in &self.packages[i].depends_on {
-            self.visit(indexes[dep], indexes, states, stack)?;
+        if order.len() != self.packages.len() {
+            return Err(CoreError::Manifest("depends_on cycle".into()));
         }
-        stack.pop();
-        states[i] = 2;
-        Ok(())
+        Ok(order)
+    }
+    /// Return all packages in dependency order, including target-mismatched entries.
+    pub fn ordered_packages(&self) -> Outcome<Vec<&DesiredPackageSpec>> {
+        self.validate()?;
+        let indexes = self
+            .packages
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (&p.id, i))
+            .collect();
+        Ok(self
+            .topological_order(&indexes)?
+            .into_iter()
+            .map(|i| &self.packages[i])
+            .collect())
     }
     /// Stable topological order, filtering entries not matching the target.
     pub fn ordered_packages_for_target(
         &self,
         target: &TargetTriple,
     ) -> Outcome<Vec<&DesiredPackageSpec>> {
-        self.validate()?;
-        let mut done = BTreeSet::new();
         let mut result = Vec::new();
-        while done.len() < self.packages.len() {
-            let p = self
-                .packages
-                .iter()
-                .find(|p| !done.contains(&p.id) && p.depends_on.iter().all(|d| done.contains(d)))
-                .expect("validated acyclic graph");
-            done.insert(p.id.clone());
+        for p in self.ordered_packages()? {
             if p.os
                 .as_ref()
                 .is_none_or(|os| os.iter().any(|x| x.matches(target.os)))

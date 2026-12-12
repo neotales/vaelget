@@ -1,5 +1,5 @@
 //! Machine profile planning and resumable convergence.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use vaelget_core::{CoreError, InstallScope, Outcome, PackageId, TargetTriple, sha256_hex};
@@ -9,6 +9,22 @@ use vaelget_manifest::{
 
 /// Platform operations required at a reboot boundary.
 pub trait RebootDriver {
+    /// Whether registration and reboot operations are isolated from the host.
+    fn sandboxed(&self) -> bool {
+        false
+    }
+    /// Returns a stable identifier for this boot if the platform exposes one.
+    fn boot_id(&self) -> Option<String> {
+        None
+    }
+    /// Ask whether to reboot now. Non-interactive drivers defer by default.
+    fn prompt_reboot(&self, _reason: &str) -> Outcome<bool> {
+        Ok(false)
+    }
+    /// Check whether unattended execution can preserve the requested scope.
+    fn validate_resume_scope(&self, _scope: InstallScope) -> Outcome<()> {
+        Ok(())
+    }
     /// Returns whether the operating system has a reboot pending.
     fn os_reboot_pending(&self) -> bool;
     /// Arrange for the supplied command to resume a run after boot.
@@ -18,7 +34,7 @@ pub trait RebootDriver {
         resume_command: &[String],
         scope: InstallScope,
     ) -> Outcome<Option<String>>;
-    /// Remove the resume-on-boot registration for a run.
+    /// Remove exactly the named registration, succeeding if it is already absent.
     fn clear_resume_on_boot(&self, run_id: &str, scope: InstallScope) -> Outcome<()>;
     /// Request an operating-system reboot.
     fn trigger_reboot(&self, reason: &str) -> Outcome<()>;
@@ -36,6 +52,9 @@ pub struct PlatformRebootDriver {
 pub struct NoopRebootDriver;
 
 impl RebootDriver for NoopRebootDriver {
+    fn sandboxed(&self) -> bool {
+        true
+    }
     fn os_reboot_pending(&self) -> bool {
         false
     }
@@ -56,6 +75,35 @@ impl RebootDriver for NoopRebootDriver {
 }
 
 impl RebootDriver for PlatformRebootDriver {
+    fn sandboxed(&self) -> bool {
+        self.sandboxed
+    }
+
+    fn boot_id(&self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        if !self.sandboxed {
+            return std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                .ok()
+                .map(|id| id.trim().to_owned())
+                .filter(|id| !id.is_empty());
+        }
+        None
+    }
+
+    fn validate_resume_scope(&self, scope: InstallScope) -> Outcome<()> {
+        if !self.sandboxed && !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            return Err(CoreError::Installer(
+                "resume-on-boot is unsupported on this platform".into(),
+            ));
+        }
+        if !self.sandboxed && scope == InstallScope::Global && !cfg!(target_os = "linux") {
+            return Err(CoreError::Installer(
+                "global resume-on-boot cannot preserve elevation on this platform".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn os_reboot_pending(&self) -> bool {
         if self.sandboxed {
             return false;
@@ -84,6 +132,13 @@ impl RebootDriver for PlatformRebootDriver {
         resume_command: &[String],
         scope: InstallScope,
     ) -> Outcome<Option<String>> {
+        validate_resume_argument(run_id)?;
+        for arg in resume_command {
+            validate_resume_argument(arg)?;
+        }
+        if resume_command.is_empty() {
+            return Err(CoreError::Installer("resume command is empty".into()));
+        }
         if self.sandboxed {
             if let Some(dir) = &self.sandbox_dir {
                 std::fs::create_dir_all(dir)?;
@@ -96,13 +151,14 @@ impl RebootDriver for PlatformRebootDriver {
             }
             return Ok(Some(format!("sandbox:{run_id}")));
         }
-        let command = resume_command
-            .iter()
-            .map(|part| format!("'{}'", part.replace('\'', "'\\''")))
-            .collect::<Vec<_>>()
-            .join(" ");
+        self.validate_resume_scope(scope)?;
         #[cfg(target_os = "linux")]
         {
+            let command = resume_command
+                .iter()
+                .map(|part| quote_systemd_argument(part))
+                .collect::<Outcome<Vec<_>>>()?
+                .join(" ");
             let (base, suffix) = if scope == InstallScope::Global {
                 (PathBuf::from("/etc/systemd/system"), "system")
             } else {
@@ -117,7 +173,8 @@ impl RebootDriver for PlatformRebootDriver {
             std::fs::write(
                 &path,
                 format!(
-                    "[Unit]\nDescription=Resume vaelget run {run_id}\n[Service]\nType=oneshot\nExecStart={command}\n[Install]\nWantedBy=default.target\n"
+                    "[Unit]\nDescription=Resume vaelget run {}\n[Service]\nType=oneshot\nExecStart={command}\n[Install]\nWantedBy=default.target\n",
+                    safe_run_id(run_id)
                 ),
             )?;
             let wants = base.join("default.target.wants");
@@ -152,6 +209,11 @@ impl RebootDriver for PlatformRebootDriver {
         }
         #[cfg(windows)]
         {
+            let command = resume_command
+                .iter()
+                .map(|part| quote_windows_argument(part))
+                .collect::<Outcome<Vec<_>>>()?
+                .join(" ");
             use winreg::{
                 RegKey,
                 enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE},
@@ -176,7 +238,7 @@ impl RebootDriver for PlatformRebootDriver {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
-            let _ = (run_id, command, scope);
+            let _ = (run_id, resume_command, scope);
             Err(CoreError::Installer(
                 "resume-on-boot is unsupported on this platform".into(),
             ))
@@ -210,6 +272,7 @@ impl RebootDriver for PlatformRebootDriver {
             }
             #[cfg(target_os = "macos")]
             {
+                let _ = scope;
                 let path = std::env::var_os("HOME")
                     .map(PathBuf::from)
                     .ok_or_else(|| CoreError::Installer("HOME is not set".into()))?
@@ -275,6 +338,72 @@ impl RebootDriver for PlatformRebootDriver {
     }
 }
 
+fn validate_resume_argument(value: &str) -> Outcome<()> {
+    if value.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+        return Err(CoreError::Installer(
+            "resume arguments must not contain CR, LF, or NUL".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Encode one argument for a systemd ExecStart command, without invoking a shell.
+pub fn quote_systemd_argument(value: &str) -> Outcome<String> {
+    validate_resume_argument(value)?;
+    Ok(format!(
+        "\"{}\"",
+        value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('$', "$$")
+            .replace('%', "%%")
+    ))
+}
+
+/// Encode one argument using Windows command-line parsing rules.
+pub fn quote_windows_argument(value: &str) -> Outcome<String> {
+    validate_resume_argument(value)?;
+    let mut result = String::from("\"");
+    let mut slashes = 0;
+    for c in value.chars() {
+        if c == '\\' {
+            slashes += 1;
+        } else {
+            if c == '"' {
+                result.push_str(&"\\".repeat(slashes * 2 + 1));
+            } else {
+                result.push_str(&"\\".repeat(slashes));
+            }
+            result.push(c);
+            slashes = 0;
+        }
+    }
+    result.push_str(&"\\".repeat(slashes * 2));
+    result.push('"');
+    Ok(result)
+}
+
+#[cfg(test)]
+mod quoting_tests {
+    use super::{quote_systemd_argument, quote_windows_argument};
+
+    #[test]
+    fn platform_argument_quoting_and_control_characters() {
+        assert_eq!(
+            quote_systemd_argument("a b\\\"%$").unwrap(),
+            "\"a b\\\\\\\"%%$$\""
+        );
+        assert_eq!(
+            quote_windows_argument("a b\\\"%$\\").unwrap(),
+            "\"a b\\\\\\\"%$\\\\\""
+        );
+        for value in ["a\nb", "a\rb", "a\0b"] {
+            assert!(quote_systemd_argument(value).is_err());
+            assert!(quote_windows_argument(value).is_err());
+        }
+    }
+}
+
 fn safe_run_id(run_id: &str) -> String {
     run_id
         .chars()
@@ -296,6 +425,7 @@ fn xml_escape(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn remove_if_exists(path: &Path) -> Outcome<()> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -345,12 +475,32 @@ pub struct DscPlannedStep {
 #[derive(Clone, Debug, PartialEq)]
 /// Validated, dependency-ordered machine plan.
 pub struct DscPlan {
+    profile_id: PackageId,
+    profile_sha256: String,
+    target_triple: String,
+    steps: Vec<DscPlannedStep>,
+}
+
+impl DscPlan {
     /// Identifier of the source machine profile.
-    pub profile_id: PackageId,
+    pub fn profile_id(&self) -> &PackageId {
+        &self.profile_id
+    }
+
     /// SHA-256 digest of the serialized profile.
-    pub profile_sha256: String,
+    pub fn profile_sha256(&self) -> &str {
+        &self.profile_sha256
+    }
+
+    /// Platform selected when planning.
+    pub fn target_triple(&self) -> &str {
+        &self.target_triple
+    }
+
     /// Dependency-ordered planned package steps.
-    pub steps: Vec<DscPlannedStep>,
+    pub fn steps(&self) -> &[DscPlannedStep] {
+        &self.steps
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -369,6 +519,8 @@ pub struct DscStepResult {
 pub enum DscStepStatus {
     /// Not yet executed.
     Pending,
+    /// The executor may have applied external changes.
+    Running,
     /// Successfully executed.
     Completed,
     /// Intentionally not executed.
@@ -392,16 +544,43 @@ pub enum DscRunStatus {
     Failed,
 }
 
+/// Saved run identity, original plan steps, and current execution state.
+pub struct DscCheckpoint {
+    /// Identifier of the original profile.
+    pub profile_id: PackageId,
+    /// Digest of the original profile.
+    pub profile_sha256: String,
+    /// Platform selected by the original plan.
+    pub target_triple: String,
+    /// Original steps in plan order, including their resolved versions.
+    pub steps: Vec<DscPlannedStep>,
+    /// Most recent status of each step.
+    pub statuses: BTreeMap<PackageId, DscStepStatus>,
+    /// Most recent status of the run.
+    pub status: DscRunStatus,
+    /// Boot identity recorded with the last reboot boundary, if available.
+    pub boot_id: Option<String>,
+    /// Exact scope of the outstanding registration, if any.
+    pub resume_scope: Option<InstallScope>,
+}
+
+/// Durable metadata for an awaiting-reboot transition.
+pub struct DscRebootBoundary<'a> {
+    /// Explanation for pausing at this step.
+    pub reason: &'a str,
+    /// Boot identity before reboot, if available.
+    pub boot_id: Option<&'a str>,
+    /// Scope to retain for idempotent registration cleanup.
+    pub resume_scope: Option<InstallScope>,
+}
+
 /// Persistence implementations must commit each method before returning.
 pub trait DscCheckpointStore {
     /// Persist a new run and its plan.
     fn create_run(&mut self, options: &DscExecuteOptions, plan: &DscPlan) -> Outcome<()>;
     /// Load a saved plan and per-step status.
-    fn load_run(
-        &self,
-        run_id: &str,
-    ) -> Outcome<Option<(DscPlan, BTreeMap<PackageId, DscStepStatus>)>>;
-    /// Persist a step status and any reboot boundary.
+    fn load_run(&self, run_id: &str) -> Outcome<Option<DscCheckpoint>>;
+    /// Persist a step status without changing its original planned identity.
     fn update_step(
         &mut self,
         run_id: &str,
@@ -410,7 +589,15 @@ pub trait DscCheckpointStore {
         detail: Option<&str>,
         reboot_triggered: bool,
     ) -> Outcome<()>;
-    /// Persist the overall run status.
+    /// Atomically commit step completion and the run's awaiting-reboot metadata.
+    fn record_step_and_status(
+        &mut self,
+        run_id: &str,
+        step: &DscPlannedStep,
+        detail: Option<&str>,
+        boundary: &DscRebootBoundary<'_>,
+    ) -> Outcome<()>;
+    /// Persist the overall run status. Keep the registration scope until completion.
     fn update_run_status(
         &mut self,
         run_id: &str,
@@ -428,7 +615,22 @@ pub trait DscStepExecutor {
         resolved_scope: InstallScope,
         target: &TargetTriple,
     ) -> Outcome<(DscStepAction, Option<String>, Option<String>)>;
-    /// Execute a planned step.
+    /// Check convergence of a previously completed or skipped step on resume.
+    fn verify_completed_step(
+        &self,
+        original: &DscPlannedStep,
+        current: &DscPlannedStep,
+        _spec: &DesiredPackageSpec,
+    ) -> bool {
+        (current.action == DscStepAction::SkipOsMismatch && original.action == current.action)
+            || (current.action == DscStepAction::AlreadyConverged
+                && original
+                    .target_version
+                    .as_ref()
+                    .is_none_or(|version| current.current_version.as_ref() == Some(version)))
+    }
+    /// Execute a planned step. An interrupted effect may be retried; implementations
+    /// must inspect current state before repeating a non-idempotent effect.
     fn execute_step(
         &mut self,
         step: &DscPlannedStep,
@@ -436,7 +638,7 @@ pub trait DscStepExecutor {
     ) -> Outcome<DscStepResult>;
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 /// Controls run creation, reboot handling, and resume behavior.
 pub struct DscExecuteOptions {
     /// Stable identifier for this convergence run.
@@ -447,6 +649,8 @@ pub struct DscExecuteOptions {
     pub reboot_policy: RebootPolicy,
     /// Resume an existing checkpoint instead of creating a run.
     pub resume: bool,
+    /// Allow resume on the same boot even if a reboot is still required.
+    pub ignore_reboot_barrier: bool,
     /// Register boot-time continuation at reboot boundaries.
     pub schedule_resume_on_boot: bool,
     /// Command used by the boot-time continuation.
@@ -486,22 +690,32 @@ pub enum DscExecutionOutcome {
     },
 }
 
-/// Validate and order the profile, including target-mismatched steps.
+/// Reject an awaiting-reboot checkpoint from the current boot unless overridden.
+pub fn verify_dsc_reboot_barrier(
+    saved_boot: Option<&str>,
+    ignore_reboot_barrier: bool,
+    driver: &impl RebootDriver,
+) -> Outcome<()> {
+    if !ignore_reboot_barrier
+        && let Some(saved_boot) = saved_boot
+        && driver.boot_id().as_deref() == Some(saved_boot)
+    {
+        return Err(CoreError::Installer(
+            "DSC run is awaiting a reboot; reboot first or pass --ignore-reboot-barrier".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate and order the profile. Steps with filtered prerequisites are also skipped.
 pub fn plan_machine_profile(
     profile: &MachineProfile,
     target: &TargetTriple,
     executor: &impl DscStepExecutor,
 ) -> Outcome<DscPlan> {
-    profile.validate()?;
-    let mut done = BTreeSet::new();
     let mut steps = Vec::new();
-    while done.len() < profile.packages.len() {
-        let spec = profile
-            .packages
-            .iter()
-            .find(|p| !done.contains(&p.id) && p.depends_on.iter().all(|d| done.contains(d)))
-            .expect("validated graph");
-        done.insert(spec.id.clone());
+    let mut filtered = std::collections::BTreeSet::new();
+    for spec in profile.ordered_packages()? {
         let scope = spec.scope.unwrap_or(profile.defaults.scope);
         let matches = spec
             .os
@@ -511,11 +725,13 @@ pub fn plan_machine_profile(
                 .arch
                 .as_ref()
                 .is_none_or(|v| v.iter().any(|x| x.matches(target.arch)));
-        let (action, current_version, target_version) = if matches {
-            executor.inspect_step(spec, scope, target)?
-        } else {
-            (DscStepAction::SkipOsMismatch, None, None)
-        };
+        let (action, current_version, target_version) =
+            if matches && !spec.depends_on.iter().any(|id| filtered.contains(id)) {
+                executor.inspect_step(spec, scope, target)?
+            } else {
+                filtered.insert(spec.id.clone());
+                (DscStepAction::SkipOsMismatch, None, None)
+            };
         steps.push(DscPlannedStep {
             seq: steps.len(),
             id: spec.id.clone(),
@@ -533,11 +749,39 @@ pub fn plan_machine_profile(
     Ok(DscPlan {
         profile_id: profile.machine.id.clone(),
         profile_sha256: sha256_hex(&serialized),
+        target_triple: target.to_string(),
         steps,
     })
 }
 
-/// Execute a plan, persisting the reboot boundary before invoking the driver.
+/// Execute a plan from [`plan_machine_profile`]. Resume verifies profile, target,
+/// and step identity before applying remaining work. The reboot checkpoint is
+/// committed before registration, prompt, or reboot; a resumed run removes its
+/// saved registration before reporting completion. Callers must serialize
+/// executions of the same run, including manual and unattended resumes.
+///
+/// Use the same run ID, profile, and target to resume. Replan so completed
+/// steps can be checked against current state:
+///
+/// ```
+/// use vaelget_core::{Outcome, TargetTriple};
+/// use vaelget_installer::{
+///     DscCheckpointStore, DscExecuteOptions, DscExecutionOutcome, DscStepExecutor,
+///     RebootDriver, execute_machine_profile, plan_machine_profile,
+/// };
+/// use vaelget_manifest::MachineProfile;
+///
+/// fn converge(
+///     profile: &MachineProfile,
+///     options: &DscExecuteOptions,
+///     store: &mut impl DscCheckpointStore,
+///     executor: &mut impl DscStepExecutor,
+///     driver: &impl RebootDriver,
+/// ) -> Outcome<DscExecutionOutcome> {
+///     let plan = plan_machine_profile(profile, &TargetTriple::current(), executor)?;
+///     execute_machine_profile(profile, &plan, options, store, executor, driver)
+/// }
+/// ```
 pub fn execute_machine_profile(
     profile: &MachineProfile,
     plan: &DscPlan,
@@ -551,12 +795,18 @@ pub fn execute_machine_profile(
     if plan.profile_id != profile.machine.id || plan.profile_sha256 != sha256_hex(&serialized) {
         return Err(CoreError::Installer("profile does not match plan".into()));
     }
-    let statuses = if options.resume {
-        let (saved, statuses) = store
+    let specs: BTreeMap<_, _> = profile
+        .packages
+        .iter()
+        .map(|spec| (&spec.id, spec))
+        .collect();
+    let (statuses, resume_scope) = if options.resume {
+        let saved = store
             .load_run(&options.run_id)?
             .ok_or_else(|| CoreError::Installer("DSC run not found".into()))?;
         if saved.profile_id != plan.profile_id
             || saved.profile_sha256 != plan.profile_sha256
+            || saved.target_triple != plan.target_triple
             || saved.steps.len() != plan.steps.len()
             || saved.steps.iter().zip(&plan.steps).any(|(saved, planned)| {
                 (saved.seq, &saved.id, saved.scope, saved.ensure)
@@ -564,14 +814,43 @@ pub fn execute_machine_profile(
             })
         {
             return Err(CoreError::Installer(
-                "DSC checkpoint does not match plan".into(),
+                "DSC checkpoint does not match plan or target triple".into(),
             ));
         }
+        if saved.status == DscRunStatus::AwaitingReboot {
+            verify_dsc_reboot_barrier(
+                saved.boot_id.as_deref(),
+                options.ignore_reboot_barrier,
+                driver,
+            )?;
+        }
+        for (original, step) in saved.steps.iter().zip(&plan.steps) {
+            if matches!(
+                saved.statuses.get(&step.id),
+                Some(DscStepStatus::Completed | DscStepStatus::Skipped)
+            ) {
+                if !executor.verify_completed_step(original, step, specs[&step.id]) {
+                    return Err(CoreError::Installer(format!(
+                        "DSC completed step {} no longer matches the desired state",
+                        step.id
+                    )));
+                }
+            } else if (original.action, &original.target_version)
+                != (step.action, &step.target_version)
+                && !(step.action == DscStepAction::AlreadyConverged
+                    && executor.verify_completed_step(original, step, specs[&step.id]))
+            {
+                return Err(CoreError::Installer(format!(
+                    "DSC remaining step {} changed action or resolved version since checkpoint",
+                    step.id
+                )));
+            }
+        }
         store.update_run_status(&options.run_id, DscRunStatus::Running, None)?;
-        statuses
+        (saved.statuses, saved.resume_scope)
     } else {
         store.create_run(options, plan)?;
-        BTreeMap::new()
+        (BTreeMap::new(), None)
     };
     let mut applied = 0;
     let mut skipped = 0;
@@ -584,31 +863,48 @@ pub fn execute_machine_profile(
             skipped += 1;
             continue;
         }
-        let spec = profile
-            .packages
-            .iter()
-            .find(|p| p.id == step.id)
+        let spec = specs
+            .get(&step.id)
             .ok_or_else(|| CoreError::Installer("plan step missing from profile".into()))?;
-        if matches!(
-            step.action,
-            DscStepAction::AlreadyConverged | DscStepAction::SkipOsMismatch
-        ) {
+        let recovered_effect = step.action == DscStepAction::AlreadyConverged
+            && matches!(
+                statuses.get(&step.id),
+                Some(DscStepStatus::Running | DscStepStatus::Failed)
+            );
+        if !recovered_effect
+            && matches!(
+                step.action,
+                DscStepAction::AlreadyConverged | DscStepAction::SkipOsMismatch
+            )
+        {
             store.update_step(&options.run_id, step, DscStepStatus::Skipped, None, false)?;
             skipped += 1;
             continue;
         }
-        let result = match executor.execute_step(step, spec) {
-            Ok(result) => result,
-            Err(err) => {
-                store.update_step(
-                    &options.run_id,
-                    step,
-                    DscStepStatus::Failed,
-                    Some(&err.to_string()),
-                    false,
-                )?;
-                store.update_run_status(&options.run_id, DscRunStatus::Failed, None)?;
-                return Err(err);
+        let result = if recovered_effect {
+            DscStepResult {
+                reboot_required: true,
+                reboot_reason: Some(format!(
+                    "{} converged during an interrupted operation; its reboot requirement is unknown",
+                    step.id
+                )),
+                ..Default::default()
+            }
+        } else {
+            store.update_step(&options.run_id, step, DscStepStatus::Running, None, false)?;
+            match executor.execute_step(step, spec) {
+                Ok(result) => result,
+                Err(err) => {
+                    store.update_step(
+                        &options.run_id,
+                        step,
+                        DscStepStatus::Failed,
+                        Some(&err.to_string()),
+                        false,
+                    )?;
+                    store.update_run_status(&options.run_id, DscRunStatus::Failed, None)?;
+                    return Err(err);
+                }
             }
         };
         applied += 1;
@@ -620,35 +916,76 @@ pub fn execute_machine_profile(
             .or_else(|| step.reason.clone())
             .unwrap_or_else(|| format!("{} requires a reboot", step.id));
         let remaining = plan.steps.len() - index - 1;
-        let stop = reboot
-            && options.reboot_policy != RebootPolicy::Never
-            && (remaining > 0 || step.reboot_behavior == RebootBehavior::Required);
-        store.update_step(
-            &options.run_id,
-            step,
-            DscStepStatus::Completed,
-            result.detail.as_deref(),
-            stop,
-        )?;
+        let stop = reboot && options.reboot_policy != RebootPolicy::Never;
         if reboot {
             reasons.push(reason.clone());
         }
         if stop {
-            store.update_run_status(
+            let registration_scope = resume_scope.unwrap_or(step.scope);
+            let unsafe_registration = options.schedule_resume_on_boot
+                && !driver.sandboxed()
+                && plan.steps.iter().any(|planned| {
+                    planned.action != DscStepAction::SkipOsMismatch
+                        && planned.scope != registration_scope
+                });
+            let registration_check = if unsafe_registration {
+                Err(CoreError::Installer(
+                    "cannot schedule unattended resume across installation scopes".into(),
+                ))
+            } else if options.schedule_resume_on_boot {
+                driver.validate_resume_scope(registration_scope)
+            } else {
+                Ok(())
+            };
+            let schedule = options.schedule_resume_on_boot && registration_check.is_ok();
+            let boot_id = driver.boot_id();
+            let mut boundary = DscRebootBoundary {
+                reason: &reason,
+                boot_id: boot_id.as_deref(),
+                // Record the intended scope before creating the external registration.
+                // Cleanup is idempotent if registration fails or is interrupted.
+                resume_scope: resume_scope.or(schedule.then_some(registration_scope)),
+            };
+            store.record_step_and_status(
                 &options.run_id,
-                DscRunStatus::AwaitingReboot,
-                Some(&reason),
+                step,
+                result.detail.as_deref(),
+                &boundary,
             )?;
-            let scheduled = if options.schedule_resume_on_boot {
-                driver.schedule_resume_on_boot(
-                    &options.run_id,
-                    &options.resume_command,
-                    step.scope,
-                )?
+            if let Err(error) = registration_check {
+                return Err(CoreError::Installer(format!(
+                    "{error}; reboot and resume run {} manually",
+                    options.run_id
+                )));
+            }
+            let scheduled = if schedule {
+                driver
+                    .schedule_resume_on_boot(
+                        &options.run_id,
+                        &options.resume_command,
+                        registration_scope,
+                    )
+                    .map_err(|error| CoreError::Installer(format!(
+                        "resume-on-boot registration failed: {error}; reboot and resume run {} manually",
+                        options.run_id
+                    )))?
             } else {
                 None
             };
-            let triggered = options.reboot_policy == RebootPolicy::Auto;
+            if schedule && scheduled.is_none() && resume_scope.is_none() {
+                boundary.resume_scope = None;
+                store.record_step_and_status(
+                    &options.run_id,
+                    step,
+                    result.detail.as_deref(),
+                    &boundary,
+                )?;
+            }
+            let triggered = match options.reboot_policy {
+                RebootPolicy::Auto => true,
+                RebootPolicy::Prompt => driver.prompt_reboot(&reason)?,
+                _ => false,
+            };
             if triggered {
                 driver.trigger_reboot(&reason)?;
             }
@@ -661,17 +998,16 @@ pub fn execute_machine_profile(
                 reboot_triggered: triggered,
             });
         }
+        store.update_step(
+            &options.run_id,
+            step,
+            DscStepStatus::Completed,
+            result.detail.as_deref(),
+            false,
+        )?;
     }
-    if options.resume && options.schedule_resume_on_boot {
-        for scope in [
-            InstallScope::Project,
-            InstallScope::User,
-            InstallScope::Global,
-        ] {
-            if plan.steps.iter().any(|step| step.scope == scope) {
-                driver.clear_resume_on_boot(&options.run_id, scope)?;
-            }
-        }
+    if let Some(scope) = resume_scope {
+        driver.clear_resume_on_boot(&options.run_id, scope)?;
     }
     store.update_run_status(&options.run_id, DscRunStatus::Completed, None)?;
     Ok(DscExecutionOutcome::Converged {

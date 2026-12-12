@@ -900,7 +900,7 @@ id = "other"
             .iter()
             .map(|p| p.id.as_str())
             .collect::<Vec<_>>(),
-        ["git", "editor", "other"]
+        ["git", "other", "editor"]
     );
     for (raw, format) in [
         (p.to_toml_string().unwrap(), ManifestFormat::Toml),
@@ -925,11 +925,46 @@ fn machine_profile_rejects_invalid_graph_and_paths() {
     assert!(parse(r#"[{"id":"a"},{"id":"a"}]"#).contains("duplicate"));
     assert!(parse(r#"[{"id":"a","depends_on":["b"]}]"#).contains("unknown"));
     assert!(
-        parse(r#"[{"id":"a","depends_on":["b"]},{"id":"b","depends_on":["a"]}]"#)
-            .contains("a -> b -> a")
+        parse(r#"[{"id":"a","depends_on":["b"]},{"id":"b","depends_on":["a"]}]"#).contains("cycle")
     );
     assert!(parse(r#"[{"id":"a","source":{"type":"vpkg","path":"../escape"}}]"#).contains("path"));
     assert!(parse(r#"[{"id":"a","version":"invalid"}]"#).contains("version"));
+}
+
+#[test]
+fn machine_profile_rejects_ambiguous_sources() {
+    use vaelget_manifest::{MachineProfile, ManifestFormat};
+    for raw in [
+        r#"{"machine":{"id":"test"},"registries":[{"name":"r","location":"x"},{"name":"r","location":"y"}]}"#,
+        r#"{"machine":{"id":"test"},"registries":[{"name":"r","location":" "}]}"#,
+        r#"{"machine":{"id":"test"},"packages":[{"id":"a","source":{"type":"vpkg","registry":"missing"}}]}"#,
+        r#"{"machine":{"id":"test"},"registries":[{"name":"r","location":"x"}],"packages":[{"id":"a","source":{"type":"vpkg","path":"a","registry":"r"}}]}"#,
+        r#"{"machine":{"id":"test"},"packages":[{"id":"a","source":{"type":"ospm","provider":"apt","package":" "}}]}"#,
+    ] {
+        assert!(
+            MachineProfile::parse(raw, ManifestFormat::Json).is_err(),
+            "{raw}"
+        );
+    }
+}
+
+#[test]
+fn machine_profile_orders_deep_graph_without_recursion() {
+    use vaelget_manifest::{MachineProfile, ManifestFormat};
+    let mut packages = Vec::new();
+    for i in 0..5000 {
+        packages.push(if i == 0 {
+            r#"{"id":"p0"}"#.to_string()
+        } else {
+            format!(r#"{{"id":"p{i}","depends_on":["p{}"]}}"#, i - 1)
+        });
+    }
+    let raw = format!(
+        r#"{{"machine":{{"id":"test"}},"packages":[{}]}}"#,
+        packages.join(",")
+    );
+    let profile = MachineProfile::parse(&raw, ManifestFormat::Json).unwrap();
+    assert_eq!(profile.ordered_packages().unwrap().len(), 5000);
 }
 
 #[test]

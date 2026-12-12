@@ -23,6 +23,9 @@ fn dsc_checkpoint_lifecycle_and_atomic_creation() {
         reboot_reason: None,
         started_at: "1".into(),
         updated_at: "1".into(),
+        boot_id: None,
+        resume_scope: None,
+        target_triple: "linux-x86_64-gnu".into(),
     };
     let mut step = DscStepRecord {
         run_id: run.run_id.clone(),
@@ -35,6 +38,7 @@ fn dsc_checkpoint_lifecycle_and_atomic_creation() {
         detail: None,
         reboot_triggered: false,
         updated_at: "1".into(),
+        target_version: Some("1.0.0".into()),
     };
     assert!(
         store
@@ -50,13 +54,35 @@ fn dsc_checkpoint_lifecycle_and_atomic_creation() {
     step.status = DscStepStatus::Completed;
     step.reboot_triggered = true;
     step.updated_at = "2".into();
-    store.update_dsc_step("run1", &step).unwrap();
-    store
-        .update_dsc_run_status("run1", DscRunStatus::AwaitingReboot, Some("restart"), "2")
+    // Force the second write to fail after the step update.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_dsc_update BEFORE UPDATE ON dsc_runs \
+         BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+    )
+    .unwrap();
+    let record_boundary = |store: &mut StateStore| {
+        store.record_dsc_step_and_run_status(
+            "run1",
+            &step,
+            DscRunStatus::AwaitingReboot,
+            Some("restart"),
+            Some("boot-1"),
+            Some("user"),
+        )
+    };
+    assert!(record_boundary(&mut store).is_err());
+    let (unchanged, steps) = store.get_dsc_run("run1").unwrap().unwrap();
+    assert_eq!(unchanged, run);
+    assert_eq!(steps[0].status, DscStepStatus::Pending);
+    conn.execute_batch("DROP TRIGGER reject_dsc_update")
         .unwrap();
+    record_boundary(&mut store).unwrap();
     run.status = DscRunStatus::AwaitingReboot;
     run.reboot_reason = Some("restart".into());
     run.updated_at = "2".into();
+    run.boot_id = Some("boot-1".into());
+    run.resume_scope = Some("user".into());
     assert_eq!(
         store.latest_dsc_run(Some("profile")).unwrap(),
         Some((run.clone(), vec![step.clone()]))
@@ -67,6 +93,8 @@ fn dsc_checkpoint_lifecycle_and_atomic_creation() {
     run.status = DscRunStatus::Completed;
     run.reboot_reason = None;
     run.updated_at = "3".into();
+    run.boot_id = None;
+    run.resume_scope = None;
     let mut second = run.clone();
     second.run_id = "run2".into();
     second.profile_id = "other".into();

@@ -216,6 +216,9 @@ fn dsc_reboot_checkpoint_status_resume_and_changed_profile() {
     assert!(!f.root.join("user/bin/post-reboot-app").exists());
     let status = dsc_json(f.run(&["--json", "apply", "--status", id]), 0);
     assert_eq!(status["status"], "awaiting_reboot");
+    assert_eq!(status["resume_scope"], "user");
+    let marker = f.root.join("dsc-resume").join(format!("resume-{id}.json"));
+    assert!(marker.is_file());
     assert_eq!(status["steps"][0]["status"], "completed");
     assert_eq!(status["steps"][1]["status"], "pending");
     fs::write(
@@ -232,10 +235,229 @@ fn dsc_reboot_checkpoint_status_resume_and_changed_profile() {
     fs::write(&profile, REBOOT_PROFILE).unwrap();
     let resumed = dsc_json(f.run(&["--json", "apply", "--resume", id, "--yes"]), 0);
     assert_eq!(resumed["status"], "converged");
+    assert!(!marker.exists());
     assert!(f.root.join("user/bin/post-reboot-app").is_file());
     f.ok(&["verify", "post-reboot-app"]);
     let status = dsc_json(f.run(&["--json", "apply", "--status", id]), 0);
     assert_eq!(status["status"], "completed");
+}
+
+#[test]
+fn dsc_final_step_reboot_prints_a_reusable_resume_command() {
+    let f = DependencyFixture::new();
+    f.publish("driver-pkg", "1.0.0", &[], "reboot_required = true");
+    let project = f.tmp.path().join("project space");
+    fs::create_dir(&project).unwrap();
+    let script = project.join("machine.ts");
+    fs::write(
+        &script,
+        r#"
+export default defineMachineConfig(ctx => ({
+  machine: { id: "final-reboot" },
+  defaults: { scope: "project" },
+  packages: ctx.vars.mode === "name with 'quotes' and $values" ? [{ id: "driver-pkg" }] : []
+}));
+"#,
+    )
+    .unwrap();
+    let result = dsc_json(
+        f.run(&[
+            "--json",
+            "--scope",
+            "project",
+            "--project",
+            project.to_str().unwrap(),
+            "apply",
+            script.to_str().unwrap(),
+            "--var",
+            "mode=name with 'quotes' and $values",
+            "--resume-on-boot",
+            "--reboot-policy",
+            "prompt",
+            "--yes",
+        ]),
+        3,
+    );
+    assert_eq!(result["status"], "reboot_required");
+    assert_eq!(result["remaining_steps"], 0);
+    assert_eq!(result["reboot_triggered"], false);
+    let command = result["resume_command"].as_str().unwrap();
+    for flag in ["--root", "--scope", "--project", "--var=mode="] {
+        assert!(command.contains(flag), "{command}");
+    }
+    #[cfg(unix)]
+    let output = Command::new("sh").args(["-c", command]).output().unwrap();
+    #[cfg(not(unix))]
+    let output = {
+        let id = result["run_id"].as_str().unwrap();
+        let marker = f.root.join("dsc-resume").join(format!("resume-{id}.json"));
+        let args: Vec<String> = serde_json::from_slice(&fs::read(marker).unwrap()).unwrap();
+        Command::new(&args[0]).args(&args[1..]).output().unwrap()
+    };
+    assert_eq!(dsc_json(output, 0)["status"], "converged");
+}
+
+#[test]
+fn dsc_applies_side_by_side_and_removes_only_the_requested_version() {
+    let f = DependencyFixture::new();
+    let profile_text = r#"
+[machine]
+id = "side-by-side-test"
+[[packages]]
+id = "side-tool"
+side_by_side = true
+ensure = "latest"
+"#;
+    let profile = dsc_profile(&f, profile_text);
+    let p = profile.to_str().unwrap();
+    let apply = || dsc_json(f.run(&["--json", "apply", p, "--yes"]), 0);
+    f.publish("side-tool", "1.0.0", &[], "");
+    assert_eq!(apply()["applied"], 1);
+    f.publish("side-tool", "1.1.0", &[], "");
+    assert_eq!(apply()["applied"], 1);
+    assert_eq!(apply()["applied"], 0);
+    let versions = || dsc_json(f.run(&["--json", "versions", "side-tool"]), 0);
+    assert_eq!(versions().as_array().unwrap().len(), 2);
+    fs::write(&profile, profile_text.replace("\"latest\"", "\"absent\"")).unwrap();
+    let rejected = f.run(&["apply", p, "--yes"]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("requires an exact version"));
+    fs::write(
+        &profile,
+        profile_text.replace(
+            "ensure = \"latest\"",
+            "ensure = \"absent\"\nversion = \"=1.0.0\"",
+        ),
+    )
+    .unwrap();
+    assert_eq!(apply()["applied"], 1);
+    assert_eq!(apply()["applied"], 0);
+    assert_eq!(versions()[0]["version"], "1.1.0");
+}
+
+#[test]
+fn dsc_resume_rejects_target_and_pending_version_changes() {
+    let f = DependencyFixture::new();
+    for id in ["driver-pkg", "post-reboot-app"] {
+        f.publish(id, "1.0.0", &[], "");
+    }
+    let profile = dsc_profile(&f, REBOOT_PROFILE);
+    let outcome = dsc_json(
+        f.run(&[
+            "--arch",
+            "x86_64",
+            "--json",
+            "apply",
+            profile.to_str().unwrap(),
+            "--yes",
+        ]),
+        3,
+    );
+    let id = outcome["run_id"].as_str().unwrap();
+    let target_mismatch = f.run(&["--arch", "aarch64", "apply", "--resume", id, "--yes"]);
+    assert!(!target_mismatch.status.success());
+    assert!(String::from_utf8_lossy(&target_mismatch.stderr).contains("checkpoint target triple"));
+    f.publish("post-reboot-app", "1.1.0", &[], "");
+    let version_mismatch = f.run(&["--arch", "x86_64", "apply", "--resume", id, "--yes"]);
+    assert!(!version_mismatch.status.success());
+    assert!(
+        String::from_utf8_lossy(&version_mismatch.stderr)
+            .contains("changed action or resolved version")
+    );
+    assert!(!f.root.join("user/bin/post-reboot-app").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dsc_ospm_checks_presence_trust_and_approval_before_changes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    for (name, script) in [
+        (
+            "dpkg-query",
+            "#!/bin/sh\n\
+             if [ -f \"$FAKE_INSTALLED\" ]; then printf 'test-pkg\\t1.0\\tinstalled\\n'; \
+             else printf 'test-pkg\\t1.0\\tconfig-files\\n'; fi\n",
+        ),
+        (
+            "apt-get",
+            "#!/bin/sh\n\
+             [ \"$1\" = install ] && [ \"$4\" = test-pkg ] || exit 1\n\
+             printf 'installed' > \"$FAKE_INSTALLED\"\n",
+        ),
+    ] {
+        let path = bin.join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let installed = dir.path().join("installed");
+    let profile = dir.path().join("machine.toml");
+    let profile_text = r#"
+[machine]
+id = "ospm-test"
+[[packages]]
+id = "test-pkg"
+source = { type = "ospm", provider = "apt", package = "test-pkg" }
+scope = "global"
+ensure = "present"
+reboot = "required"
+"#;
+    fs::write(&profile, profile_text).unwrap();
+    let config = dir.path().join("vget.toml");
+    let run = |args: &[&str]| {
+        Command::new(vget_bin())
+            .env("PATH", &bin)
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .env("XDG_DATA_HOME", dir.path().join("data"))
+            .env("XDG_STATE_HOME", dir.path().join("state"))
+            .env("FAKE_INSTALLED", &installed)
+            .arg("--config")
+            .arg(&config)
+            .args(["--json", "apply"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let p = profile.to_str().unwrap();
+    for (required, args, message) in [
+        (
+            true,
+            vec![p, "--yes"],
+            "cannot meet DSC signature verification policy",
+        ),
+        (false, vec![p], "requires explicit approval"),
+    ] {
+        fs::write(
+            &config,
+            format!("[trust]\nrequire_signatures = {required}\n"),
+        )
+        .unwrap();
+        let rejected = run(&args);
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains(message));
+        assert!(!installed.exists());
+    }
+    let result = dsc_json(run(&[p, "--yes"]), 3);
+    assert!(installed.is_file());
+    let id = result["run_id"].as_str().unwrap();
+    let barrier = run(&["--resume", id]);
+    assert!(!barrier.status.success());
+    assert!(
+        String::from_utf8_lossy(&barrier.stderr)
+            .contains("reboot first or pass --ignore-reboot-barrier")
+    );
+    assert_eq!(
+        dsc_json(run(&["--resume", id, "--ignore-reboot-barrier"]), 0)["applied"],
+        0
+    );
+    assert_eq!(dsc_json(run(&[p]), 0)["applied"], 0);
+    fs::remove_file(&installed).unwrap();
+    fs::write(&profile, profile_text.replace("\"present\"", "\"absent\"")).unwrap();
+    assert_eq!(dsc_json(run(&[p]), 0)["applied"], 0);
 }
 
 #[test]

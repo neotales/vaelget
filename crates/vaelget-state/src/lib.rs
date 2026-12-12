@@ -77,11 +77,11 @@ const V4_INDEX_DDL: &str =
 const V5_TABLE_DDL: &[(&str, &str)] = &[
     (
         "dsc_runs",
-        "CREATE TABLE dsc_runs(run_id TEXT NOT NULL PRIMARY KEY,profile_id TEXT NOT NULL,profile_sha256 TEXT NOT NULL,profile_path TEXT,status TEXT NOT NULL,reboot_policy TEXT NOT NULL,reboot_reason TEXT,started_at TEXT NOT NULL,updated_at TEXT NOT NULL)",
+        "CREATE TABLE dsc_runs(run_id TEXT NOT NULL PRIMARY KEY,profile_id TEXT NOT NULL,profile_sha256 TEXT NOT NULL,profile_path TEXT,status TEXT NOT NULL,reboot_policy TEXT NOT NULL,reboot_reason TEXT,started_at TEXT NOT NULL,updated_at TEXT NOT NULL,boot_id TEXT,resume_scope TEXT,target_triple TEXT NOT NULL)",
     ),
     (
         "dsc_run_steps",
-        "CREATE TABLE dsc_run_steps(run_id TEXT NOT NULL,seq INTEGER NOT NULL,step_id TEXT NOT NULL,scope TEXT NOT NULL,ensure TEXT NOT NULL,status TEXT NOT NULL,action TEXT NOT NULL,detail TEXT,reboot_triggered INTEGER NOT NULL DEFAULT 0,updated_at TEXT NOT NULL,PRIMARY KEY(run_id,step_id))",
+        "CREATE TABLE dsc_run_steps(run_id TEXT NOT NULL,seq INTEGER NOT NULL,step_id TEXT NOT NULL,scope TEXT NOT NULL,ensure TEXT NOT NULL,status TEXT NOT NULL,action TEXT NOT NULL,detail TEXT,reboot_triggered INTEGER NOT NULL DEFAULT 0,updated_at TEXT NOT NULL,target_version TEXT,PRIMARY KEY(run_id,step_id))",
     ),
 ];
 const V5_INDEX_DDL: &str = "CREATE INDEX idx_dsc_run_steps_run ON dsc_run_steps(run_id,seq)";
@@ -176,8 +176,10 @@ dsc_status! {
 dsc_status! {
     /// Status of a persisted machine configuration step.
     DscStepStatus {
-        /// The step has not yet finished.
+        /// The step has not started.
         Pending => "pending",
+        /// The step may have started applying external changes.
+        Running => "running",
         /// The step completed.
         Completed => "completed",
         /// The step was skipped.
@@ -210,6 +212,12 @@ pub struct DscRunRecord {
     pub started_at: String,
     /// Last update timestamp.
     pub updated_at: String,
+    /// Host boot identity at the last reboot boundary, if available.
+    pub boot_id: Option<String>,
+    /// Scope of the boot registration to clean up when the run completes.
+    pub resume_scope: Option<String>,
+    /// Target platform selected when the run was planned.
+    pub target_triple: String,
 }
 
 /// Persisted checkpoint for one step of a machine configuration run.
@@ -235,6 +243,8 @@ pub struct DscStepRecord {
     pub reboot_triggered: bool,
     /// Last update timestamp.
     pub updated_at: String,
+    /// Resolved package version from the original plan.
+    pub target_version: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -273,7 +283,7 @@ impl StateStore {
             .transaction()
             .map_err(|e| store_error(e, "could not begin DSC run"))?;
         tx.execute(
-            "INSERT INTO dsc_runs VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            "INSERT INTO dsc_runs VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
             rusqlite::params![
                 run.run_id,
                 run.profile_id,
@@ -283,7 +293,10 @@ impl StateStore {
                 run.reboot_policy,
                 run.reboot_reason,
                 run.started_at,
-                run.updated_at
+                run.updated_at,
+                run.boot_id,
+                run.resume_scope,
+                run.target_triple
             ],
         )
         .map_err(|e| store_error(e, "could not create DSC run"))?;
@@ -292,7 +305,7 @@ impl StateStore {
                 return Err(CoreError::InvalidIdentity("DSC step owner mismatch"));
             }
             tx.execute(
-                "INSERT INTO dsc_run_steps VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                "INSERT INTO dsc_run_steps VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                 rusqlite::params![
                     step.run_id,
                     step.seq,
@@ -303,7 +316,8 @@ impl StateStore {
                     step.action,
                     step.detail,
                     step.reboot_triggered,
-                    step.updated_at
+                    step.updated_at,
+                    step.target_version
                 ],
             )
             .map_err(|e| store_error(e, "could not create DSC step"))?;
@@ -314,10 +328,18 @@ impl StateStore {
 
     /// Updates an existing step; mismatched owners and missing steps are errors.
     pub fn update_dsc_step(&mut self, run_id: &str, step: &DscStepRecord) -> Outcome<()> {
+        Self::write_dsc_step(&self.connection, run_id, step)
+    }
+
+    fn write_dsc_step(
+        connection: &rusqlite::Connection,
+        run_id: &str,
+        step: &DscStepRecord,
+    ) -> Outcome<()> {
         if step.run_id != run_id {
             return Err(CoreError::InvalidIdentity("DSC step owner mismatch"));
         }
-        let changed = self.connection.execute("UPDATE dsc_run_steps SET seq=?3,scope=?4,ensure=?5,status=?6,action=?7,detail=?8,reboot_triggered=?9,updated_at=?10 WHERE run_id=?1 AND step_id=?2", rusqlite::params![run_id, step.step_id, step.seq, step.scope, step.ensure, step.status.as_str(), step.action, step.detail, step.reboot_triggered, step.updated_at])
+        let changed = connection.execute("UPDATE dsc_run_steps SET status=?3,detail=?4,reboot_triggered=?5,updated_at=?6 WHERE run_id=?1 AND step_id=?2", rusqlite::params![run_id, step.step_id, step.status.as_str(), step.detail, step.reboot_triggered, step.updated_at])
             .map_err(|e| store_error(e, "could not update DSC step"))?;
         if changed == 0 {
             return Err(CoreError::InvalidIdentity("DSC step not found"));
@@ -325,7 +347,33 @@ impl StateStore {
         Ok(())
     }
 
-    /// Updates the status and reboot reason of an existing run.
+    /// Commits a step and its run transition together, including boot registration metadata.
+    pub fn record_dsc_step_and_run_status(
+        &mut self,
+        run_id: &str,
+        step: &DscStepRecord,
+        status: DscRunStatus,
+        reboot_reason: Option<&str>,
+        boot_id: Option<&str>,
+        resume_scope: Option<&str>,
+    ) -> Outcome<()> {
+        let tx = self
+            .connection
+            .transaction()
+            .map_err(|e| store_error(e, "could not begin DSC checkpoint"))?;
+        Self::write_dsc_step(&tx, run_id, step)?;
+        let changed = tx.execute(
+            "UPDATE dsc_runs SET status=?2,reboot_reason=?3,boot_id=?4,resume_scope=?5,updated_at=?6 WHERE run_id=?1",
+            rusqlite::params![run_id, status.as_str(), reboot_reason, boot_id, resume_scope, step.updated_at],
+        ).map_err(|e| store_error(e, "could not update DSC checkpoint"))?;
+        if changed == 0 {
+            return Err(CoreError::InvalidIdentity("DSC run not found"));
+        }
+        tx.commit()
+            .map_err(|e| store_error(e, "could not commit DSC checkpoint"))
+    }
+
+    /// Updates the status and reboot reason; completion also discards reboot metadata.
     pub fn update_dsc_run_status(
         &mut self,
         run_id: &str,
@@ -336,7 +384,7 @@ impl StateStore {
         let changed = self
             .connection
             .execute(
-                "UPDATE dsc_runs SET status=?2,reboot_reason=?3,updated_at=?4 WHERE run_id=?1",
+                "UPDATE dsc_runs SET status=?2,reboot_reason=?3,updated_at=?4,boot_id=CASE WHEN ?2='completed' THEN NULL ELSE boot_id END,resume_scope=CASE WHEN ?2='completed' THEN NULL ELSE resume_scope END WHERE run_id=?1",
                 rusqlite::params![run_id, status.as_str(), reboot_reason, updated_at],
             )
             .map_err(|e| store_error(e, "could not update DSC run"))?;
@@ -346,20 +394,34 @@ impl StateStore {
         Ok(())
     }
 
-    /// Loads a run and its steps ordered by sequence, then step ID.
+    /// Loads a run and its ordered steps from the same database snapshot.
     pub fn get_dsc_run(&self, run_id: &str) -> Outcome<Option<(DscRunRecord, Vec<DscStepRecord>)>> {
-        let run = self.connection.query_row("SELECT run_id,profile_id,profile_sha256,profile_path,status,reboot_policy,reboot_reason,started_at,updated_at FROM dsc_runs WHERE run_id=?1", [run_id], read_dsc_run)
-            .optional().map_err(|e| store_error(e, "could not read DSC run"))?;
+        let tx = self
+            .connection
+            .unchecked_transaction()
+            .map_err(|e| store_error(e, "could not begin DSC checkpoint read"))?;
+        let run = tx
+            .query_row(
+                "SELECT * FROM dsc_runs WHERE run_id=?1",
+                [run_id],
+                read_dsc_run,
+            )
+            .optional()
+            .map_err(|e| store_error(e, "could not read DSC run"))?;
         let Some(run) = run else {
             return Ok(None);
         };
-        let mut stmt = self.connection.prepare("SELECT run_id,seq,step_id,scope,ensure,status,action,detail,reboot_triggered,updated_at FROM dsc_run_steps WHERE run_id=?1 ORDER BY seq,step_id")
+        let mut stmt = tx
+            .prepare("SELECT * FROM dsc_run_steps WHERE run_id=?1 ORDER BY seq,step_id")
             .map_err(|e| store_error(e, "could not prepare DSC steps"))?;
         let steps = stmt
             .query_map([run_id], read_dsc_step)
             .map_err(|e| store_error(e, "could not query DSC steps"))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| store_error(e, "could not read DSC steps"))?;
+        drop(stmt);
+        tx.commit()
+            .map_err(|e| store_error(e, "could not finish DSC checkpoint read"))?;
         Ok(Some((run, steps)))
     }
 
@@ -378,7 +440,9 @@ impl StateStore {
 
     /// Lists runs by most recent update, breaking ties by insertion order.
     pub fn list_dsc_runs(&self) -> Outcome<Vec<DscRunRecord>> {
-        let mut stmt = self.connection.prepare("SELECT run_id,profile_id,profile_sha256,profile_path,status,reboot_policy,reboot_reason,started_at,updated_at FROM dsc_runs ORDER BY updated_at DESC,rowid DESC")
+        let mut stmt = self
+            .connection
+            .prepare("SELECT * FROM dsc_runs ORDER BY updated_at DESC,rowid DESC")
             .map_err(|e| store_error(e, "could not prepare DSC runs"))?;
         stmt.query_map([], read_dsc_run)
             .map_err(|e| store_error(e, "could not query DSC runs"))?
@@ -1424,6 +1488,9 @@ fn read_dsc_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<DscRunRecord> {
         reboot_reason: row.get(6)?,
         started_at: row.get(7)?,
         updated_at: row.get(8)?,
+        boot_id: row.get(9)?,
+        resume_scope: row.get(10)?,
+        target_triple: row.get(11)?,
     })
 }
 
@@ -1439,6 +1506,7 @@ fn read_dsc_step(row: &rusqlite::Row<'_>) -> rusqlite::Result<DscStepRecord> {
         detail: row.get(7)?,
         reboot_triggered: row.get(8)?,
         updated_at: row.get(9)?,
+        target_version: row.get(10)?,
     })
 }
 
