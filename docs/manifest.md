@@ -25,7 +25,7 @@ Downloads existing upstream software (`raw`, `tar`, `tar.gz`, `tar.zst`, `tar.xz
 
 ## `[demands]` Capability Gate
 
-Dependencies are declared as `[[dependencies]]` with package IDs and optional SemVer constraints; registry installs resolve the transitive dependency DAG. An upgrade recalculates the demands report and requires approval when `DemandsDiff` detects new capabilities. Project tools and side-by-side package versions share the user-level store at `~/.local/share/vael/`; user-facing binaries and shims are exposed through `~/.local/bin`. This store model complements vaelhearth.
+Dependencies are declared as `[[dependencies]]` with package IDs and optional SemVer constraints; registry installs resolve the transitive dependency DAG. An upgrade recalculates the demands report and requires approval when `DemandsDiff` detects new capabilities. Shared project and multi-version data resolves as `$VAEL_DATA_HOME`, then `$XDG_DATA_HOME/vael`, then `~/.local/share/vael` on Linux/macOS; Windows uses `%USERPROFILE%\.local\share\vael` with `%LOCALAPPDATA%\vael` fallback. Versioned packages are stored at `installs/vpkg/<id>/<version>/`, with project state at `projects/<key>/state.sqlite`. User binaries and active user-version shims go to `~/.local/bin` (Windows `%LOCALAPPDATA%\Vaelget\bin`). Project scope creates no binaries, shims, or state in the project, never writes user shims, and does not touch vaelhearth's `shims`; activate with vaelhearth, project setup, or `vget --project <dir> which|exec|env`.
 
 Privileged operations must be declared upfront in `[demands]`:
 
