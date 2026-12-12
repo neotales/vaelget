@@ -5,6 +5,7 @@
 pub mod archive;
 pub mod desktop;
 pub mod download;
+pub mod dsc;
 pub mod permissions;
 pub mod pipeline;
 pub mod process_kill;
@@ -34,6 +35,7 @@ use vaelget_manifest::{
     validate_action_with_demands,
 };
 
+pub use crate::dsc::*;
 pub use crate::pipeline::{
     BinaryInstall, CompiledPackage, PackageSource, PrepareOptions, compile_actions,
     compile_actions_with_capabilities, execute_compiled_install,
