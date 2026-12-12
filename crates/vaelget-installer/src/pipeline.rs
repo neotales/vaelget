@@ -471,6 +471,20 @@ pub fn execute_compiled_install<J: InstallJournal>(
     store: &mut J,
     opts: &InstallOptions,
 ) -> Outcome<InstallReport> {
+    execute_compiled_install_with_metadata(compiled, staging_dir, roots, store, opts, &[], true)
+}
+
+/// Executes a compiled package and atomically records its manifest and dependency metadata.
+pub fn execute_compiled_install_with_metadata<J: InstallJournal>(
+    compiled: &CompiledPackage,
+    staging_dir: &Path,
+    roots: &PlatformRoots,
+    store: &mut J,
+    opts: &InstallOptions,
+    deps: &[vaelget_core::InstalledDependency],
+    explicit: bool,
+) -> Outcome<InstallReport> {
+    let manifest_toml = compiled.manifest.to_toml_string()?;
     let existing = if opts.force_overwrite {
         store.get_artifacts(&compiled.plan.package_id, opts.scope)?
     } else {
@@ -492,14 +506,14 @@ pub fn execute_compiled_install<J: InstallJournal>(
                 manifest_sha256: opts.manifest_sha256.clone(),
                 installed_at: now_epoch_string(),
             };
-            store.record_install(&pkg_record, artifacts)?;
-            if let Some(rec) = &compiled.uninstall_script
-                && let Err(err) = store.record_uninstall_script(rec)
-            {
-                store.remove_installed(&compiled.plan.package_id, opts.scope)?;
-                return Err(err);
-            }
-            Ok(())
+            store.record_install_bundle(&vaelget_core::InstallBundleCommit {
+                package: pkg_record,
+                artifacts: artifacts.to_vec(),
+                manifest_toml: Some(manifest_toml.clone()),
+                dependencies: deps.to_vec(),
+                explicit,
+                uninstall_script: compiled.uninstall_script.clone(),
+            })
         },
     )
 }
@@ -754,15 +768,23 @@ fn capture_uninstall(
         .get(&format!("scripts/{normalized}"))
         .ok_or_else(|| CoreError::Installer(format!("uninstall script {rel:?} was not found")))?
         .clone();
+    let helper_files_json =
+        serde_json::to_string(modules).map_err(|e| CoreError::Installer(e.to_string()))?;
+    let manifest_toml = manifest.to_toml_string()?;
+    let script_sha256 = vaelget_core::uninstall_bundle_sha256(
+        normalized,
+        &bytes,
+        &helper_files_json,
+        &manifest_toml,
+    );
     Ok(Some(StoredUninstallScript {
         package_id: manifest.package.id.as_str().to_owned(),
         scope,
         script_rel_path: normalized.to_owned(),
-        script_sha256: sha256_hex(&bytes),
+        script_sha256,
         script_bytes: bytes,
-        helper_files_json: serde_json::to_string(modules)
-            .map_err(|e| CoreError::Installer(e.to_string()))?,
-        manifest_toml: manifest.to_toml_string()?,
+        helper_files_json,
+        manifest_toml,
     }))
 }
 

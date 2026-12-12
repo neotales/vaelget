@@ -106,6 +106,68 @@ fn upgrade_cleans_stale_and_rolls_back_failure() {
             .is_ok()
     );
     new.plan.actions.pop();
+    let stale_dir = tmp.path().join("old-empty-dir");
+    fs::create_dir(&stale_dir).unwrap();
+    let mut old_artifacts = store.get_artifacts(&id, InstallScope::User).unwrap();
+    old_artifacts.push(vaelget_core::InstalledArtifact {
+        seq: old_artifacts.len() as i64 + 1,
+        kind: "dir".into(),
+        path: stale_dir.display().to_string(),
+        sha256: None,
+        metadata_json: String::new(),
+    });
+    let old_package = store
+        .get_installed(&id, InstallScope::User)
+        .unwrap()
+        .unwrap();
+    store.record_install(&old_package, &old_artifacts).unwrap();
+    let before = store.clone();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            roots.get(SafeRoot::Bin).join("stale"),
+            fs::Permissions::from_mode(0o641),
+        )
+        .unwrap();
+    }
+    let bad_dep = vaelget_core::InstalledDependency {
+        package_id: "wrong-owner".into(),
+        scope: InstallScope::User,
+        dep_id: "other".into(),
+        version_req: None,
+        optional: false,
+    };
+    assert!(
+        vaelget_installer::upgrade_package_with_metadata(
+            &new,
+            &staging,
+            &roots,
+            &mut store,
+            &new.install_options(false, true),
+            &[bad_dep],
+            true,
+        )
+        .is_err()
+    );
+    assert_eq!(store, before);
+    assert!(stale_dir.is_dir());
+    assert_eq!(
+        fs::read(roots.get(SafeRoot::Bin).join("stale")).unwrap(),
+        b"old"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(roots.get(SafeRoot::Bin).join("stale"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o641
+        );
+    }
     let report = upgrade_package(
         &new,
         &staging,
@@ -183,8 +245,113 @@ fn uninstall_script_checks_integrity_and_policy() {
         Err(CoreError::ChecksumMismatch { .. })
     ));
     rec.script_bytes.pop();
+    rec.helper_files_json.push(' ');
+    store.record_uninstall_script(&rec).unwrap();
+    assert!(matches!(
+        uninstall_package(&id, InstallScope::User, &mut store),
+        Err(CoreError::ChecksumMismatch { .. })
+    ));
+    rec.helper_files_json.pop();
+    rec.manifest_toml.push(' ');
+    store.record_uninstall_script(&rec).unwrap();
+    assert!(matches!(
+        uninstall_package(&id, InstallScope::User, &mut store),
+        Err(CoreError::ChecksumMismatch { .. })
+    ));
+    rec.script_sha256 = vaelget_core::uninstall_bundle_sha256(
+        &rec.script_rel_path,
+        &rec.script_bytes,
+        &rec.helper_files_json,
+        &rec.manifest_toml,
+    );
+    store.record_uninstall_script(&rec).unwrap();
+    assert!(matches!(
+        uninstall_package(&id, InstallScope::User, &mut store),
+        Err(CoreError::ChecksumMismatch { .. })
+    ));
+    rec.manifest_toml.pop();
+    rec.script_sha256 = vaelget_core::uninstall_bundle_sha256(
+        &rec.script_rel_path,
+        &rec.script_bytes,
+        &rec.helper_files_json,
+        &rec.manifest_toml,
+    );
     store.record_uninstall_script(&rec).unwrap();
     uninstall_package(&id, InstallScope::User, &mut store).unwrap();
+}
+
+#[cfg(feature = "script")]
+#[test]
+fn uninstall_rejects_sandbox_privileges_and_actions_without_roots() {
+    use vaelget_installer::{UninstallOptions, uninstall_package_with_options};
+
+    for (demands, script, sandboxed, expected) in [
+        (
+            "[demands]\nscript_modules = [\"vael:exec\"]\n",
+            "export function uninstall(vg) {}",
+            true,
+            "privileged host script modules are forbidden in sandbox mode",
+        ),
+        (
+            "",
+            "export function uninstall(vg) { vg.mkdir('data', 'cleanup'); }",
+            false,
+            "unsupported uninstall script action",
+        ),
+    ] {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path().join("pkg");
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        fs::write(dir.join("scripts/remove.js"), script).unwrap();
+        fs::write(
+            dir.join("vpkg.toml"),
+            format!(
+                "[package]\nid = \"script-policy-test\"\nversion = \"1.0.0\"\n{demands}[install]\nuninstall_script = \"scripts/remove.js\"\n"
+            ),
+        )
+        .unwrap();
+        let id = PackageId::new("script-policy-test").unwrap();
+        let roots = PlatformRoots::resolve(
+            InstallScope::User,
+            TargetOs::current(),
+            &PlatformEnvBases::default(),
+            &id,
+            Some(&tmp.path().join("root")),
+        )
+        .unwrap();
+        let mut store = MemoryJournal::new();
+        install_package(
+            PackageSource::ManifestFile(&dir.join("vpkg.toml")),
+            &roots,
+            &mut store,
+            &PrepareOptions::default(),
+            false,
+            true,
+        )
+        .unwrap();
+        let err = if sandboxed {
+            uninstall_package_with_options(
+                &id,
+                InstallScope::User,
+                &mut store,
+                &UninstallOptions {
+                    sandboxed: true,
+                    accepted_script_modules: ["vael:exec".to_owned()].into_iter().collect(),
+                    ..Default::default()
+                },
+            )
+        } else {
+            uninstall_package(&id, InstallScope::User, &mut store)
+        }
+        .unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+        assert!(
+            store
+                .get_installed(&id, InstallScope::User)
+                .unwrap()
+                .is_some()
+        );
+    }
 }
 
 #[test]
