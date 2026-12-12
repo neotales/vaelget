@@ -1,11 +1,15 @@
 //! Integration tests for `vaelget-registry` publishing and metapackage resolution.
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
 
 use tempfile::tempdir;
-use vaelget_core::{PackageId, TargetArch, TargetOs, TargetTriple};
+use vaelget_core::{CoreError, PackageId, TargetArch, TargetOs, TargetTriple};
+use vaelget_manifest::{ManifestFormat, VaelManifest};
 use vaelget_registry::{
-    RegistryClient, ResolvedArtifact, init_registry, publish_manifest, publish_vpkg,
+    RegistryClient, ResolvedArtifact, init_registry, publish_manifest, publish_manifest_value,
+    publish_vpkg,
 };
 use vaelget_vpkg::pack;
 
@@ -104,4 +108,225 @@ package = "NeoTales.Hello"
         }
         other => panic!("expected Ospm, got {other:?}"),
     }
+}
+
+fn manifest(id: &str, version: &str, deps: &str) -> VaelManifest {
+    VaelManifest::parse(
+        &format!(
+            r#"schema_version = 1
+[package]
+id = "{id}"
+name = "{id}"
+version = "{version}"
+kind = "meta"
+{deps}
+[[targets]]
+os = "linux"
+arch = "x86_64"
+[targets.ospm]
+provider = "apt"
+package = "{id}"
+"#
+        ),
+        ManifestFormat::Toml,
+    )
+    .unwrap()
+}
+
+fn dep(id: &str, req: &str) -> String {
+    format!("\n[[dependencies]]\nid = \"{id}\"\nversion_req = \"{req}\"\n")
+}
+
+fn publish(root: &Path, id: &str, version: &str, deps: &str) {
+    publish_manifest_value(root, &manifest(id, version, deps), false).unwrap();
+}
+
+fn linux() -> TargetTriple {
+    TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap()
+}
+
+fn id(s: &str) -> PackageId {
+    PackageId::new(s).unwrap()
+}
+
+#[test]
+fn dag_linear_filter_optional_and_installed() {
+    let tmp = tempdir().unwrap();
+    init_registry(tmp.path(), "test", None).unwrap();
+    publish(tmp.path(), "c", "1.0.0", "");
+    publish(tmp.path(), "b", "1.0.0", &dep("c", "^1"));
+    let deps = format!(
+        "{}\n[[dependencies]]\nid = \"missing\"\noptional = true\n\
+         [[dependencies]]\nid = \"windows-only\"\nos = [\"windows\"]\n",
+        dep("b", "^1")
+    );
+    publish(tmp.path(), "a", "1.0.0", &deps);
+    let client = RegistryClient::open(tmp.path().to_str().unwrap()).unwrap();
+    let installed = BTreeMap::from([(id("b"), "1.0.2".to_owned()), (id("a"), "1.0.0".to_owned())]);
+    let result = client
+        .resolve_dependency_graph(&id("a"), None, &linux(), &installed)
+        .unwrap();
+    assert_eq!(
+        result
+            .install_order
+            .iter()
+            .map(|n| n.id.as_str())
+            .collect::<Vec<_>>(),
+        ["c", "b", "a"]
+    );
+    assert_eq!(
+        result.install_order[1].already_installed_version.as_deref(),
+        Some("1.0.2")
+    );
+    assert!(result.install_order[2].is_root);
+    assert!(result.install_order[2].already_installed_version.is_none());
+    let local = manifest("local", "1.0.0", &dep("b", "^1"));
+    let result = client
+        .resolve_manifest_dependencies(&local, &linux(), &installed)
+        .unwrap();
+    assert_eq!(
+        result
+            .install_order
+            .iter()
+            .map(|n| n.id.as_str())
+            .collect::<Vec<_>>(),
+        ["c", "b"]
+    );
+}
+
+#[test]
+fn diamond_intersection_and_conflict() {
+    let tmp = tempdir().unwrap();
+    init_registry(tmp.path(), "test", None).unwrap();
+    for version in ["1.1.0", "1.5.0", "2.0.0"] {
+        publish(tmp.path(), "d", version, "");
+    }
+    publish(tmp.path(), "b", "1.0.0", &dep("d", ">=1.0, <2.0"));
+    publish(tmp.path(), "c", "1.0.0", &dep("d", ">=1.2"));
+    publish(
+        tmp.path(),
+        "a",
+        "1.0.0",
+        &format!("{}{}", dep("b", "*"), dep("c", "*")),
+    );
+    let client = RegistryClient::open(tmp.path().to_str().unwrap()).unwrap();
+    let result = client
+        .resolve_dependency_graph(&id("a"), None, &linux(), &BTreeMap::new())
+        .unwrap();
+    assert_eq!(
+        result
+            .install_order
+            .iter()
+            .map(|n| n.id.as_str())
+            .collect::<Vec<_>>(),
+        ["d", "b", "c", "a"]
+    );
+    assert_eq!(result.install_order[0].version, "1.5.0");
+    publish(tmp.path(), "c", "2.0.0", &dep("d", "^2.0"));
+    let error = client
+        .resolve_dependency_graph(&id("a"), None, &linux(), &BTreeMap::new())
+        .unwrap_err();
+    assert!(matches!(error, CoreError::Registry(_)));
+    assert!(error.to_string().contains("^2.0"));
+    publish(tmp.path(), "b", "2.0.0", &dep("d", "^1.0"));
+    let error = client
+        .resolve_dependency_graph(&id("a"), None, &linux(), &BTreeMap::new())
+        .unwrap_err();
+    assert!(matches!(error, CoreError::Registry(_)));
+    assert!(error.to_string().contains("^1.0"));
+    assert!(error.to_string().contains("^2.0"));
+}
+
+#[test]
+fn detects_exact_cycle_chains() {
+    for (third, expected) in [(false, "a -> b -> a"), (true, "a -> b -> c -> a")] {
+        let tmp = tempdir().unwrap();
+        init_registry(tmp.path(), "test", None).unwrap();
+        publish(tmp.path(), "a", "1.0.0", &dep("b", "*"));
+        publish(
+            tmp.path(),
+            "b",
+            "1.0.0",
+            &dep(if third { "c" } else { "a" }, "*"),
+        );
+        if third {
+            publish(tmp.path(), "c", "1.0.0", &dep("a", "*"));
+        }
+        let client = RegistryClient::open(tmp.path().to_str().unwrap()).unwrap();
+        let error = client
+            .resolve_dependency_graph(&id("a"), None, &linux(), &BTreeMap::new())
+            .unwrap_err();
+        assert!(matches!(error, CoreError::Registry(_)));
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn resolving_changed_version_replaces_transitive_dependencies() {
+    let tmp = tempdir().unwrap();
+    init_registry(tmp.path(), "test", None).unwrap();
+    publish(tmp.path(), "old", "1.0.0", "");
+    publish(tmp.path(), "new", "1.0.0", "");
+    publish(tmp.path(), "d", "1.0.0", &dep("old", "*"));
+    publish(tmp.path(), "d", "2.0.0", &dep("new", "*"));
+    publish(tmp.path(), "b", "1.0.0", &dep("d", "*"));
+    publish(tmp.path(), "c", "1.0.0", &dep("d", "^1"));
+    publish(
+        tmp.path(),
+        "a",
+        "1.0.0",
+        &format!("{}{}", dep("b", "*"), dep("c", "*")),
+    );
+    let client = RegistryClient::open(tmp.path().to_str().unwrap()).unwrap();
+    let result = client
+        .resolve_dependency_graph(&id("a"), None, &linux(), &BTreeMap::new())
+        .unwrap();
+    assert_eq!(
+        result
+            .install_order
+            .iter()
+            .map(|n| n.id.as_str())
+            .collect::<Vec<_>>(),
+        ["old", "d", "b", "c", "a"]
+    );
+}
+
+#[test]
+fn latest_compatible_version_respects_zero_major_and_yanks() {
+    let tmp = tempdir().unwrap();
+    init_registry(tmp.path(), "test", None).unwrap();
+    let path = tmp.path().join("index/p/pkg.toml");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let versions = [
+        ("0.1.1", false),
+        ("0.2.0", false),
+        ("1.0.0", false),
+        ("1.4.0", false),
+        ("1.5.0", true),
+        ("2.0.0", false),
+    ];
+    let mut index = String::from("id = \"pkg\"\nname = \"pkg\"\n");
+    for (version, yanked) in versions {
+        index.push_str(&format!(
+            "\n[[versions]]\nversion = \"{version}\"\nkind = \"package\"\nsha256 = \"x\"\nartifact = \"x\"\nmanifest_toml = \"\"\nyanked = {yanked}\n"
+        ));
+    }
+    fs::write(path, index).unwrap();
+    let client = RegistryClient::open(tmp.path().to_str().unwrap()).unwrap();
+    let id = PackageId::new("pkg").unwrap();
+    let latest = |current, allow_major| {
+        client
+            .latest_compatible_version(&id, current, allow_major)
+            .unwrap()
+            .map(|version| version.version)
+    };
+    assert_eq!(latest("0.1.0", false).as_deref(), Some("0.1.1"));
+    assert_eq!(latest("1.0.0", false).as_deref(), Some("1.4.0"));
+    assert_eq!(latest("1.0.0", true).as_deref(), Some("2.0.0"));
+    assert_eq!(latest("2.0.0", true), None);
+    assert!(
+        client
+            .latest_compatible_version(&id, "invalid", true)
+            .is_err()
+    );
 }
