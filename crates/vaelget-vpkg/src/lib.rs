@@ -400,7 +400,8 @@ impl VpkgBuilder {
             return Ok(());
         }
         let install = &self.manifest.install;
-        let mut filtered_bins = (false, false);
+        let mut filtered_total = 0usize;
+        let mut filtered_matched = 0usize;
         for bin in install.bin.iter().chain(&install.bins) {
             let spec = bin.to_spec();
             let src = spec.src;
@@ -414,28 +415,14 @@ impl VpkgBuilder {
                     && (self.entries.contains_key(&format!("bin/{name}.exe"))
                         || self.entries.contains_key(&format!("{name}.exe"))));
             if spec.os.is_some() || spec.arch.is_some() {
-                filtered_bins.0 = true;
-                filtered_bins.1 |= present;
+                filtered_total += 1;
+                filtered_matched += usize::from(present);
             } else if !present {
                 return Err(CoreError::Archive(format!("missing payload {src:?}")));
             }
         }
-        if filtered_bins.0
-            && !filtered_bins.1
-            && install.bin.iter().chain(&install.bins).all(|v| {
-                let spec = v.to_spec();
-                spec.os.is_some() || spec.arch.is_some()
-            })
-        {
-            return Err(CoreError::Archive(
-                "missing all filtered bin payloads".into(),
-            ));
-        }
         macro_rules! check_category {
             ($items:expr) => {{
-                let mut filtered = false;
-                let mut found = false;
-                let mut unfiltered = false;
                 for item in $items {
                     let src = &item.src;
                     if src.starts_with("tmp:") {
@@ -448,17 +435,13 @@ impl VpkgBuilder {
                     };
                     let present = self.entries.contains_key(&key);
                     if item.os.is_some() || item.arch.is_some() {
-                        filtered = true;
-                        found |= present;
+                        filtered_total += 1;
+                        filtered_matched += usize::from(present);
                     } else {
-                        unfiltered = true;
                         if !present {
                             return Err(CoreError::Archive(format!("missing payload {src:?}")));
                         }
                     }
-                }
-                if filtered && !unfiltered && !found {
-                    return Err(CoreError::Archive("missing all filtered payloads".into()));
                 }
             }};
         }
@@ -473,12 +456,19 @@ impl VpkgBuilder {
                 continue;
             }
             let prefix = format!("files/{}/", dir.src.trim_end_matches('/'));
-            if !self.entries.keys().any(|key| key.starts_with(&prefix)) {
+            let present = self.entries.keys().any(|key| key.starts_with(&prefix));
+            if dir.os.is_some() || dir.arch.is_some() {
+                filtered_total += 1;
+                filtered_matched += usize::from(present);
+            } else if !present {
                 return Err(CoreError::Archive(format!(
                     "missing payload directory {:?}",
                     dir.src
                 )));
             }
+        }
+        if filtered_total > 0 && filtered_matched == 0 {
+            return Err(CoreError::Archive("missing all filtered payloads".into()));
         }
         Ok(())
     }
