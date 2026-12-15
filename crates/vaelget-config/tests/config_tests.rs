@@ -177,6 +177,38 @@ fn project_storage_keys_are_absolute_and_stable_across_creation() {
     assert!(vaelget_config::project_storage_key(Path::new("relative/project")).is_err());
 }
 
+#[test]
+fn project_storage_key_missing_child_is_stable_before_and_after_creation() {
+    let temp = tempdir().unwrap();
+
+    // Missing nested path: nearest existing ancestor is canonicalized and
+    // the non-existent tail re-joined, so the key is unchanged by creation.
+    let missing_nested = temp.path().join("a/b/c/project");
+    let before = vaelget_config::project_storage_key(&missing_nested).unwrap();
+    std::fs::create_dir_all(&missing_nested).unwrap();
+    let after = vaelget_config::project_storage_key(&missing_nested).unwrap();
+    assert_eq!(before, after);
+
+    #[cfg(unix)]
+    {
+        // Missing child under a symlinked parent must resolve through the
+        // symlink before creation exactly as after creation.
+        let real_parent = temp.path().join("real-parent");
+        std::fs::create_dir_all(&real_parent).unwrap();
+        let link_parent = temp.path().join("link-parent");
+        std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
+        let missing = link_parent.join("nested/project");
+        let before = vaelget_config::project_storage_key(&missing).unwrap();
+        std::fs::create_dir_all(&missing).unwrap();
+        let after = vaelget_config::project_storage_key(&missing).unwrap();
+        assert_eq!(before, after);
+        assert_eq!(
+            before,
+            vaelget_config::project_storage_key(&real_parent.join("nested/project")).unwrap()
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn project_storage_keys_preserve_non_utf8_and_backslash_bytes() {

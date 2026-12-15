@@ -8,7 +8,11 @@ fi
 
 run_gate() {
   printf '\n==> %s\n' "$*"
-  cargo "${cargo_args[@]}" "$@"
+  if [[ "${#cargo_args[@]}" -gt 0 ]]; then
+    cargo "${cargo_args[@]}" "$@"
+  else
+    cargo "$@"
+  fi
 }
 
 run_gate fmt --all -- --check

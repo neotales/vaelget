@@ -29,9 +29,13 @@ pub use roots::{
 
 /// Creates a stable key for project-scoped state without exposing the project path.
 ///
-/// Absolute roots are canonicalized when they exist; a missing root is lexically
-/// normalized so its key remains stable before and after creation (when no symlink
-/// changes its resolution). Other canonicalization I/O failures are returned.
+/// Absolute roots are canonicalized when they exist; for a missing root the
+/// lexically normalized path's nearest existing ancestor is canonicalized and
+/// the remaining tail re-joined, so the key remains stable before and after
+/// creation even when an ancestor is a symlink (including Windows 8.3 short
+/// paths and macOS `/var` -> `/private/var`). If no ancestor can be
+/// canonicalized, the lexically normalized path is used. Other
+/// canonicalization I/O failures are returned.
 pub fn project_storage_key(project_root: &Path) -> Outcome<String> {
     if !project_root.is_absolute() {
         return Err(invalid("project root must be an absolute path"));
@@ -54,7 +58,24 @@ pub fn project_storage_key(project_root: &Path) -> Outcome<String> {
     let path = match std::fs::canonicalize(project_root) {
         Ok(path) => path,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            lexical_normalize(project_root)
+            let normalized = lexical_normalize(project_root);
+            let mut resolved = None;
+            for ancestor in normalized.ancestors() {
+                match std::fs::canonicalize(ancestor) {
+                    Ok(canonical) => {
+                        let tail = normalized.strip_prefix(ancestor).unwrap_or(Path::new(""));
+                        resolved = Some(if tail.as_os_str().is_empty() {
+                            canonical
+                        } else {
+                            canonical.join(tail)
+                        });
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(CoreError::Io(error)),
+                }
+            }
+            resolved.unwrap_or(normalized)
         }
         Err(error) => return Err(CoreError::Io(error)),
     };
