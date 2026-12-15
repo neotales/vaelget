@@ -4653,3 +4653,121 @@ fn validates_and_installs_runtime_env_vpkg_example_in_project_scope() {
     assert_eq!(ops[3]["key"], "CUSTOM_SDK");
     assert_eq!(ops[3]["op"], "default");
 }
+
+#[test]
+fn install_and_uninstall_multiple_packages() {
+    let f = DependencyFixture::new();
+    f.publish("alpha", "1.0.0", &[], "");
+    f.publish("beta", "1.0.0", &[], "");
+
+    // Multi-target install (text output preserved per package).
+    f.ok(&["-y", "install", "alpha", "beta"]);
+    assert!(f.root.join("user/bin/alpha").is_file());
+    assert!(f.root.join("user/bin/beta").is_file());
+
+    // `--version` with multiple package IDs fails cleanly and removes nothing.
+    let rejected = f.run(&["uninstall", "alpha", "beta", "--version", "1.0.0"]);
+    assert!(!rejected.status.success());
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        stderr.contains("--version may only be used when uninstalling a single package"),
+        "{stderr}"
+    );
+    assert!(f.root.join("user/bin/alpha").is_file());
+    assert!(f.root.join("user/bin/beta").is_file());
+
+    // Multi-target uninstall.
+    f.ok(&["-y", "uninstall", "alpha", "beta"]);
+    assert!(!f.root.join("user/bin/alpha").exists());
+    assert!(!f.root.join("user/bin/beta").exists());
+}
+
+#[test]
+fn install_and_uninstall_multiple_packages_json_is_single_array() {
+    let f = DependencyFixture::new();
+    f.publish("alpha", "1.0.0", &[], "");
+    f.publish("beta", "1.0.0", &[], "");
+
+    let installed = dsc_json(f.run(&["--json", "-y", "install", "alpha", "beta"]), 0);
+    let arr = installed.as_array().expect("install --json with 2 targets");
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["package_id"], "alpha");
+    assert_eq!(arr[1]["package_id"], "beta");
+    assert!(f.root.join("user/bin/alpha").is_file());
+    assert!(f.root.join("user/bin/beta").is_file());
+
+    let removed = dsc_json(f.run(&["--json", "-y", "uninstall", "alpha", "beta"]), 0);
+    let arr = removed.as_array().expect("uninstall --json with 2 targets");
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["package_id"], "alpha");
+    assert_eq!(arr[1]["package_id"], "beta");
+    assert!(!f.root.join("user/bin/alpha").exists());
+    assert!(!f.root.join("user/bin/beta").exists());
+
+    // Single-target --json remains a bare object, not an array.
+    f.ok(&["-y", "install", "alpha"]);
+    let single = dsc_json(f.run(&["--json", "-y", "uninstall", "alpha"]), 0);
+    assert!(single.is_object(), "{single}");
+    assert_eq!(single["package_id"], "alpha");
+}
+
+#[test]
+fn install_and_uninstall_duplicate_targets_succeed_once() {
+    let f = DependencyFixture::new();
+    f.publish("alpha", "1.0.0", &[], "");
+
+    f.ok(&["-y", "install", "alpha", "alpha"]);
+    assert!(f.root.join("user/bin/alpha").is_file());
+
+    f.ok(&["-y", "uninstall", "alpha", "alpha"]);
+    assert!(!f.root.join("user/bin/alpha").exists());
+}
+
+#[test]
+fn uninstall_prevalidates_targets_before_removing_anything() {
+    let f = DependencyFixture::new();
+    f.publish("alpha", "1.0.0", &[], "");
+    f.ok(&["-y", "install", "alpha"]);
+
+    let rejected = f.run(&["-y", "uninstall", "alpha", "missing"]);
+    assert!(!rejected.status.success());
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(stderr.contains("missing"), "{stderr}");
+    assert!(
+        f.root.join("user/bin/alpha").is_file(),
+        "alpha must still be installed after pre-validation failure"
+    );
+}
+
+#[test]
+fn install_partial_multi_target_failure_reports_completed_failed_and_not_attempted() {
+    // Text mode.
+    let f = DependencyFixture::new();
+    f.publish("alpha", "1.0.0", &[], "");
+    f.publish("beta", "1.0.0", &[], "");
+
+    let failed = f.run(&["-y", "install", "alpha", "missing", "beta"]);
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(stderr.contains("completed: [alpha]"), "{stderr}");
+    assert!(stderr.contains("failed: missing"), "{stderr}");
+    assert!(stderr.contains("not attempted: [beta]"), "{stderr}");
+    assert!(f.root.join("user/bin/alpha").is_file());
+    assert!(!f.root.join("user/bin/beta").exists());
+
+    // `--json` mode: nothing is emitted to stdout on partial failure.
+    let g = DependencyFixture::new();
+    g.publish("alpha", "1.0.0", &[], "");
+    g.publish("beta", "1.0.0", &[], "");
+
+    let failed = g.run(&["--json", "-y", "install", "alpha", "missing", "beta"]);
+    assert!(!failed.status.success());
+    let stdout = String::from_utf8_lossy(&failed.stdout);
+    assert!(stdout.trim().is_empty(), "stdout: {stdout}");
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(stderr.contains("completed: [alpha]"), "{stderr}");
+    assert!(stderr.contains("failed: missing"), "{stderr}");
+    assert!(stderr.contains("not attempted: [beta]"), "{stderr}");
+    assert!(g.root.join("user/bin/alpha").is_file());
+    assert!(!g.root.join("user/bin/beta").exists());
+}

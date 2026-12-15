@@ -142,6 +142,81 @@ package = "BurntSushi.ripgrep.MSVC"
 }
 
 #[test]
+fn resolve_errors_distinguish_missing_target_from_ambiguous_tie() {
+    let sha = "a".repeat(64);
+    let external = format!(
+        r#"
+schema_version = 1
+[package]
+id = "demo"
+version = "1.0.0"
+kind = "external"
+[[sources]]
+os = "macos"
+arch = "aarch64"
+url = "https://example.org/demo-mac-arm.tar.gz"
+sha256 = "{sha}"
+format = "tar.gz"
+[[sources]]
+os = "linux"
+arch = "x86_64"
+url = "https://example.org/demo-linux.tar.gz"
+sha256 = "{sha}"
+format = "tar.gz"
+[[sources]]
+os = "linux"
+arch = "x86_64"
+url = "https://example.org/demo-linux-alt.tar.gz"
+sha256 = "{sha}"
+format = "tar.gz"
+"#
+    );
+    let manifest = VaelManifest::parse(&external, ManifestFormat::Toml).unwrap();
+
+    // No source publishes macos-x86_64: the available targets are listed.
+    let mac_x86 = TargetTriple::new(TargetOs::Macos, TargetArch::X86_64, None).unwrap();
+    let err = manifest.resolve_external_source(&mac_x86).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("no external source available for target macos-x86_64")
+            && msg.contains("(available: linux-x86_64, macos-aarch64)"),
+        "{msg}"
+    );
+
+    // Two equally specific linux-x86_64 sources tie.
+    let linux = TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap();
+    let err = manifest.resolve_external_source(&linux).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains(
+            "ambiguous external source for target linux-x86_64 (multiple sources match with equal specificity)"
+        ),
+        "{msg}"
+    );
+
+    // Metapackage missing-target error mirrors the external wording.
+    let meta = r#"
+schema_version = 1
+[package]
+id = "meta-demo"
+version = "1.0.0"
+kind = "meta"
+[[targets]]
+os = "macos"
+arch = "aarch64"
+package = "demo-mac-arm"
+"#;
+    let manifest = VaelManifest::parse(meta, ManifestFormat::Toml).unwrap();
+    let err = manifest.resolve_meta_target(&mac_x86).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("no metapackage target available for target macos-x86_64")
+            && msg.contains("(available: macos-aarch64)"),
+        "{msg}"
+    );
+}
+
+#[test]
 fn external_manifest_requires_sha256_and_compiles_actions() {
     let missing_sha = r#"
 schema_version = 1
