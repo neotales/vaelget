@@ -221,13 +221,14 @@ function Resolve-Tag([string]$Raw) {
 }
 
 function ConvertTo-NormalizedArch([string]$Raw) {
-  return switch -Regex ($Raw.ToLowerInvariant()) {
+  $normalized = switch -Regex ($Raw.ToLowerInvariant()) {
     '^(x64|amd64|x86_64)$' { 'amd64' }
     '^(x86|i686|i386|amd32)$' { 'amd32' }
     '^(arm64|aarch64)$' { 'arm64' }
     '^(arm32|arm|armv7.*|armhf)$' { 'arm32' }
     default { throw "vaelget: unsupported architecture: $Raw" }
   }
+  return $normalized
 }
 
 function Assert-SupportedSlug([string]$Slug) {
@@ -360,8 +361,21 @@ function Assert-Checksum([string]$SumsPath, [string]$ArchivePath, [string]$Asset
   }
 }
 
+function Import-ZipAssemblies {
+  foreach ($assemblyName in @('System.IO.Compression', 'System.IO.Compression.FileSystem')) {
+    try {
+      Add-Type -AssemblyName $assemblyName -ErrorAction Stop
+    } catch {}
+  }
+  $hasZipFile = $null -ne ([System.Management.Automation.PSTypeName]'System.IO.Compression.ZipFile').Type
+  $hasZipMode = $null -ne ([System.Management.Automation.PSTypeName]'System.IO.Compression.ZipArchiveMode').Type
+  if (-not ($hasZipFile -and $hasZipMode)) {
+    throw 'vaelget: failed to load System.IO.Compression ZIP assemblies'
+  }
+}
+
 function Expand-SafeZip([string]$ZipPath, [string]$DestDir) {
-  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  Import-ZipAssemblies
   $destFull = [System.IO.Path]::GetFullPath($DestDir)
   if (-not $destFull.EndsWith([System.IO.Path]::DirectorySeparatorChar)) {
     $destFull += [System.IO.Path]::DirectorySeparatorChar
@@ -464,13 +478,7 @@ function Assert-SafeTar([string]$ArchivePath) {
 }
 
 function New-TestZipArchive([string]$Path, [string[]]$Entries) {
-  try {
-    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
-  } catch {
-    if ($null -eq ([System.Management.Automation.PSTypeName]'System.IO.Compression.ZipFile').Type) {
-      throw
-    }
-  }
+  Import-ZipAssemblies
   if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
   $zip = [System.IO.Compression.ZipFile]::Open($Path, [System.IO.Compression.ZipArchiveMode]::Create)
   try {

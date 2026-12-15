@@ -112,11 +112,15 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $scriptPath = (Resolve-Path 'install.ps1').Path
-          foreach ($shell in @('powershell.exe', 'pwsh')) {
-            Write-Host "Parsing install.ps1 with $shell"
-            & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "`$errors = `$null; `$tokens = `$null; [void][System.Management.Automation.Language.Parser]::ParseFile('$scriptPath', [ref]`$tokens, [ref]`$errors); if (`$errors.Count -gt 0) { exit 1 }"
-            if ($LASTEXITCODE -ne 0) { throw "$shell failed to parse install.ps1" }
-          }
+          $env:INSTALL_PS1_PATH = $scriptPath
           $env:VAELGET_VERSION = '0.1.0'
-          & ./install.ps1 -Check
-          & ./install.ps1 -SelfTest
+          $parseCmd = '$errors = $null; $tokens = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($env:INSTALL_PS1_PATH, [ref]$tokens, [ref]$errors); if ($errors.Count -gt 0) { foreach ($e in $errors) { Write-Error ($e.Extent.StartLineNumber.ToString() + ":" + $e.Extent.StartColumnNumber.ToString() + " " + $e.Message) }; exit 1 }'
+          foreach ($shell in @('powershell.exe', 'pwsh')) {
+            Write-Host "Checking install.ps1 with $shell"
+            & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $parseCmd
+            if ($LASTEXITCODE -ne 0) { throw "$shell failed to parse install.ps1" }
+            & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $scriptPath -Check
+            if ($LASTEXITCODE -ne 0) { throw "$shell failed install.ps1 -Check" }
+            & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $scriptPath -SelfTest
+            if ($LASTEXITCODE -ne 0) { throw "$shell failed install.ps1 -SelfTest" }
+          }
