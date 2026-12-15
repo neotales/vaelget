@@ -144,8 +144,19 @@ pub fn download_to_path_with_hosts(
     #[cfg(feature = "network")]
     {
         let mut current = url.to_owned();
+        // Granular timeouts: connect/response fail fast on hung peers.
+        // `timeout_per_read` is the per-read stall guard: it restarts on
+        // every successful transport read, so a peer that stops sending
+        // mid-body is caught within 60s even though the transfer is still
+        // progressing overall. In contrast, `timeout_global` is the total
+        // per-hop budget (10 minutes) for up to 512 MiB artifacts (e.g.
+        // large SDKs) on slower links. A total body budget would be
+        // redundant with `timeout_global` and would not detect stalls.
         let config = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(60)))
+            .timeout_connect(Some(Duration::from_secs(30)))
+            .timeout_recv_response(Some(Duration::from_secs(60)))
+            .timeout_per_read(Some(Duration::from_secs(60)))
+            .timeout_global(Some(Duration::from_secs(600)))
             .max_redirects(0)
             .build();
         let agent = ureq::Agent::new_with_config(config);

@@ -1549,8 +1549,17 @@ impl RegistryClient {
 
 fn fetch_https_bytes_optional(url: &str) -> Outcome<Option<Vec<u8>>> {
     let mut current = url.to_owned();
+    // Granular timeouts: connect/response fail fast so feed metadata stays
+    // snappy. `timeout_per_read` is the per-read stall guard: it restarts
+    // on every successful transport read, so a stalled peer is caught
+    // within 30s mid-body. `timeout_global` is the tighter total per-hop
+    // budget for metadata fetches (capped at 16 MiB). A total body budget
+    // would be redundant with `timeout_global` and would not detect stalls.
     let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(30)))
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_per_read(Some(Duration::from_secs(30)))
+        .timeout_global(Some(Duration::from_secs(90)))
         .max_redirects(0)
         .build();
     let agent = ureq::Agent::new_with_config(config);
