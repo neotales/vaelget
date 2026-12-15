@@ -1,55 +1,99 @@
-# Vaelget (`prototypes`)
+# Vaelget
 
-Cross-platform universal package manager, deterministic `.vpkg` package format, registry, application installer, and desired-state convergence.
+Vaelget installs native `.vpkg` applications and applies desired package state across Linux, macOS, and Windows. Use `vget` for Vaelget packages, manifests, registries, and machine profiles. Use `vpm` to manage packages through operating-system and language package managers.
 
-Vaelget complements [vaelhearth](https://github.com/vaelget/vaelhearth): shared project and multi-version data defaults to `$VAEL_DATA_HOME`, then `$XDG_DATA_HOME/vael`, then `~/.local/share/vael` on Linux/macOS (`%USERPROFILE%\.local\share\vael`, falling back to `%LOCALAPPDATA%\vael` on Windows). Versioned packages live under `installs/vpkg/<id>/<version>/`; project state lives under `projects/<key>/state.sqlite`. User binaries and active user-version shims go to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Vaelget\bin`). Project scope creates no project-local or user shims and never uses vaelhearth's `shims`; activate with vaelhearth, project setup, or `vget --project <dir> which|exec|env`.
+## Quick start
 
-> **Branch note:** The `dev` branch intentionally holds only `README.md` and `LICENSE.md`. Active prototyping lives here on `prototypes` while `vendor/rs-ospm`, `.vpkg`, and the `vaeljs-lite` installer runtime are built out.
+Apply packages from a concise YAML profile:
 
-## Two CLIs
+```yaml
+packages:
+  - ripgrep
+  - jq@latest
+```
 
-- **`vget`** — Native Vaelget `.vpkg` & manifest package manager:
-  - Installs in `project`, `user`, or `machine` scope; `which`, `exec`, and `env` inspect and use installed commands.
-  - Packs (`pack`, `pack-bin`), renders (`render`), generates types (`types`), initializes (`init`), inspects, validates, plans, verifies, and installs packages.
-  - Manages registries (`registry`), resolves transitive install dependencies, reports `outdated` packages, supports `upgrade`/`autoremove`, and removes dependencies with `uninstall --cascade`.
-  - Signs artifacts (`keygen`, `sign`, `verify-sig`), supports side-by-side `use`/`versions`, and applies machine profiles with `apply` and resumable reboot checkpoints.
-  - Supports **metapackages** (`kind = "meta"`) that resolve to OS/arch-specific `.vpkg` packages, direct `.vpkg` URLs, or `ospm` fallback packages.
-  - Supports **external software manifests** (`kind = "external"`) that download upstream archives over HTTPS (or `file://` when explicitly enabled), verify mandatory SHA-256 checksums before extraction, and run safe install actions.
-  - Executes constrained **QuickJS (`vaeljs-lite-core`)** install scripts inside an in-memory `VirtualFs` with strict CPU/memory budgets and **no** shell (`bash`/`pwsh`), process spawning, host FS, or network modules.
-  - Provides safe cross-platform installer actions: directories, file/dir copies, binaries/shims, fonts, icons, desktop icons, OS menu entries, and file-extension registrations.
-- **`vpm`** — Universal OS package manager CLI powered by [`vendor/rs-ospm`](vendor/rs-ospm) plus extended adapters (`winget`, `chocolatey`, `dnf`, `yum`, `scoop`) and ported `neoget` configuration validation + SQLite state storage (`sources`, `pins`, `bundle_plans`).
+Save the file as `packages.yaml`, then review the plan and apply it:
 
-## Workspace Crates
+```sh
+vget apply packages.yaml --diff
+vget apply packages.yaml
+```
+
+To extract the `packages` section from a Vaelhearth environment file, pass `--project` and `--section`:
+
+```sh
+vget --project . apply vaelenv.yaml --section packages --diff
+vget --project . apply vaelenv.yaml --section packages
+```
+
+Activate project-scoped tools in the current shell or for one command:
+
+```sh
+eval "$(vget --project . env)"
+vget --project . exec ripgrep --version
+```
+
+Create a package, validate it, pack it, then install it in an isolated root:
+
+```sh
+vget init ./hello
+vget validate ./hello
+vget pack ./hello --output /tmp/hello.vpkg
+vget --root /tmp/sandbox install /tmp/hello.vpkg
+```
+
+`vget --root` confines package changes to the selected sandbox. It does not install host OSPM packages or allow privileged script modules.
+
+## Where files live
+
+| Scope | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| `project` | Shared store under `$VAEL_DATA_HOME`, `$XDG_DATA_HOME/vael`, or `~/.local/share/vael` | Shared store under `$VAEL_DATA_HOME`, `$XDG_DATA_HOME/vael`, or `~/.local/share/vael` | Shared store under `%USERPROFILE%\.local\share\vael`, falling back to `%LOCALAPPDATA%\vael` |
+| `user` | Shared store, with binaries and active version shims in `~/.local/bin` | Shared store, with binaries and active version shims in `~/.local/bin` | Shared store, with binaries and active version shims in `%LOCALAPPDATA%\Vaelget\bin` |
+| `machine` | Installer-managed system locations | Installer-managed system locations | Installer-managed system locations |
+
+Versioned packages live in `installs/vpkg/<id>/<version>/`. Project state lives in `projects/<key>/state.sqlite`. Project scope does not write binaries into the project or user bin directory. Use `vget --project <dir> env` or `vget --project <dir> exec <command>` to activate installed project tools. [Vaelhearth](https://github.com/neotales/vaelhearth) can also activate them.
+
+## Workspace crates
 
 | Crate | Purpose |
 | --- | --- |
-| [`vaelget-core`](crates/vaelget-core) | Shared identities, target triples, checksums, safe roots, and path safety |
-| [`vaelget-config`](crates/vaelget-config) | Ported `neoget` strict Bundle v1 / Neoenv config validators & pure platform root resolution |
-| [`vaelget-state`](crates/vaelget-state) | SQLite `StateStore` for sources, pins, install/artifact journals, and DSC run/step checkpoints |
-| [`vaelget-manifest`](crates/vaelget-manifest) | Cross-platform `VaelManifest`, metapackage resolution, external sources, and `InstallAction` IR |
-| [`vaelget-script`](crates/vaelget-script) | Sandboxed `vaeljs-lite-core` (QuickJS) script runner emitting validated `InstallAction` plans |
-| [`vaelget-installer`](crates/vaelget-installer) | Transactional cross-platform installer, hardened archive extractor, verify & rollback/uninstall |
-| [`vaelget-vpkg`](crates/vaelget-vpkg) | Deterministic `.vpkg` (`.tar.zst`) packer, inspector, and checksum-verified extractor |
-| [`vaelget-registry`](crates/vaelget-registry) | Static-hostable `.vpkg` / manifest registry with metapackage & target-triple resolution |
-| [`vaelget-ospm`](crates/vaelget-ospm) | `vendor/rs-ospm` integration + `winget`, `chocolatey`, `dnf`, `yum`, `scoop` adapters |
-| [`vget`](crates/vget) | Native `.vpkg`, manifest, registry, and installer CLI |
-| [`vpm`](crates/vpm) | Universal OS package manager CLI (`rs-ospm` + `neoget` config/state) |
+| [`vaelget-core`](crates/vaelget-core) | Package identities, target matching, checksums, and safe paths |
+| [`vaelget-config`](crates/vaelget-config) | Bundle and environment config validation |
+| [`vaelget-state`](crates/vaelget-state) | SQLite state for installs, registries, and desired-state runs |
+| [`vaelget-manifest`](crates/vaelget-manifest) | Package manifests, machine profiles, and install actions |
+| [`vaelget-script`](crates/vaelget-script) | Sandboxed config and lifecycle script runner |
+| [`vaelget-installer`](crates/vaelget-installer) | Package installation, rollback, and desired-state execution |
+| [`vaelget-vpkg`](crates/vaelget-vpkg) | Deterministic package archive tools |
+| [`vaelget-registry`](crates/vaelget-registry) | Package registry and signed flat-feed support |
+| [`vaelget-ospm`](crates/vaelget-ospm) | Operating-system and language package manager providers |
+| [`vget`](crates/vget) | Native package and desired-state CLI |
+| [`vpm`](crates/vpm) | Universal OS package manager CLI |
 
 ## Documentation
 
-- [Architecture](docs/architecture.md)
-- [`.vpkg` Package Format](docs/vpkg-format.md)
-- [Cross-Platform Manifests & Metapackages](docs/manifest.md)
-- [Constrained `vaeljs-lite` Scripting](docs/scripting.md)
-- [Machine Desired State Configuration](docs/desired-state.md)
-- [OSPM Providers (`vpm`)](docs/ospm-providers.md)
+- [Documentation index](docs/README.md)
+- [Architecture and storage](docs/architecture.md)
+- [Package manifest reference](docs/manifest.md)
+- [Desired-state profiles](docs/desired-state.md)
+- [Script and config authoring](docs/scripting.md)
+- [Package archive format](docs/vpkg-format.md)
+- [Registry setup and signed feeds](docs/registry.md)
+- [OSPM provider reference](docs/ospm-providers.md)
 - [Runnable examples](examples/README.md)
 
-## Quality Gates
+## Development and checks
+
+Work on the `prototypes` branch. The `dev` branch intentionally contains only `README.md` and `LICENSE.md`.
+
+Initialize the required OSPM submodule, then run the full quality gate:
 
 ```sh
+git submodule update --init
 ./eng/ci.sh
 ```
+
+The workspace requires Rust 1.100.0. The CI script runs formatting, Clippy, and the installer and workspace test suites.
 
 ## License
 

@@ -1,41 +1,104 @@
-# Machine Desired State Configuration
+# Machine desired state
 
-`vget apply` converges a machine profile: it inspects current state, plans package changes, applies them in dependency order, and records durable progress so an interrupted reboot-required run can resume. Shared project and multi-version data resolves as `$VAEL_DATA_HOME`, then `$XDG_DATA_HOME/vael`, then `~/.local/share/vael` on Linux/macOS; Windows uses `%USERPROFILE%\.local\share\vael` with `%LOCALAPPDATA%\vael` fallback. Versioned packages are under `installs/vpkg/<id>/<version>/`, project state under `projects/<key>/state.sqlite`. User binaries and active user-version shims go to `~/.local/bin` (Windows `%LOCALAPPDATA%\Vaelget\bin`). Project scope has no project-local artifacts, shims, or user shim writes, and does not touch vaelhearth's `shims`; activate via vaelhearth, project setup, or `vget --project <dir> which|exec|env`. Profiles use `schema_version = 1` and may be TOML, YAML, JSON, or TypeScript (`machine.ts` / `machine.vts`) evaluated with `defineMachineConfig`.
+`vget apply` compares a machine profile with installed packages, plans changes, and applies them in dependency order. SQLite records progress so a run can continue after a reboot.
 
-## Profile formats
+Profiles support TOML, YAML, JSON, and pure `.vts`, `.ts`, `.mts`, `.vjs`, `.js`, and `.mjs` config files. Parsing limits input to 1 MiB, nesting to 64 levels, and values to 65,536 nodes.
 
-The runnable TOML and TypeScript examples are [`examples/machine-dsc/machine.toml`](../examples/machine-dsc/machine.toml) and [`examples/machine-dsc/machine.ts`](../examples/machine-dsc/machine.ts). The TOML example references a local `./registry`; provide that registry (and package IDs used by the profile) before applying it.
+## Write a package profile
+
+The concise `packages` field accepts a list, a map, or detailed objects. The `machine` metadata is optional. Without it, `vget` uses the file stem or `profile` (library callers can also set `MachineParseOptions::fallback_id`).
+
+List items accept package IDs, ID and version pairs, provider prefixes, and local package paths:
+
+```yaml
+packages:
+  - ripgrep
+  - ripgrep@14.1.0
+  - jq@latest
+  - brew:jq
+  - apt:curl
+  - vpkg:my-app@^1.2
+  - ./dist/my-app.vpkg
+```
+
+Map entries use the key as the package name. A string value sets its version. An object can set fields such as `provider` and `os`:
+
+```yaml
+packages:
+  ripgrep: "14.1.0"
+  jq:
+    provider: brew
+    os: macos
+  "apt:curl": latest
+```
+
+Detailed objects accept `id`, `provider`, `package`, `path`, `registry`, `version`, `scope`, `ensure`, `os`, `arch`, `depends_on`, `reboot`, `reboot_reason`, `accept_demands`, and `side_by_side`. The camelCase forms `dependsOn`, `rebootReason`, `acceptDemands`, and `sideBySide` are aliases. `scope` selects the installation scope; `target` is an alias for `scope`. `os` and `arch` accept a string or a list. `registries` accepts a list of `{ name, location }` objects or a map from registry name to location.
+
+Conflicting aliases fail closed. For example, a profile cannot set both `schema_version` and `schemaVersion`, or both `packages` and `tools`. A provider source cannot combine incompatible fields such as `provider: apt` with `path` or `registry`.
+
+The full legacy form remains supported:
 
 ```toml
-schema_version = 1
-
-[machine]
-id = "developer-workstation"
-
-[defaults]
-scope = "user"
-reboot_policy = "defer"
-
-[[registries]]
-name = "workstation"
-location = "./registry"
-
 [[packages]]
 id = "git"
 ensure = "present"
-scope = "machine"
-reboot = "if_required"
 
-[[packages]]
-id = "editor"
-ensure = "latest"
-scope = "user"
-depends_on = ["git"]
+[packages.source]
+type = "vpkg"
+registry = "workstation"
 ```
 
-Profiles can mix package scopes (`machine`, `global`, `system`, `host`, `user`, and `project`) in one run. The machine/global/system/host spellings represent the global installation scope; `user` and `project` select their respective scopes. Each `[[registries]]` entry has a `name` and `location`. A `vpkg` source may identify a registry package or local path; `ospm` sources specify a provider and OS package name. `ensure` is `present` (satisfy existence/version constraint), `latest` (converge to the latest permitted version), or `absent`. `depends_on` orders profile entries topologically. `side_by_side` is supported for vpkg entries. OS/architecture filters allow entries to be skipped on nonmatching targets.
+## Extract a section from a host config
 
-TypeScript supports ordinary loops and conditionals plus `ctx.vars`; camelCase keys such as `schemaVersion`, `rebootPolicy`, and `dependsOn` are normalized to profile field names. The example uses `defineMachineConfig`. The scripting config module also exports `ENSURE`, `REBOOT_POLICY`, and `REBOOT` constants for typed profile authoring.
+Use `--section` to select a dot-separated path on `vget apply`, `vget validate`, or `vget render`:
+
+```sh
+vget apply vaelenv.yaml --section packages --diff
+vget validate vael.toml --section vaelget
+vget render workspace.vts --section deploy.packages --format toml
+```
+
+Supported data formats are TOML, YAML, and JSON. Scripted host files can use pure `.vts`, `.ts`, `.mts`, `.vjs`, `.js`, or `.mjs` source. Scripts can export a default object, `definePackages(...)`, or `defineMachineConfig(...)`. They can also export named `packages`, `vaelget`, or `tools` values. Script configs can import sibling `.vts` and `.vjs` helpers.
+
+Without `--section`, parsing checks a `vaelget` table first. It then checks a standalone envelope containing `machine`, `defaults`, `registries`, or `schema_version`, followed by embedded `packages`, then `tools`. The last form supports Vaelhearth and Vaelflow configs.
+
+The outer host config may contain unrelated keys such as `env`, `tasks`, `workflows`, and `vaults`. The parser ignores those keys outside the selected data. It rejects unknown fields inside `vaelget`, `packages`, `tools`, `machine`, `defaults`, and `registries`. Standalone `.vpkg` definitions use strict root validation and do not use this relaxed outer boundary. See [manifest root shapes](manifest.md#two-root-shapes-strict-package-manifest-and-embedded-desired-state).
+
+## Resolve scopes
+
+Packages without an explicit scope inherit the caller's default. `vget --project <dir>` sets the default to `project`. Standalone `vget` defaults to `user`. Embedders can set `defaults.scope`.
+
+Native `vpkg` packages and project-capable providers accept `project`, `user`, or `global`. The aliases `machine`, `system`, and `host` mean `global`. Project-capable providers include `cargo`, `go`, `npm`, `pnpm`, `yarn`, `bun`, `deno`, `uv`, `pipx`, `dotnet`, `gem`, `composer`, `aqua`, `github`, `gitlab`, `archive`, and `builtin`.
+
+OS package managers enforce their installer's scope:
+
+| Provider class | Providers | Default | Accepted scopes |
+| --- | --- | --- | --- |
+| Machine only | `apt`, `dnf`, `yum`, `pacman`, `apk`, `zypper`, `choco`, `pkgin`, `macports`, `freebsd-ports`, `pkg`, `aur` | `global` | `global` |
+| User only | `scoop` | `user` | `user` |
+| User or machine | `winget`, `brew`, `flatpak`, `win-installer` | `user`, or `defaults.scope` | `user`, `global` |
+
+The third class accepts `defaults.scope` only when it is `user` or `global`. It rejects `project`. Providers reject all unsupported scope overrides.
+
+## Activate project packages
+
+Project packages use the shared store. The data root is `$VAEL_DATA_HOME`, then `$XDG_DATA_HOME/vael`, then `~/.local/share/vael` on Linux and macOS. Windows uses `%USERPROFILE%\.local\share\vael`, then `%LOCALAPPDATA%\vael`.
+
+Versioned packages live at `installs/vpkg/<id>/<version>/`. Project state lives at `projects/<key>/state.sqlite`. Project scope does not write project-local binaries or modify `~/.local/bin`. User binaries and active user-version shims go in `~/.local/bin` on Linux and macOS, or `%LOCALAPPDATA%\Vaelget\bin` on Windows.
+
+`vget --project <dir> env` returns validated active package `bin` directories. It returns an empty list when no package is installed. Use the output to add those directories to `PATH`:
+
+```sh
+eval "$(vget --project . env)"
+vget --project . exec ripgrep --version
+vget --project . env --json
+```
+
+Vaelhearth and other Rust embedders can call `vaelget_installer::resolve_project_env_paths` to obtain the same validated paths.
+
+## Apply and inspect a profile
+
+The [machine DSC examples](../examples/README.md#machine-profiles) show TOML, TypeScript, YAML, and VTS inputs.
 
 ```sh
 vget render examples/machine-dsc/machine.ts --format toml
@@ -44,34 +107,22 @@ vget apply examples/machine-dsc/machine.toml --dry-run
 vget apply examples/machine-dsc/machine.toml
 ```
 
-`--diff` plans without changing the machine. `--dry-run` also avoids effects. For profile variables use repeatable `--var KEY=VALUE` (for TypeScript `ctx.vars`), e.g. `vget apply profile.ts --var profile=dev --diff`. `--root DIR` selects an isolated sandbox; OSPM operations are refused with `--root`, and cross-OS apply requires it.
+`--diff` prints the plan without changing the machine. `--dry-run` also avoids effects. Use repeatable `--var KEY=VALUE` to set profile variables.
 
-## Reboot checkpoints and resume
+## Resume after a reboot
 
-A reboot boundary can be requested by a profile entry's `reboot = "required"`, a package manifest's `[install] reboot_required = true` (optionally with `reboot_reason`), an OS installer exit status `3010` (`ERROR_SUCCESS_REBOOT_REQUIRED`), or `reboot = "if_required"` when the platform reboot-pending probe reports pending state. Probes include `/var/run/reboot-required` on Linux and Windows PendingFileRenameOperations/RebootRequired indicators.
-
-The effective policy is selected with `--reboot-policy defer|prompt|auto|never` (or the profile default):
-
-- `defer`: checkpoint and stop for a later resume.
-- `prompt`: ask before rebooting when interactive.
-- `auto`: trigger reboot through the platform driver.
-- `never`: continue execution without stopping at the reboot boundary.
-
-At a reboot-required checkpoint, apply exits with code **3**. Human output identifies the checkpoint; `--json` emits structured JSON including the run outcome. Checkpoints are durable, atomic SQLite v5 records in `dsc_runs` and `dsc_run_steps`.
+Set `reboot` to `required` on a profile entry, or let a package or installer request a reboot. The `defer` policy saves a checkpoint and stops. A reboot-required checkpoint exits with code 3.
 
 ```sh
-# Resume the latest eligible run, or choose a run explicitly:
 vget apply --resume
 vget apply --resume=RUN_ID
-
-# Inspect latest run or a selected run:
 vget apply --status
 vget apply --status=RUN_ID --json
-
-# Schedule continuation after reboot, then resume it:
 vget apply profile.toml --resume-on-boot
 ```
 
-Resume verifies the profile's SHA-256 against the saved run. A `boot_id` barrier prevents continuing an awaiting-reboot run before the machine has rebooted; `--ignore-reboot-barrier` explicitly bypasses that check and requires `--resume`. `--resume-on-boot` uses platform-appropriate systemd, LaunchAgent, or RunOnce registration where supported, and removes the exact registration on completion. `--status[=RUN_ID]` reports saved steps without applying them.
+SQLite stores the profile section in `dsc_runs.profile_section`. Manual resume recovers the original `--section`. A conflicting section override fails. Automatic resume commands also retain `--section` and `--feed-pubkey`, so they use the same profile data and feed trust keys.
 
-Additional apply options verified by the CLI include `--deny-scripts`, repeatable `--accept-script-module MODULE`, `--verify-sig`, and `--pub-key PATH`. Global options include `--scope`, `--project`, `--os`, `--arch`, `--abi`, `--registry`, `--root`, `--dry-run`, and `--json`.
+Resume checks the profile SHA-256 saved with the run. A boot ID check blocks continuation before the machine reboots. Pass `--ignore-reboot-barrier` with `--resume` to bypass that check. `--status` reports saved steps and does not apply changes.
+
+Set `--reboot-policy` to `defer`, `prompt`, `auto`, or `never`. Use `--root DIR` for an isolated sandbox. OSPM operations are refused in that sandbox.
