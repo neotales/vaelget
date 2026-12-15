@@ -2,17 +2,121 @@ name: CI
 
 on:
   push:
+    branches: ["**"]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   quality:
-    runs-on: ubuntu-latest
+    name: Quality (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+          - macos-15-intel
+          - macos-15
+          - windows-2025
+          - windows-11-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - name: Harden runner
+        if: runner.os == 'Linux'
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@1.100.0
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
         with:
-          components: rustfmt, clippy
+          cache-key: ci-${{ matrix.os }}
+
       - name: Run quality gates
-        run: ./eng/ci.sh
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset CARGO_NET_OFFLINE
+          for attempt in 1 2 3; do
+            if cargo fetch --locked; then
+              break
+            fi
+            if [ "${attempt}" -eq 3 ]; then
+              echo "cargo fetch --locked failed after 3 attempts" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+          ./eng/ci.sh
+
+      - name: Build release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p vget -p vpm
+
+      - name: Smoke-test release binaries (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          target/release/vget --version
+          target/release/vpm --version
+          target/release/vget validate examples/machine-dsc/vaelenv.yaml --section packages
+
+      - name: Smoke-test release binaries (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & target\release\vget.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "vget --version failed" }
+          & target\release\vpm.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "vpm --version failed" }
+          & target\release\vget.exe validate examples/machine-dsc/vaelenv.yaml --section packages
+          if ($LASTEXITCODE -ne 0) { throw "vget validate failed" }
+
+      - name: Check installers (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n install.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck install.sh
+          fi
+          VAELGET_VERSION=0.1.0 bash install.sh --check
+          bash install.sh --self-test
+
+      - name: Check installers (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scriptPath = (Resolve-Path 'install.ps1').Path
+          foreach ($shell in @('powershell.exe', 'pwsh')) {
+            Write-Host "Parsing install.ps1 with $shell"
+            & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "`$errors = `$null; `$tokens = `$null; [void][System.Management.Automation.Language.Parser]::ParseFile('$scriptPath', [ref]`$tokens, [ref]`$errors); if (`$errors.Count -gt 0) { exit 1 }"
+            if ($LASTEXITCODE -ne 0) { throw "$shell failed to parse install.ps1" }
+          }
+          $env:VAELGET_VERSION = '0.1.0'
+          & ./install.ps1 -Check
+          & ./install.ps1 -SelfTest

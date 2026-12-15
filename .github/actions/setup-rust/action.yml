@@ -1,0 +1,41 @@
+name: Setup Rust
+description: Install the pinned Rust toolchain and optionally cache build artifacts.
+
+inputs:
+  cache-key:
+    description: Cache key suffix for the Rust cache (for example, the matrix OS).
+    required: true
+  components:
+    description: Rust components to install.
+    required: false
+    default: "clippy, rustfmt"
+  cache:
+    description: Set to "true" to enable the Rust cache.
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust 1.100.0
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+      with:
+        toolchain: "1.100.0"
+        components: ${{ inputs.components }}
+
+    - name: Verify pinned Rust version
+      shell: bash
+      env:
+        EXPECTED_TOOLCHAIN: "1.100.0"
+      run: |
+        set -euo pipefail
+        grep -Fq "channel = \"${EXPECTED_TOOLCHAIN}\"" rust-toolchain.toml
+        rustc --version | grep -Fq "rustc ${EXPECTED_TOOLCHAIN}"
+
+    - name: Cache Rust artifacts
+      if: inputs.cache == 'true'
+      uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      with:
+        prefix-key: rust-1.100.0
+        cache-bin: false
+        key: ${{ inputs.cache-key }}
