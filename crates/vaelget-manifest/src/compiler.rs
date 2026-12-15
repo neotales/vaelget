@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use vaelget_core::{Outcome, SafeRoot, TargetArch, TargetOs, TargetTriple};
+use vaelget_core::{EnvPathRoot, Outcome, SafeRoot, TargetArch, TargetOs, TargetTriple};
 
 use crate::action::{InstallAction, validate_action};
 use crate::schema::InstallSpec;
@@ -176,10 +176,33 @@ pub fn compile_declarative_actions_for_target(
         if !matches_target(ev.os.as_deref(), ev.arch.as_deref(), target) {
             continue;
         }
-        actions.push(InstallAction::SetEnv {
-            key: ev.key.clone(),
-            value: render_placeholders(&ev.value, vars),
-        });
+        let action = if let (Some(v), None, None) = (&ev.value, &ev.root, &ev.path) {
+            InstallAction::SetEnv {
+                key: ev.key.clone(),
+                value: Some(render_placeholders(v, vars)),
+                root: None,
+                rel_path: None,
+                op: ev.op,
+            }
+        } else if ev.value.is_none() && (ev.root.is_some() || ev.path.is_some()) {
+            let resolved_root = ev.root.clone().unwrap_or(EnvPathRoot::SystemRoot);
+            InstallAction::SetEnv {
+                key: ev.key.clone(),
+                value: None,
+                root: Some(resolved_root),
+                rel_path: ev.path.clone(),
+                op: ev.op,
+            }
+        } else {
+            InstallAction::SetEnv {
+                key: ev.key.clone(),
+                value: ev.value.as_ref().map(|v| render_placeholders(v, vars)),
+                root: ev.root.clone(),
+                rel_path: ev.path.clone(),
+                op: ev.op,
+            }
+        };
+        actions.push(action);
     }
     for pe in &spec.add_to_path {
         if !matches_target(pe.os.as_deref(), pe.arch.as_deref(), target) {

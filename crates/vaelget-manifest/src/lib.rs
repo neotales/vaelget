@@ -42,3 +42,4 @@ pub use script_modules::{
     PRIVILEGED_VAEL_MODULES, PURE_VAEL_MODULES, is_privileged_script_module,
     privileged_script_modules, validate_script_module,
 };
+pub use vaelget_core::{EnvPathRoot, EnvVarOp};

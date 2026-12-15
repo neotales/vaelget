@@ -6,6 +6,7 @@ pub mod archive;
 pub mod desktop;
 pub mod download;
 pub mod dsc;
+pub mod env;
 pub mod permissions;
 pub mod pipeline;
 pub mod process_kill;
@@ -27,8 +28,9 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 use vaelget_config::{FeatureFlags, PlatformRoots};
 use vaelget_core::{
-    Checksum, CoreError, InstallScope, Outcome, PackageId, SafeRoot, SourceRef, TargetArch,
-    TargetOs, validate_env_key, validate_extension, validate_filename, validate_relative_path,
+    Checksum, CoreError, EnvPathRoot, EnvVarOp, InstallScope, Outcome, PackageId, SafeRoot,
+    SourceRef, TargetArch, TargetOs, is_safe_env_root, validate_env_key,
+    validate_env_root_var_name, validate_extension, validate_filename, validate_relative_path,
 };
 pub use vaelget_core::{
     InstallJournal, InstalledArtifact, InstalledPackage, InstalledVersion, MemoryJournal,
@@ -40,6 +42,10 @@ use vaelget_manifest::{
 };
 
 pub use crate::dsc::*;
+pub use crate::env::{
+    ResolvedEnv, ResolvedEnvOp, resolve_project_env, resolve_project_env_with_env,
+    resolve_scope_env, resolve_scope_env_with_env,
+};
 pub use crate::pipeline::{
     BinaryInstall, CompiledPackage, PackageSource, PrepareOptions, compile_actions,
     compile_actions_with_capabilities, execute_compiled_install,
@@ -106,6 +112,7 @@ use crate::desktop::{
     render_file_extension_with_scope, render_launcher_files_with_exec, render_mime_handler_desktop,
     resolve_launcher_exec,
 };
+use crate::env::{ManagedEnvRecord, join_target_os_path};
 use crate::permissions::{
     PermissionRequest, PermissionSnapshot, apply_permissions, restore_permission_snapshot,
 };
@@ -1409,7 +1416,7 @@ fn apply_actions(
 ) -> Outcome<()> {
     let mut extract_budget = ExtractionBudget::default();
     let mut env_lines: Vec<String> = Vec::new();
-    let mut env_metadata = Vec::new();
+    let mut env_metadata: Vec<ManagedEnvRecord> = Vec::new();
     let protected_slot = match (&opts.shared_slot_dir, &opts.shared_slot_owner) {
         (Some(slot), Some(owner))
             if read_slot_owners(
@@ -2409,13 +2416,114 @@ fn apply_actions(
                     backup,
                 );
             }
-            InstallAction::SetEnv { key, value } => {
+            InstallAction::SetEnv {
+                key,
+                value,
+                root,
+                rel_path,
+                op,
+            } => {
                 validate_env_key(key)?;
-                env_metadata.push(serde_json::json!({"key": key, "value": value}));
-                if opts.target_os == TargetOs::Windows {
-                    env_lines.push(format!("$env:{key} = '{}'", escape_ps_single(value)));
-                } else {
-                    env_lines.push(format!("export {key}='{}'", escape_posix_single(value)));
+                match (value, root, rel_path) {
+                    (Some(raw), None, None) => {
+                        let expanded = expand_env_install_tokens(raw, roots);
+                        if expanded.len() > 4096
+                            || expanded.chars().any(|c| c == '\0' || c.is_control())
+                        {
+                            return Err(CoreError::Installer(format!(
+                                "environment value for {key} is oversized or contains control characters"
+                            )));
+                        }
+                        if matches!(op, EnvVarOp::PrependPath | EnvVarOp::AppendPath)
+                            && expanded.trim().is_empty()
+                        {
+                            return Err(CoreError::Installer(format!(
+                                "env entry for {key} with {op:?} must not have an empty value"
+                            )));
+                        }
+                        env_metadata.push(ManagedEnvRecord {
+                            key: Some(key.clone()),
+                            value: Some(expanded.clone()),
+                            op: *op,
+                            ..Default::default()
+                        });
+                        if !expanded.contains("{{project_dir}}") {
+                            emit_static_env_line(
+                                &mut env_lines,
+                                key,
+                                &expanded,
+                                *op,
+                                opts.target_os,
+                            );
+                        }
+                    }
+                    (None, Some(EnvPathRoot::Safe(safe_root)), rel) => {
+                        if !is_safe_env_root(*safe_root) {
+                            return Err(CoreError::Installer(format!(
+                                "forbidden safe root {safe_root} for env {key}"
+                            )));
+                        }
+                        let mut dir = roots.get(*safe_root).to_path_buf();
+                        if let Some(rel_str) = rel {
+                            dir = dir.join(validate_relative_path(rel_str)?);
+                        }
+                        let raw_dir = dir.to_string_lossy().into_owned();
+                        if raw_dir.len() > 4096
+                            || raw_dir.chars().any(|c| c == '\0' || c.is_control())
+                        {
+                            return Err(CoreError::Installer(format!(
+                                "environment path for {key} is oversized or contains control characters"
+                            )));
+                        }
+                        env_metadata.push(ManagedEnvRecord {
+                            key: Some(key.clone()),
+                            value: Some(raw_dir.clone()),
+                            op: *op,
+                            ..Default::default()
+                        });
+                        emit_static_env_line(&mut env_lines, key, &raw_dir, *op, opts.target_os);
+                    }
+                    (None, Some(EnvPathRoot::SystemRoot), rel) | (None, None, rel @ Some(_)) => {
+                        if let Some(rel_str) = rel {
+                            validate_relative_path(rel_str)?;
+                        }
+                        env_metadata.push(ManagedEnvRecord {
+                            key: Some(key.clone()),
+                            root_system: true,
+                            rel_path: rel.clone(),
+                            op: *op,
+                            ..Default::default()
+                        });
+                        if opts.target_os != TargetOs::Windows {
+                            let resolved =
+                                join_target_os_path("/", rel.as_deref(), opts.target_os)?;
+                            emit_static_env_line(
+                                &mut env_lines,
+                                key,
+                                &resolved,
+                                *op,
+                                opts.target_os,
+                            );
+                        }
+                    }
+                    (None, Some(EnvPathRoot::EnvVar(var_name)), rel) => {
+                        validate_env_root_var_name(var_name)?;
+                        if let Some(rel_str) = rel {
+                            validate_relative_path(rel_str)?;
+                        }
+                        env_metadata.push(ManagedEnvRecord {
+                            key: Some(key.clone()),
+                            root_env: Some(var_name.clone()),
+                            rel_path: rel.clone(),
+                            op: *op,
+                            ..Default::default()
+                        });
+                    }
+                    _ => {
+                        return Err(CoreError::Installer(format!(
+                            "invalid SetEnv action for {key}: must specify exactly one of value or root/path"
+                        )));
+                    }
                 }
             }
             InstallAction::AddToPath { root, rel_path } => {
@@ -2423,13 +2531,16 @@ fn apply_actions(
                 if let Some(rel) = rel_path {
                     dir = dir.join(validate_relative_path(rel)?);
                 }
-                let raw_dir = dir.to_string_lossy();
+                let raw_dir = dir.to_string_lossy().into_owned();
                 if raw_dir.chars().any(|c| c == '\0' || c.is_control()) {
                     return Err(CoreError::Installer(
                         "PATH entry contains control characters".to_owned(),
                     ));
                 }
-                env_metadata.push(serde_json::json!({"path": raw_dir}));
+                env_metadata.push(ManagedEnvRecord {
+                    path: Some(raw_dir.clone()),
+                    ..Default::default()
+                });
                 if opts.target_os == TargetOs::Windows {
                     env_lines.push(format!(
                         "$env:PATH = '{};' + $env:PATH",
@@ -2445,6 +2556,7 @@ fn apply_actions(
         }
     }
 
+    let env_root = roots.get(SafeRoot::Env);
     if !env_lines.is_empty() {
         let ext = if opts.target_os == TargetOs::Windows {
             "ps1"
@@ -2463,12 +2575,8 @@ fn apply_actions(
         };
         let body = format!("{header}{}{sep}", env_lines.join(sep));
         let filename = format!("vaelget-{}.{ext}", plan.package_id.as_str());
-        let env_path = resolve_contained_file(
-            roots.get(SafeRoot::Env),
-            Path::new(&filename),
-            &mut journal.created_dirs,
-        )?;
-        let env_root = roots.get(SafeRoot::Env);
+        let env_path =
+            resolve_contained_file(env_root, Path::new(&filename), &mut journal.created_dirs)?;
         let (sha, backup, reused) = write_install_bytes(
             &env_path,
             env_root,
@@ -2485,8 +2593,10 @@ fn apply_actions(
             &mark_shared_metadata("{}", reused),
             backup,
         );
+    }
+    if !env_metadata.is_empty() {
         let metadata_path = resolve_contained_file(
-            roots.get(SafeRoot::Env),
+            env_root,
             Path::new(&format!("vaelget-{}.json", plan.package_id.as_str())),
             &mut journal.created_dirs,
         )?;
@@ -2513,12 +2623,95 @@ fn apply_actions(
     Ok(())
 }
 
+fn expand_env_install_tokens(raw: &str, roots: &PlatformRoots) -> String {
+    let mut out = raw.to_owned();
+    for (token, value) in [
+        (
+            "{{install_dir}}",
+            roots.install_dir().to_string_lossy().into_owned(),
+        ),
+        (
+            "{{bin_dir}}",
+            roots.get(SafeRoot::Bin).to_string_lossy().into_owned(),
+        ),
+        (
+            "{{app_dir}}",
+            roots.get(SafeRoot::App).to_string_lossy().into_owned(),
+        ),
+        (
+            "{{data_dir}}",
+            roots.get(SafeRoot::Data).to_string_lossy().into_owned(),
+        ),
+        (
+            "{{config_dir}}",
+            roots.get(SafeRoot::Config).to_string_lossy().into_owned(),
+        ),
+        (
+            "{{cache_dir}}",
+            roots.get(SafeRoot::Cache).to_string_lossy().into_owned(),
+        ),
+    ] {
+        out = out.replace(token, &value);
+    }
+    out
+}
+
+fn emit_static_env_line(
+    env_lines: &mut Vec<String>,
+    key: &str,
+    val: &str,
+    op: EnvVarOp,
+    target_os: TargetOs,
+) {
+    if matches!(op, EnvVarOp::PrependPath | EnvVarOp::AppendPath) && val.trim().is_empty() {
+        return;
+    }
+    if target_os == TargetOs::Windows {
+        let escaped = escape_ps_single(val);
+        let line = match op {
+            EnvVarOp::Set => format!("$env:{key} = '{escaped}'"),
+            EnvVarOp::Default => {
+                format!("if ([string]::IsNullOrEmpty($env:{key})) {{ $env:{key} = '{escaped}' }}")
+            }
+            EnvVarOp::PrependPath => format!(
+                "$env:{key} = if ([string]::IsNullOrEmpty($env:{key})) {{ '{escaped}' }} else {{ '{escaped};' + $env:{key} }}"
+            ),
+            EnvVarOp::AppendPath => format!(
+                "$env:{key} = if ([string]::IsNullOrEmpty($env:{key})) {{ '{escaped}' }} else {{ $env:{key} + ';{escaped}' }}"
+            ),
+        };
+        env_lines.push(line);
+    } else {
+        let escaped = escape_posix_single(val);
+        let line = match op {
+            EnvVarOp::Set => format!("export {key}='{escaped}'"),
+            EnvVarOp::Default => {
+                format!("if [ -z \"${{{key}:-}}\" ]; then export {key}='{escaped}'; fi")
+            }
+            EnvVarOp::PrependPath => {
+                format!("export {key}='{escaped}'\"${{{key}:+:${{{key}}}}}\"")
+            }
+            EnvVarOp::AppendPath => {
+                format!("export {key}=\"${{{key}:+${{{key}}}:}}\"'{escaped}'")
+            }
+        };
+        env_lines.push(line);
+    }
+}
+
 fn escape_posix_single(s: &str) -> String {
     s.replace('\'', "'\"'\"'")
 }
 
 fn escape_ps_single(s: &str) -> String {
-    s.replace('\'', "''")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(ch);
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn windows_exec_ext(s: &str) -> Option<&'static str> {
@@ -2853,14 +3046,14 @@ pub(crate) fn remove_empty_directory_tree(path: &Path, depth: usize) -> Outcome<
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    if safety::is_symlink_or_reparse(&metadata) || !metadata.is_dir() {
         return Ok(());
     }
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         let child = entry.path();
         let child_metadata = fs::symlink_metadata(&child)?;
-        if child_metadata.is_dir() && !child_metadata.file_type().is_symlink() {
+        if child_metadata.is_dir() && !safety::is_symlink_or_reparse(&child_metadata) {
             remove_empty_directory_tree(&child, depth + 1)?;
         }
     }

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod checksum;
+pub mod env;
 pub mod journal;
 pub mod path_safety;
 pub mod signing;
@@ -13,6 +14,7 @@ use std::{error::Error, fmt, str::FromStr};
 use serde::{Deserialize, Serialize};
 
 pub use checksum::{Checksum, Sha256Hasher, blake3_hex, sha256_hex};
+pub use env::{EnvPathRoot, EnvVarOp, is_safe_env_root, validate_env_root_var_name};
 pub use journal::{
     InstallBundleCommit, InstallJournal, InstalledArtifact, InstalledDependency, InstalledPackage,
     InstalledVersion, MemoryJournal, StoredManifest, StoredUninstallScript, now_epoch_string,

@@ -18,19 +18,16 @@ use vaelget_config::{
     load_vaelget_config,
 };
 use vaelget_core::{
-    CoreError, InstallJournal, InstallScope, InstalledDependency, Outcome, PackageId, SafeRoot,
-    SigningKeyPair, TargetOs, TargetTriple, VerifyingKey, sha256_hex, validate_env_key,
-    validate_filename, validate_relative_path,
+    CoreError, EnvVarOp, InstallJournal, InstallScope, InstalledDependency, Outcome, PackageId,
+    SafeRoot, SigningKeyPair, TargetOs, TargetTriple, VerifyingKey, sha256_hex, validate_filename,
+    validate_relative_path,
 };
 use vaelget_installer::download::download_to_path_with_hosts;
-use vaelget_installer::safety::{
-    list_dir_filenames_confined_from_anchor, read_regular_file_confined_from_anchor,
-};
 use vaelget_installer::{
     BinaryInstall, CompiledPackage, PackageSource, PrepareOptions, UninstallOptions,
     activate_version_with_project, commit_compiled_side_by_side_with_project,
     execute_compiled_install_with_metadata, inspect_source_manifest, install_binary,
-    install_binary_side_by_side_with_project, prepare_package, resolve_project_env_paths,
+    install_binary_side_by_side_with_project, prepare_package, resolve_scope_env,
     uninstall_package_with_options, uninstall_version_with_project, upgrade_package_with_metadata,
     verify_package,
 };
@@ -2252,15 +2249,53 @@ fn run_inner(
                 project_root.as_deref(),
             )?;
             if let Commands::Exec { args, .. } = &cli.command {
+                let store = if found_scope == InstallScope::Project {
+                    let db_path = resolve_state_db_path(
+                        found_scope,
+                        &bases,
+                        cli.root.as_deref(),
+                        project_root.as_deref(),
+                    )?;
+                    if db_path.is_file() {
+                        Some(StateStore::open(db_path)?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let resolved_env = resolve_scope_env(
+                    found_scope,
+                    store.as_ref().map(|s| s as &dyn InstallJournal),
+                    target.os,
+                    &bases,
+                    cli.root.as_deref(),
+                    project_root.as_deref(),
+                )?;
+                let base_env: BTreeMap<String, String> = std::env::vars().collect();
+                let overrides = resolved_env.apply_to_env(&base_env, target.os);
+
                 let current = std::env::var("PATH").unwrap_or_default();
                 let stripped = vaelget_installer::strip_dir_from_path(&current, &shims);
-                let paths = bin_dirs.into_iter().chain(std::env::split_paths(&stripped));
+                let mut prefix_paths = Vec::new();
+                for entry in resolved_env.path_entries.into_iter().chain(bin_dirs) {
+                    if !prefix_paths.contains(&entry) {
+                        prefix_paths.push(entry);
+                    }
+                }
+                let paths = prefix_paths
+                    .into_iter()
+                    .chain(std::env::split_paths(&stripped));
                 let child_path = std::env::join_paths(paths)
                     .map_err(|e| CoreError::Installer(format!("invalid PATH: {e}")))?;
-                let status = std::process::Command::new(&path)
-                    .args(args)
-                    .env("PATH", child_path)
-                    .status()?;
+                let mut cmd = std::process::Command::new(&path);
+                cmd.args(args).env("PATH", child_path);
+                for (key, value) in overrides {
+                    if !key.eq_ignore_ascii_case("PATH") {
+                        cmd.env(key, value);
+                    }
+                }
+                let status = cmd.status()?;
                 if !status.success() {
                     std::process::exit(status.code().unwrap_or(1));
                 }
@@ -2292,21 +2327,7 @@ fn run_inner(
                 cli.root.as_deref(),
                 project_root.as_deref(),
             )?;
-            let mut entries = if scope == InstallScope::Project {
-                Vec::new()
-            } else {
-                vec![bin.to_path_buf()]
-            };
-            if scope != InstallScope::Project && shims.is_dir() {
-                entries.insert(0, shims.clone());
-            }
-            let mut vars = BTreeMap::new();
-            let mut env_roots = if scope == InstallScope::Project {
-                Vec::new()
-            } else {
-                vec![roots.get(SafeRoot::Env).to_path_buf()]
-            };
-            if scope == InstallScope::Project {
+            let store = if scope == InstallScope::Project {
                 let db_path = resolve_state_db_path(
                     scope,
                     &bases,
@@ -2314,147 +2335,32 @@ fn run_inner(
                     project_root.as_deref(),
                 )?;
                 if db_path.is_file() {
-                    let store = StateStore::open(db_path)?;
-                    let resolved = resolve_project_env_paths(
-                        &store,
-                        target.os,
-                        &bases,
-                        cli.root.as_deref(),
-                        project_root.as_deref(),
-                    )?;
-                    entries = resolved.bin_dirs;
-                    for env_dir in resolved.env_dirs {
-                        if !env_roots.contains(&env_dir) {
-                            env_roots.push(env_dir);
-                        }
-                    }
+                    Some(StateStore::open(db_path)?)
+                } else {
+                    None
                 }
-            }
-            const MAX_MANAGED_ENV_FILE_BYTES: usize = 1_048_576;
-            for env_root in env_roots {
-                // Trusted anchor: sandbox root when sandboxed, the vael data
-                // home for project scope otherwise, else the env root itself.
-                let anchor = match cli.root.as_deref() {
-                    Some(root) => root.to_path_buf(),
-                    None if scope == InstallScope::Project => {
-                        PlatformRoots::vael_data_home(target.os, &bases, None)?
-                    }
-                    None => env_root.clone(),
-                };
-                let Some(mut filenames) =
-                    list_dir_filenames_confined_from_anchor(&anchor, &env_root)?
-                else {
-                    continue;
-                };
-                filenames.sort();
-                let filename_set: BTreeSet<&str> = filenames.iter().map(String::as_str).collect();
-                {
-                    for filename in &filenames {
-                        let path = Path::new(filename);
-                        let extension = path.extension().and_then(|ext| ext.to_str());
-                        let read_confined = |filename: &str| -> Outcome<Option<Vec<u8>>> {
-                            read_regular_file_confined_from_anchor(
-                                &anchor,
-                                &env_root,
-                                filename,
-                                MAX_MANAGED_ENV_FILE_BYTES,
-                            )
-                        };
-                        if extension == Some("json") {
-                            let Some(content) = read_confined(filename)? else {
-                                continue;
-                            };
-                            let actions: Vec<serde_json::Value> = serde_json::from_slice(&content)
-                                .map_err(|e| {
-                                    CoreError::Installer(format!(
-                                        "invalid managed environment: {e}"
-                                    ))
-                                })?;
-                            for action in actions {
-                                if let Some(path) = action.get("path").and_then(|v| v.as_str()) {
-                                    entries.insert(0, PathBuf::from(path));
-                                } else if let (Some(key), Some(value)) = (
-                                    action.get("key").and_then(|v| v.as_str()),
-                                    action.get("value").and_then(|v| v.as_str()),
-                                ) && !key.is_empty()
-                                    && key.bytes().enumerate().all(|(i, b)| {
-                                        b == b'_'
-                                            || b.is_ascii_alphabetic()
-                                            || (i > 0 && b.is_ascii_digit())
-                                    })
-                                {
-                                    vars.insert(key.to_owned(), value.to_owned());
-                                }
-                            }
-                        }
-                        if extension == Some("env") {
-                            let Some(content) = read_confined(filename)? else {
-                                continue;
-                            };
-                            let content = String::from_utf8(content).map_err(|e| {
-                                CoreError::Installer(format!(
-                                    "invalid managed environment file {filename}: {e}"
-                                ))
-                            })?;
-                            for line in content.lines() {
-                                if let Some((key, value)) = line.split_once('=')
-                                    && !key.is_empty()
-                                    && key.bytes().enumerate().all(|(i, b)| {
-                                        b == b'_'
-                                            || b.is_ascii_alphabetic()
-                                            || (i > 0 && b.is_ascii_digit())
-                                    })
-                                {
-                                    vars.insert(key.to_owned(), value.to_owned());
-                                }
-                            }
-                        }
-                        if matches!(extension, Some("sh" | "ps1"))
-                            && path
-                                .file_stem()
-                                .and_then(|stem| stem.to_str())
-                                .is_some_and(|stem| stem.starts_with("vaelget-") && stem.len() > 8)
-                        {
-                            let companion = path.with_extension("json");
-                            let companion = companion.to_string_lossy().into_owned();
-                            if !filename_set.contains(companion.as_str()) {
-                                let Some(content) = read_confined(filename)? else {
-                                    continue;
-                                };
-                                let content = String::from_utf8(content).map_err(|e| {
-                                    CoreError::Installer(format!(
-                                        "invalid managed environment file {filename}: {e}"
-                                    ))
-                                })?;
-                                for line in content.lines() {
-                                    let parsed = match extension {
-                                        Some("sh") => parse_legacy_posix_env_line(line),
-                                        Some("ps1") => parse_legacy_powershell_env_line(line),
-                                        _ => None,
-                                    };
-                                    let Some((key, value, is_path)) = parsed else {
-                                        continue;
-                                    };
-                                    if value.chars().any(char::is_control) {
-                                        continue;
-                                    }
-                                    if is_path {
-                                        entries.insert(0, PathBuf::from(value));
-                                    } else if validate_env_key(&key).is_ok()
-                                        && !key.chars().any(char::is_control)
-                                    {
-                                        vars.insert(key, value);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            } else {
+                None
+            };
+            let resolved = resolve_scope_env(
+                scope,
+                store.as_ref().map(|s| s as &dyn InstallJournal),
+                target.os,
+                &bases,
+                cli.root.as_deref(),
+                project_root.as_deref(),
+            )?;
             if cli.json {
                 println!(
                     "{}",
-                    serde_json::json!({"scope":scope.display_label(),"bin_dir":bin,"shims_dir":shims,"path_entries":entries,"env":vars})
+                    serde_json::json!({
+                        "scope": scope.display_label(),
+                        "bin_dir": bin,
+                        "shims_dir": shims,
+                        "path_entries": resolved.path_entries,
+                        "env": resolved.env,
+                        "env_ops": resolved.env_ops,
+                    })
                 );
             } else {
                 let shell = shell.unwrap_or(if target.os == TargetOs::Windows {
@@ -2462,7 +2368,12 @@ fn run_inner(
                 } else {
                     ShellArg::Bash
                 });
-                for entry in entries.iter().rev() {
+                let sep = if target.os == TargetOs::Windows {
+                    ";"
+                } else {
+                    ":"
+                };
+                for entry in resolved.path_entries.iter().rev() {
                     let raw = entry.to_string_lossy();
                     let quoted = quote_shell(shell, &raw);
                     match shell {
@@ -2470,17 +2381,89 @@ fn run_inner(
                             println!("export PATH={quoted}:\"$PATH\"")
                         }
                         ShellArg::Fish => println!("fish_add_path --prepend {quoted}"),
-                        ShellArg::Powershell => println!("$env:PATH = {quoted} + ';' + $env:PATH"),
+                        ShellArg::Powershell => println!(
+                            "$env:PATH = if ([string]::IsNullOrEmpty($env:PATH)) {{ {quoted} }} else {{ {quoted} + '{sep}' + $env:PATH }}"
+                        ),
                         ShellArg::Nushell => println!("$env.PATH = ($env.PATH | prepend {quoted})"),
                     }
                 }
-                for (key, value) in vars {
-                    let quoted = quote_shell(shell, &value);
-                    match shell {
-                        ShellArg::Bash | ShellArg::Zsh => println!("export {key}={quoted}"),
-                        ShellArg::Fish => println!("set -gx {key} {quoted}"),
-                        ShellArg::Powershell => println!("$env:{key} = {quoted}"),
-                        ShellArg::Nushell => println!("$env.{key} = {quoted}"),
+                for op in &resolved.env_ops {
+                    if matches!(op.op, EnvVarOp::PrependPath | EnvVarOp::AppendPath)
+                        && op.value.trim().is_empty()
+                    {
+                        continue;
+                    }
+                    let key = &op.key;
+                    let quoted = quote_shell(shell, &op.value);
+                    match op.op {
+                        EnvVarOp::Set => match shell {
+                            ShellArg::Bash | ShellArg::Zsh => println!("export {key}={quoted}"),
+                            ShellArg::Fish => println!("set -gx {key} {quoted}"),
+                            ShellArg::Powershell => println!("$env:{key} = {quoted}"),
+                            ShellArg::Nushell => println!("$env.{key} = {quoted}"),
+                        },
+                        EnvVarOp::Default => match shell {
+                            ShellArg::Bash | ShellArg::Zsh => {
+                                println!(
+                                    "if [ -z \"${{{key}:-}}\" ]; then export {key}={quoted}; fi"
+                                )
+                            }
+                            ShellArg::Fish => {
+                                println!(
+                                    "if not set -q {key}; or test -z \"${key}\"; set -gx {key} {quoted}; end"
+                                )
+                            }
+                            ShellArg::Powershell => {
+                                println!(
+                                    "if ([string]::IsNullOrEmpty($env:{key})) {{ $env:{key} = {quoted} }}"
+                                )
+                            }
+                            ShellArg::Nushell => {
+                                println!(
+                                    "if ($env.{key}? | default '' | is-empty) {{ $env.{key} = {quoted} }}"
+                                )
+                            }
+                        },
+                        EnvVarOp::PrependPath => match shell {
+                            ShellArg::Bash | ShellArg::Zsh => {
+                                println!("export {key}={quoted}\"${{{key}:+{sep}${{{key}}}}}\"")
+                            }
+                            ShellArg::Fish => {
+                                println!(
+                                    "if set -q {key}; and test -n \"${key}\"; set -gx {key} {quoted}'{sep}'\"${key}\"; else; set -gx {key} {quoted}; end"
+                                )
+                            }
+                            ShellArg::Powershell => {
+                                println!(
+                                    "$env:{key} = if ([string]::IsNullOrEmpty($env:{key})) {{ {quoted} }} else {{ {quoted} + '{sep}' + $env:{key} }}"
+                                )
+                            }
+                            ShellArg::Nushell => {
+                                println!(
+                                    "if ($env.{key}? | default '' | is-empty) {{ $env.{key} = {quoted} }} else {{ $env.{key} = ({quoted} + '{sep}' + $env.{key}) }}"
+                                )
+                            }
+                        },
+                        EnvVarOp::AppendPath => match shell {
+                            ShellArg::Bash | ShellArg::Zsh => {
+                                println!("export {key}=\"${{{key}:+${{{key}}}{sep}}}\"{quoted}")
+                            }
+                            ShellArg::Fish => {
+                                println!(
+                                    "if set -q {key}; and test -n \"${key}\"; set -gx {key} \"${key}\"'{sep}'{quoted}; else; set -gx {key} {quoted}; end"
+                                )
+                            }
+                            ShellArg::Powershell => {
+                                println!(
+                                    "$env:{key} = if ([string]::IsNullOrEmpty($env:{key})) {{ {quoted} }} else {{ $env:{key} + '{sep}' + {quoted} }}"
+                                )
+                            }
+                            ShellArg::Nushell => {
+                                println!(
+                                    "if ($env.{key}? | default '' | is-empty) {{ $env.{key} = {quoted} }} else {{ $env.{key} = ($env.{key} + '{sep}' + {quoted}) }}"
+                                )
+                            }
+                        },
                     }
                 }
             }
@@ -2689,79 +2672,22 @@ fn run_inner(
     }
 }
 
-fn parse_legacy_posix_env_line(line: &str) -> Option<(String, String, bool)> {
-    if let Some(value) = line
-        .strip_prefix("export PATH=")
-        .and_then(|value| value.strip_suffix(":\"$PATH\""))
-        .and_then(parse_posix_single_quoted)
-    {
-        return Some((String::new(), value, true));
-    }
-    let assignment = line.strip_prefix("export ")?;
-    let (key, value) = assignment.split_once('=')?;
-    let value = parse_posix_single_quoted(value)?;
-    Some((key.to_owned(), value, false))
-}
-
-fn parse_posix_single_quoted(raw: &str) -> Option<String> {
-    let mut chars = raw.strip_prefix('\'')?.chars().peekable();
-    let mut value = String::new();
-    while let Some(ch) = chars.next() {
-        if ch == '\'' {
-            if chars.next_if_eq(&'\\').is_some() {
-                if chars.next()? != '\'' || chars.next()? != '\'' {
-                    return None;
-                }
-                value.push('\'');
-            } else {
-                return chars.next().is_none().then_some(value);
-            }
-        } else {
-            value.push(ch);
-        }
-    }
-    None
-}
-
-fn parse_legacy_powershell_env_line(line: &str) -> Option<(String, String, bool)> {
-    if let Some(value) = line
-        .strip_prefix("$env:PATH = '")
-        .and_then(|value| value.strip_suffix(";' + $env:PATH"))
-    {
-        return Some((String::new(), parse_powershell_single_quoted(value)?, true));
-    }
-    let assignment = line.strip_prefix("$env:")?;
-    let (key, value) = assignment.split_once(" = '")?;
-    let value = value.strip_suffix('\'')?;
-    Some((
-        key.to_owned(),
-        parse_powershell_single_quoted(value)?,
-        false,
-    ))
-}
-
-fn parse_powershell_single_quoted(raw: &str) -> Option<String> {
-    let mut chars = raw.chars().peekable();
-    let mut value = String::new();
-    while let Some(ch) = chars.next() {
-        if ch == '\'' {
-            if chars.next_if_eq(&'\'').is_some() {
-                value.push('\'');
-            } else {
-                return None;
-            }
-        } else {
-            value.push(ch);
-        }
-    }
-    Some(value)
-}
-
 fn quote_shell(shell: ShellArg, value: &str) -> String {
     match shell {
         ShellArg::Bash | ShellArg::Zsh => format!("'{}'", value.replace('\'', "'\\''")),
         ShellArg::Fish => format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'")),
-        ShellArg::Powershell => format!("'{}'", value.replace('\'', "''")),
+        ShellArg::Powershell => {
+            let mut escaped = String::with_capacity(value.len() + 2);
+            escaped.push('\'');
+            for ch in value.chars() {
+                if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+                    escaped.push(ch);
+                }
+                escaped.push(ch);
+            }
+            escaped.push('\'');
+            escaped
+        }
         ShellArg::Nushell => {
             serde_json::to_string(value).expect("string serialization cannot fail")
         }

@@ -86,7 +86,7 @@ Project packages use the shared store. The data root is `$VAEL_DATA_HOME`, then 
 
 Versioned packages live at `installs/vpkg/<id>/<version>/`. Project state lives at `projects/<key>/state.sqlite`. Project scope does not write project-local binaries or modify `~/.local/bin`. User binaries and active user-version shims go in `~/.local/bin` on Linux and macOS, or `%LOCALAPPDATA%\Vaelget\bin` on Windows.
 
-`vget --project <dir> env` returns validated active package `bin` directories. It returns an empty list when no package is installed. Use the output to add those directories to `PATH`:
+`vget --project <dir> env` outputs validated active package `PATH` entries and managed package environment variables (`set`, `default`, `prepend_path`, and `append_path`) for `bash`, `zsh`, `fish`, `powershell`, and `nushell`. With `--json`, it returns `path_entries`, `env`, and `env_ops` entries carrying `key`, `op`, `value`, and `source_package`. `vget --project <dir> exec` also applies the resolved managed environment variables and `PATH` entries to the child process:
 
 ```sh
 eval "$(vget --project . env)"
@@ -94,7 +94,7 @@ vget --project . exec ripgrep --version
 vget --project . env --json
 ```
 
-Vaelhearth and other Rust embedders can call `vaelget_installer::resolve_project_env_paths` to obtain the same validated paths.
+Vaelhearth and other Rust embedders can call `vaelget_installer::resolve_project_env`, `vaelget_installer::resolve_project_env_with_env`, or `vaelget_installer::resolve_scope_env` along with `ResolvedEnv::apply_to_env` to compute a diff-only shell delta on `cd` and restore prior values when exiting the directory.
 
 ## Apply and inspect a profile
 

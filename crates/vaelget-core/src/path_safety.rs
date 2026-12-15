@@ -18,7 +18,24 @@ const DANGEROUS_FILE_EXTENSIONS: &[&str] = &[
     ".sct",
 ];
 
-const BLOCKED_ENV_KEYS: &[&str] = &["PATH", "IFS", "BASH_ENV", "ENV", "COMSPEC", "PATHEXT"];
+const BLOCKED_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "IFS",
+    "BASH_ENV",
+    "ENV",
+    "COMSPEC",
+    "PATHEXT",
+    "PROMPT_COMMAND",
+    "ZDOTDIR",
+    "SHELLOPTS",
+    "PS4",
+    "NODE_OPTIONS",
+    "PYTHONSTARTUP",
+    "PERL5OPT",
+    "RUBYOPT",
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+];
 
 const RESERVED_SYSTEM_BINARIES: &[&str] = &[
     "sudo",

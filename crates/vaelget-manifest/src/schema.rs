@@ -6,9 +6,9 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use vaelget_core::checksum::normalize_hex_64;
 use vaelget_core::{
-    CoreError, InstallScope, Outcome, PackageId, ProviderId, SafeRoot, TargetArch, TargetOs,
-    validate_filename, validate_process_name, validate_registry_subkey, validate_relative_path,
-    validate_safe_label,
+    CoreError, EnvPathRoot, EnvVarOp, InstallScope, Outcome, PackageId, ProviderId, SafeRoot,
+    TargetArch, TargetOs, validate_filename, validate_process_name, validate_registry_subkey,
+    validate_relative_path, validate_safe_label,
 };
 
 use crate::action::{
@@ -820,16 +820,37 @@ pub struct ManPageSpec {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnvVarSpec {
-    /// Validated environment variable name.
+    /// Validated environment variable name (`validate_env_key`).
     pub key: String,
-    /// Value (supports safe `{{key}}` template expansion).
-    pub value: String,
+    /// Literal or template value (supports compile-time `{{package_id}}`, `{{version}}`,
+    /// `{{os}}`, `{{arch}}`, `{{scope}}`, install-time `{{install_dir}}`, `{{bin_dir}}`,
+    /// `{{app_dir}}`, `{{data_dir}}`, `{{config_dir}}`, `{{cache_dir}}`, and
+    /// activation-time `{{project_dir}}`). Mutually exclusive with `root`/`path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Base path root (`app`, `bin`, `data`, `config`, `cache`, `system`/`/`, or `${ENV_VAR}`).
+    /// When omitted while `path` is set, defaults to OS primary root (`/` or `%SystemDrive%\`).
+    /// Mutually exclusive with `value`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<EnvPathRoot>,
+    /// Optional relative path joined onto `root` (or OS primary root when `root` is omitted).
+    /// Mutually exclusive with `value`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// How to apply this entry to the shell environment (`set`, `default`, `prepend_path`,
+    /// `append_path`). Defaults to `set`.
+    #[serde(default, skip_serializing_if = "is_default_env_op")]
+    pub op: EnvVarOp,
     /// Optional OS filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<Vec<TargetOs>>,
     /// Optional architecture filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arch: Option<Vec<TargetArch>>,
+}
+
+const fn is_default_env_op(op: &EnvVarOp) -> bool {
+    matches!(op, EnvVarOp::Set)
 }
 
 /// Declarative managed PATH entry item (`demands.env = true`).

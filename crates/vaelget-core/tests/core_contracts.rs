@@ -4,9 +4,10 @@ use std::io::Write;
 use std::str::FromStr;
 use tempfile::NamedTempFile;
 use vaelget_core::{
-    Checksum, InstallScope, PackageId, PackageTarget, ProviderId, Sha256Hasher, SourceRef,
-    TargetArch, TargetOs, TargetTriple, is_dangerous_file_extension, is_reserved_system_binary,
-    sha256_hex, validate_env_key, validate_exec_ref, validate_extension, validate_filename,
+    Checksum, EnvPathRoot, EnvVarOp, InstallScope, PackageId, PackageTarget, ProviderId, SafeRoot,
+    Sha256Hasher, SourceRef, TargetArch, TargetOs, TargetTriple, is_dangerous_file_extension,
+    is_reserved_system_binary, is_safe_env_root, sha256_hex, validate_env_key,
+    validate_env_root_var_name, validate_exec_ref, validate_extension, validate_filename,
     validate_mime_type, validate_registry_subkey, validate_relative_path, validate_safe_label,
     validate_service_name,
 };
@@ -73,8 +74,31 @@ fn validates_exec_refs_services_env_and_registry_subkeys() {
     assert!(validate_service_name("-bad").is_err());
 
     assert!(validate_env_key("VAELGET_PORT").is_ok());
-    assert!(validate_env_key("LD_PRELOAD").is_err());
-    assert!(validate_env_key("PATH").is_err());
+    for blocked in [
+        "PATH",
+        "IFS",
+        "BASH_ENV",
+        "ENV",
+        "COMSPEC",
+        "PATHEXT",
+        "PROMPT_COMMAND",
+        "ZDOTDIR",
+        "SHELLOPTS",
+        "PS4",
+        "NODE_OPTIONS",
+        "PYTHONSTARTUP",
+        "PERL5OPT",
+        "RUBYOPT",
+        "GIT_SSH_COMMAND",
+        "GIT_EXEC_PATH",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+    ] {
+        assert!(
+            validate_env_key(blocked).is_err(),
+            "{blocked} must be blocked"
+        );
+    }
 
     assert!(validate_registry_subkey(r"Software\NeoTales\Hello").is_ok());
     assert!(validate_registry_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run").is_err());
@@ -187,4 +211,112 @@ fn signing_round_trip_and_tamper_rejection() {
     );
     std::fs::write(&path, b"tampered").unwrap();
     assert!(public.verify_file(&path, &env).is_err());
+}
+
+#[test]
+fn env_var_op_and_path_root_contracts() {
+    assert_eq!(EnvVarOp::default(), EnvVarOp::Set);
+    for (op, expected_json) in [
+        (EnvVarOp::Set, "\"set\""),
+        (EnvVarOp::Default, "\"default\""),
+        (EnvVarOp::PrependPath, "\"prepend_path\""),
+        (EnvVarOp::AppendPath, "\"append_path\""),
+    ] {
+        let json = serde_json::to_string(&op).unwrap();
+        assert_eq!(json, expected_json);
+        assert_eq!(serde_json::from_str::<EnvVarOp>(&json).unwrap(), op);
+    }
+
+    assert!(is_safe_env_root(SafeRoot::App));
+    assert!(is_safe_env_root(SafeRoot::Bin));
+    assert!(is_safe_env_root(SafeRoot::Data));
+    assert!(is_safe_env_root(SafeRoot::Config));
+    assert!(is_safe_env_root(SafeRoot::Cache));
+    assert!(!is_safe_env_root(SafeRoot::Env));
+    assert!(!is_safe_env_root(SafeRoot::Services));
+    assert!(!is_safe_env_root(SafeRoot::Desktop));
+
+    for (raw, expected, serialized) in [
+        ("app", EnvPathRoot::Safe(SafeRoot::App), "app"),
+        ("bin", EnvPathRoot::Safe(SafeRoot::Bin), "bin"),
+        ("data", EnvPathRoot::Safe(SafeRoot::Data), "data"),
+        ("config", EnvPathRoot::Safe(SafeRoot::Config), "config"),
+        ("cache", EnvPathRoot::Safe(SafeRoot::Cache), "cache"),
+        ("system", EnvPathRoot::SystemRoot, "system"),
+        ("/", EnvPathRoot::SystemRoot, "system"),
+        (
+            "${Program Files}",
+            EnvPathRoot::EnvVar("Program Files".into()),
+            "${Program Files}",
+        ),
+        (
+            "${ProgramFiles(x86)}",
+            EnvPathRoot::EnvVar("ProgramFiles(x86)".into()),
+            "${ProgramFiles(x86)}",
+        ),
+        ("${HOME}", EnvPathRoot::EnvVar("HOME".into()), "${HOME}"),
+    ] {
+        let parsed = EnvPathRoot::parse(raw).unwrap();
+        assert_eq!(parsed, expected, "raw={raw}");
+        assert_eq!(parsed.to_string(), serialized);
+        let json = serde_json::to_string(&parsed).unwrap();
+        assert_eq!(json, format!("\"{serialized}\""));
+        assert_eq!(serde_json::from_str::<EnvPathRoot>(&json).unwrap(), parsed);
+    }
+
+    assert_eq!(
+        validate_env_root_var_name("Program Files").unwrap(),
+        "Program Files"
+    );
+    assert_eq!(
+        validate_env_root_var_name("ProgramFiles(x86)").unwrap(),
+        "ProgramFiles(x86)"
+    );
+    for invalid in [
+        "",
+        " ",
+        " leading",
+        "trailing ",
+        "a/b",
+        "a\\b",
+        "a=b",
+        "a;b",
+        "a$b",
+        "a{b}",
+        "a'b",
+        "a\"b",
+        "a`b",
+        "a\nb",
+        "a\0b",
+    ] {
+        assert!(
+            validate_env_root_var_name(invalid).is_err(),
+            "var name {invalid:?} must be rejected"
+        );
+    }
+    assert!(validate_env_root_var_name(&"A".repeat(129)).is_err());
+
+    for invalid_root in [
+        "",
+        "env",
+        "services",
+        "desktop",
+        "tmp",
+        "${",
+        "${}",
+        "${ }",
+        "${ leading}",
+        "${a/b}",
+        "${a;b}",
+        "${a\\b}",
+        "${a=b}",
+        "${a$b}",
+        "HOME",
+        "/usr/local",
+    ] {
+        assert!(
+            EnvPathRoot::parse(invalid_root).is_err(),
+            "root {invalid_root:?} must be rejected"
+        );
+    }
 }

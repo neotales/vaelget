@@ -847,3 +847,97 @@ export const packages = definePackages({ ripgrep: "1.0.0", jq: "1.7.0" });
     .unwrap();
     assert_eq!(profile.packages.len(), 2);
 }
+
+#[test]
+fn define_config_emits_managed_env_entries_with_roots_paths_and_ops() {
+    use vaelget_core::SafeRoot;
+    use vaelget_manifest::{EnvPathRoot, EnvVarOp};
+
+    let src = br#"
+import { defineConfig } from "vaelget:config";
+
+export default defineConfig({
+  package: {
+    id: "env-script-pkg",
+    version: "1.0.0",
+  },
+  demands: {
+    env: true,
+  },
+  install: {
+    env: [
+      {
+        key: "PKG_CONFIG_PATH",
+        root: "app",
+        path: "lib/pkgconfig",
+        op: "prepend_path",
+      },
+      {
+        key: "JAVA_HOME",
+        root: "${Program Files}",
+        path: "Java/jdk-21",
+        op: "default",
+      },
+      {
+        key: "CUDA_HOME",
+        path: "opt/cuda",
+        op: "append_path",
+      },
+      {
+        key: "APP_MODE",
+        value: "managed",
+      },
+    ],
+  },
+});
+"#;
+
+    let eval = eval_config_source(
+        "vpkg.ts",
+        src,
+        &BTreeMap::new(),
+        &ConfigEvalContext::default(),
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+
+    assert!(eval.manifest.demands.env);
+    assert_eq!(eval.manifest.install.env.len(), 4);
+
+    assert_eq!(eval.manifest.install.env[0].key, "PKG_CONFIG_PATH");
+    assert_eq!(
+        eval.manifest.install.env[0].root,
+        Some(EnvPathRoot::Safe(SafeRoot::App))
+    );
+    assert_eq!(
+        eval.manifest.install.env[0].path.as_deref(),
+        Some("lib/pkgconfig")
+    );
+    assert_eq!(eval.manifest.install.env[0].op, EnvVarOp::PrependPath);
+
+    assert_eq!(eval.manifest.install.env[1].key, "JAVA_HOME");
+    assert_eq!(
+        eval.manifest.install.env[1].root,
+        Some(EnvPathRoot::EnvVar("Program Files".into()))
+    );
+    assert_eq!(
+        eval.manifest.install.env[1].path.as_deref(),
+        Some("Java/jdk-21")
+    );
+    assert_eq!(eval.manifest.install.env[1].op, EnvVarOp::Default);
+
+    assert_eq!(eval.manifest.install.env[2].key, "CUDA_HOME");
+    assert_eq!(eval.manifest.install.env[2].root, None);
+    assert_eq!(
+        eval.manifest.install.env[2].path.as_deref(),
+        Some("opt/cuda")
+    );
+    assert_eq!(eval.manifest.install.env[2].op, EnvVarOp::AppendPath);
+
+    assert_eq!(eval.manifest.install.env[3].key, "APP_MODE");
+    assert_eq!(
+        eval.manifest.install.env[3].value.as_deref(),
+        Some("managed")
+    );
+    assert_eq!(eval.manifest.install.env[3].op, EnvVarOp::Set);
+}
