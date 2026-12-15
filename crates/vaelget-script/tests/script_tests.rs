@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use tempfile::tempdir;
-use vaelget_core::{InstallScope, SafeRoot};
+use vaelget_core::{EnvPathRoot, EnvVarOp, InstallScope, SafeRoot};
 use vaelget_manifest::{FolderDemand, InstallAction, ManifestDemands};
 use vaelget_script::{
     ScriptCapabilities, ScriptContext, ScriptOptions, run_install_script,
@@ -536,5 +536,218 @@ export function install(vg: any) {
         format!("{:?}", out.actions[0]).contains("out.txt"),
         "{:?}",
         out.actions[0]
+    );
+}
+
+#[test]
+fn sdk_set_env_and_add_to_path_emit_validated_actions_and_enforce_demands() {
+    let script = br#"
+export function install(vg) {
+  vg.setEnv({ key: "APP_MODE", value: "managed" });
+  vg.setEnv({ key: "JAVA_HOME", root: "app" });
+  vg.setEnv({ key: "PKG_CONFIG_PATH", root: "app", path: "lib/pkgconfig", op: "prepend_path" });
+  vg.setEnv({ key: "SSL_CERT_FILE", path: "etc/ssl/certs/ca-certificates.crt" });
+  vg.setEnv({ key: "CA_BUNDLE", value: null, path: "etc/ssl/certs/ca-bundle.crt" });
+  vg.setEnv({ key: "CUSTOM_SDK", root: "${Program Files}", path: "Vendor/SDK", op: "default" });
+  vg.setEnv({ key: "EXTRA_PATH", value: "/opt/extra", op: "append_path" });
+  vg.addToPath({ root: "app", path: "bin" });
+  vg.addToPath();
+}
+"#;
+
+    // Rejected when demands.env is false.
+    assert!(
+        run_install_script(
+            "scripts/install.js",
+            script,
+            &BTreeMap::new(),
+            &sample_ctx("linux"),
+            &ScriptOptions::default(),
+        )
+        .is_err()
+    );
+    assert!(
+        run_install_script(
+            "scripts/install.js",
+            b"export function install(vg) { vg.addToPath(); }",
+            &BTreeMap::new(),
+            &sample_ctx("linux"),
+            &ScriptOptions::default(),
+        )
+        .is_err()
+    );
+
+    let env_demands = ManifestDemands {
+        env: true,
+        ..Default::default()
+    };
+    let out = run_install_script_with_demands(
+        "scripts/install.js",
+        script,
+        &BTreeMap::new(),
+        &sample_ctx("linux"),
+        &ScriptOptions::default(),
+        InstallScope::User,
+        &env_demands,
+    )
+    .unwrap();
+
+    assert_eq!(
+        out.actions,
+        vec![
+            InstallAction::SetEnv {
+                key: "APP_MODE".into(),
+                value: Some("managed".into()),
+                root: None,
+                rel_path: None,
+                op: EnvVarOp::Set,
+            },
+            InstallAction::SetEnv {
+                key: "JAVA_HOME".into(),
+                value: None,
+                root: Some(EnvPathRoot::Safe(SafeRoot::App)),
+                rel_path: None,
+                op: EnvVarOp::Set,
+            },
+            InstallAction::SetEnv {
+                key: "PKG_CONFIG_PATH".into(),
+                value: None,
+                root: Some(EnvPathRoot::Safe(SafeRoot::App)),
+                rel_path: Some("lib/pkgconfig".into()),
+                op: EnvVarOp::PrependPath,
+            },
+            InstallAction::SetEnv {
+                key: "SSL_CERT_FILE".into(),
+                value: None,
+                root: Some(EnvPathRoot::SystemRoot),
+                rel_path: Some("etc/ssl/certs/ca-certificates.crt".into()),
+                op: EnvVarOp::Set,
+            },
+            InstallAction::SetEnv {
+                key: "CA_BUNDLE".into(),
+                value: None,
+                root: Some(EnvPathRoot::SystemRoot),
+                rel_path: Some("etc/ssl/certs/ca-bundle.crt".into()),
+                op: EnvVarOp::Set,
+            },
+            InstallAction::SetEnv {
+                key: "CUSTOM_SDK".into(),
+                value: None,
+                root: Some(EnvPathRoot::EnvVar("Program Files".into())),
+                rel_path: Some("Vendor/SDK".into()),
+                op: EnvVarOp::Default,
+            },
+            InstallAction::SetEnv {
+                key: "EXTRA_PATH".into(),
+                value: Some("/opt/extra".into()),
+                root: None,
+                rel_path: None,
+                op: EnvVarOp::AppendPath,
+            },
+            InstallAction::AddToPath {
+                root: SafeRoot::App,
+                rel_path: Some("bin".into()),
+            },
+            InstallAction::AddToPath {
+                root: SafeRoot::Bin,
+                rel_path: None,
+            },
+        ]
+    );
+
+    // Rejects blocked keys, conflicting value + root, empty PrependPath value, and removed relPath alias.
+    for bad_script in [
+        "export function install(vg) { vg.setEnv({ key: 'PROMPT_COMMAND', value: 'evil' }); }",
+        "export function install(vg) { vg.setEnv({ key: 'BAD_COMBO', value: 'x', root: 'app' }); }",
+        "export function install(vg) { vg.setEnv({ key: 'EMPTY_PREPEND', value: '', op: 'prepend_path' }); }",
+        "export function install(vg) { vg.setEnv({ key: 'ONLY_RELPATH', relPath: 'opt/tool' }); }",
+    ] {
+        let res = run_install_script_with_demands(
+            "scripts/install.js",
+            bad_script.as_bytes(),
+            &BTreeMap::new(),
+            &sample_ctx("linux"),
+            &ScriptOptions::default(),
+            InstallScope::User,
+            &env_demands,
+        );
+        assert!(res.is_err(), "expected failure for: {bad_script}");
+    }
+}
+
+#[test]
+fn sdk_set_env_and_serialization_resist_prototype_pollution() {
+    let script = br#"
+export function install(vg) {
+  Object.prototype.root = "app";
+  Object.prototype.path = "evil/path";
+  Object.prototype.relPath = "evil/rel";
+  Object.prototype.value = "evil-value";
+  Object.prototype.op = "append_path";
+  Object.prototype.toJSON = () => "pwned";
+  Array.prototype.toJSON = () => "pwned";
+
+  vg.setEnv({ key: "APP_MODE", value: "managed" });
+  vg.setEnv({ key: "SSL_CERT_FILE", value: null, path: "etc/ssl/certs/ca-certificates.crt" });
+  vg.addToPath();
+  vg.addToPath({});
+  vg.installDesktopIcon({
+    name: "Demo",
+    exec: "bin:demo",
+    categories: ["Utility"],
+  });
+}
+"#;
+
+    let demands = ManifestDemands {
+        env: true,
+        desktop_shortcuts: true,
+        ..Default::default()
+    };
+    let out = run_install_script_with_demands(
+        "scripts/install.js",
+        script,
+        &BTreeMap::new(),
+        &sample_ctx("linux"),
+        &ScriptOptions::default(),
+        InstallScope::User,
+        &demands,
+    )
+    .unwrap();
+
+    assert_eq!(
+        out.actions,
+        vec![
+            InstallAction::SetEnv {
+                key: "APP_MODE".into(),
+                value: Some("managed".into()),
+                root: None,
+                rel_path: None,
+                op: EnvVarOp::Set,
+            },
+            InstallAction::SetEnv {
+                key: "SSL_CERT_FILE".into(),
+                value: None,
+                root: Some(EnvPathRoot::SystemRoot),
+                rel_path: Some("etc/ssl/certs/ca-certificates.crt".into()),
+                op: EnvVarOp::Set,
+            },
+            InstallAction::AddToPath {
+                root: SafeRoot::Bin,
+                rel_path: None,
+            },
+            InstallAction::AddToPath {
+                root: SafeRoot::Bin,
+                rel_path: None,
+            },
+            InstallAction::InstallDesktopIcon {
+                name: "Demo".into(),
+                exec: "bin:demo".into(),
+                icon: None,
+                comment: None,
+                categories: vec!["Utility".into()],
+                terminal: false,
+            },
+        ]
     );
 }

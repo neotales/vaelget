@@ -1,0 +1,45 @@
+schema_version = 1
+
+[package]
+id = "runtime-env-vpkg"
+name = "Runtime Env Vpkg Example"
+version = "0.1.0"
+kind = "package"
+description = "Demonstrates side-by-side runtime environment variables, path roots, and operators"
+license = "MIT"
+tags = ["example", "env", "runtime"]
+
+[demands]
+env = true
+
+[[install.bins]]
+src = "bin/demo-runtime"
+name = "demo-runtime"
+
+[[install.add_to_path]]
+root = "app"
+path = "bin"
+
+[[install.env]]
+key = "JAVA_HOME"
+root = "app"
+
+[[install.env]]
+key = "PKG_CONFIG_PATH"
+root = "app"
+path = "lib/pkgconfig"
+op = "prepend_path"
+
+[[install.env]]
+key = "SSL_CERT_FILE"
+path = "etc/ssl/certs/ca-certificates.crt"
+
+[[install.env]]
+key = "CUSTOM_SDK"
+root = "${Program Files}"
+path = "Vendor/SDK"
+op = "default"
+
+[[install.env]]
+key = "RUNTIME_CACHE"
+value = "{{project_dir}}/.runtime-cache"

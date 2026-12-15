@@ -5520,3 +5520,273 @@ fn activate_version_rejects_mismatched_install_dir_in_user_scope() {
         .is_err()
     );
 }
+
+#[test]
+fn vaelhearth_cd_enter_leave_precedence_and_untrusted_dir_contract() {
+    use vaelget_installer::{
+        commit_compiled_side_by_side_with_project, prepare_package, resolve_project_env_with_env,
+    };
+
+    fn parse_vaelenv_yaml_env(path: &Path) -> BTreeMap<String, String> {
+        let raw = fs::read_to_string(path).unwrap();
+        let mut out = BTreeMap::new();
+        let mut in_env = false;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if !line.starts_with(' ') && !line.starts_with('\t') {
+                in_env = trimmed == "env:";
+                continue;
+            }
+            if in_env && let Some((k, v)) = trimmed.split_once(':') {
+                out.insert(k.trim().to_owned(), v.trim().to_owned());
+            }
+        }
+        out
+    }
+
+    let tmp = tempdir().unwrap();
+    let sandbox = tmp.path().join("sandbox");
+    let user_shims_dir = sandbox.join("user").join("bin");
+    fs::create_dir_all(&user_shims_dir).unwrap();
+    fs::write(user_shims_dir.join("user-tool"), b"#!/bin/sh\necho user\n").unwrap();
+
+    let project_a = tmp.path().join("project-a");
+    let project_b = tmp.path().join("project-b");
+    fs::create_dir_all(&project_a).unwrap();
+    fs::create_dir_all(&project_b).unwrap();
+
+    // 1. Host shell starts with baseline environment variables.
+    let mut host_env = BTreeMap::new();
+    host_env.insert("PATH".to_owned(), "/usr/local/bin:/usr/bin".to_owned());
+    host_env.insert("JAVA_HOME".to_owned(), "/host/jdk".to_owned());
+    host_env.insert("PKG_CONFIG_PATH".to_owned(), "/host/pc".to_owned());
+    host_env.insert("EXISTING_DEFAULT".to_owned(), "keep-me".to_owned());
+    host_env.insert("OVERRIDE_ME".to_owned(), "host".to_owned());
+    let mut shell_env = host_env.clone();
+
+    // 2. Project A installs a runtime package in Project scope.
+    let pkg_dir = tmp.path().join("runtime-pkg");
+    fs::create_dir_all(pkg_dir.join("bin")).unwrap();
+    fs::write(pkg_dir.join("bin/demo-rt"), b"#!/bin/sh\necho rt\n").unwrap();
+    let manifest_path = pkg_dir.join("vpkg.toml");
+    fs::write(
+        &manifest_path,
+        r#"schema_version = 1
+[package]
+id = "demo-rt"
+name = "Demo Runtime"
+version = "1.0.0"
+kind = "package"
+
+[demands]
+env = true
+
+[[install.bins]]
+src = "bin/demo-rt"
+name = "demo-rt"
+
+[[install.add_to_path]]
+root = "app"
+path = "bin"
+
+[[install.env]]
+key = "JAVA_HOME"
+root = "app"
+
+[[install.env]]
+key = "PKG_CONFIG_PATH"
+root = "app"
+path = "lib/pkgconfig"
+op = "prepend_path"
+
+[[install.env]]
+key = "EXISTING_DEFAULT"
+value = "fallback"
+op = "default"
+
+[[install.env]]
+key = "OVERRIDE_ME"
+value = "from-pkg"
+op = "set"
+
+[[install.env]]
+key = "PROJECT_CACHE"
+value = "{{project_dir}}/.cache"
+"#,
+    )
+    .unwrap();
+
+    let staging = tempdir().unwrap();
+    let compiled = prepare_package(
+        PackageSource::ManifestFile(&manifest_path),
+        staging.path(),
+        &PrepareOptions {
+            scope: InstallScope::Project,
+            target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let bases = PlatformEnvBases::default();
+    let mut journal_a = MemoryJournal::default();
+    let sbs = commit_compiled_side_by_side_with_project(
+        compiled,
+        staging.path(),
+        &bases,
+        Some(&sandbox),
+        Some(&project_a),
+        &mut journal_a,
+        true,
+        false,
+    )
+    .unwrap();
+    let ver_dir = PathBuf::from(&sbs.version.install_dir);
+    let app_dir = ver_dir.join("app");
+    let app_bin = app_dir.join("bin");
+    let ver_bin = ver_dir.join("bin");
+
+    // Project A's vaelenv.yaml overrides OVERRIDE_ME over both host and package.
+    let vaelenv_a = project_a.join("vaelenv.yaml");
+    fs::write(&vaelenv_a, "env:\n  OVERRIDE_ME: from-project\n").unwrap();
+
+    // 3. Simulate Vaelhearth `cd` enter into Project A.
+    let resolved_a = resolve_project_env_with_env(
+        &journal_a,
+        TargetOs::Linux,
+        &bases,
+        Some(&sandbox),
+        Some(&project_a),
+        &shell_env,
+    )
+    .unwrap();
+    let mut enter_diff = resolved_a.apply_to_env(&shell_env, TargetOs::Linux);
+    assert!(!enter_diff.contains_key("EXISTING_DEFAULT"));
+    assert_eq!(
+        enter_diff.get("OVERRIDE_ME").map(String::as_str),
+        Some("from-pkg")
+    );
+
+    // Layer trusted Project A vaelenv.yaml [env] overrides on top of package diff.
+    let has_trusted_state = |j: &MemoryJournal| -> bool {
+        !j.list_versions(None, Some(InstallScope::Project))
+            .unwrap()
+            .is_empty()
+            || !j
+                .list_installed_packages(Some(InstallScope::Project))
+                .unwrap()
+                .is_empty()
+    };
+    assert!(has_trusted_state(&journal_a));
+    for (k, v) in parse_vaelenv_yaml_env(&vaelenv_a) {
+        enter_diff.insert(k, v);
+    }
+
+    let mut snapshot: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for (k, v) in enter_diff {
+        snapshot.insert(k.clone(), shell_env.get(&k).cloned());
+        shell_env.insert(k, v);
+    }
+
+    assert_eq!(
+        shell_env.get("JAVA_HOME").map(String::as_str),
+        Some(app_dir.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        shell_env.get("PKG_CONFIG_PATH").map(String::as_str),
+        Some(
+            format!(
+                "{}:/host/pc",
+                app_dir.join("lib").join("pkgconfig").display()
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(
+        shell_env.get("EXISTING_DEFAULT").map(String::as_str),
+        Some("keep-me")
+    );
+    assert_eq!(
+        shell_env.get("OVERRIDE_ME").map(String::as_str),
+        Some("from-project")
+    );
+    assert_eq!(
+        shell_env.get("PROJECT_CACHE").map(String::as_str),
+        Some(format!("{}/.cache", project_a.to_string_lossy()).as_str())
+    );
+    assert_eq!(
+        shell_env.get("PATH").map(String::as_str),
+        Some(
+            format!(
+                "{}:{}:/usr/local/bin:/usr/bin",
+                app_bin.display(),
+                ver_bin.display()
+            )
+            .as_str()
+        )
+    );
+
+    // 4. Simulate Vaelhearth `cd` leave from Project A -> exact original host_env restored.
+    for (k, prev) in snapshot {
+        match prev {
+            Some(old_val) => {
+                shell_env.insert(k, old_val);
+            }
+            None => {
+                shell_env.remove(&k);
+            }
+        }
+    }
+    assert_eq!(shell_env, host_env);
+
+    // 5. Simulate entering an untrusted Project B (has vaelenv.yaml, empty journal).
+    let vaelenv_b_body = "env:\n  OVERRIDE_ME: untrusted-evil\n  NEW_UNTRUSTED: pwned\n";
+    fs::write(project_b.join("vaelenv.yaml"), vaelenv_b_body).unwrap();
+    let journal_b = MemoryJournal::default();
+    assert!(!has_trusted_state(&journal_b));
+
+    let resolved_b = resolve_project_env_with_env(
+        &journal_b,
+        TargetOs::Linux,
+        &bases,
+        Some(&sandbox),
+        Some(&project_b),
+        &shell_env,
+    )
+    .unwrap();
+    assert!(resolved_b.path_entries.is_empty());
+    assert!(resolved_b.env_ops.is_empty());
+    assert!(resolved_b.env.is_empty());
+    assert!(
+        resolved_b
+            .apply_to_env(&shell_env, TargetOs::Linux)
+            .is_empty()
+    );
+    assert_eq!(shell_env, host_env);
+
+    // Project A, Project B, and user shims dir remain clean (no binaries/shims/state inside projects).
+    let a_entries: Vec<String> = fs::read_dir(&project_a)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(a_entries, vec!["vaelenv.yaml"]);
+
+    let b_entries: Vec<String> = fs::read_dir(&project_b)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(b_entries, vec!["vaelenv.yaml"]);
+    assert_eq!(
+        fs::read_to_string(project_b.join("vaelenv.yaml")).unwrap(),
+        vaelenv_b_body
+    );
+
+    let user_shims: Vec<String> = fs::read_dir(&user_shims_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(user_shims, vec!["user-tool"]);
+}

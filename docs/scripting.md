@@ -65,6 +65,8 @@ Install scripts export `install(vg)` and return validated install actions throug
 | `vg.installScheduledTask(options)` | Install a scheduled task |
 | `vg.killProcess(options)` | Stop a process |
 | `vg.setRegistryValue(options)` | Set a Windows registry value |
+| `vg.setEnv(options)` | Set or update a managed environment variable (`demands.env = true`) |
+| `vg.addToPath(options?)` | Prepend a package directory to `PATH` (`demands.env = true`) |
 
 The installer checks every action against the manifest's `[demands]` and package scope before it writes to disk. A declared uninstall script is stored with the package bundle SHA-256. Vaelget checks that digest before running the script.
 

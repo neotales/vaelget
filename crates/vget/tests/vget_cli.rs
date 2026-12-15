@@ -4498,3 +4498,158 @@ op = "append_path"
     );
     assert!(stdout.contains("SDK_DIR="), "{stdout}");
 }
+
+#[test]
+fn validates_and_installs_runtime_env_vpkg_example_in_project_scope() {
+    let tmp = tempdir().unwrap();
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let manifest = repo_root.join("examples/runtime-env-vpkg/vpkg.toml");
+    let project = tmp.path().join("project");
+    let sandbox = tmp.path().join("sandbox");
+    fs::create_dir_all(&project).unwrap();
+
+    // 1. Validate the example manifest directly.
+    let val_out = Command::new(vget_bin())
+        .arg("validate")
+        .arg(&manifest)
+        .output()
+        .unwrap();
+    assert!(
+        val_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&val_out.stderr)
+    );
+
+    // 2. Install side-by-side in sandboxed --project scope (--no-activate), then activate via `use`.
+    scope_run(
+        &project,
+        &sandbox,
+        &[
+            "install",
+            "--side-by-side",
+            "--no-activate",
+            manifest.to_str().unwrap(),
+        ],
+    );
+    let pre_use_out = Command::new(vget_bin())
+        .arg("--project")
+        .arg(&project)
+        .arg("--root")
+        .arg(&sandbox)
+        .args(["env", "--json"])
+        .output()
+        .unwrap();
+    assert!(pre_use_out.status.success());
+    let pre_use_json: serde_json::Value = serde_json::from_slice(&pre_use_out.stdout).unwrap();
+    assert!(pre_use_json["env"].get("JAVA_HOME").is_none());
+
+    scope_run(&project, &sandbox, &["use", "runtime-env-vpkg@0.1.0"]);
+
+    let ver_dir = sandbox.join("vael/installs/vpkg/runtime-env-vpkg/0.1.0");
+    assert!(ver_dir.join("bin/demo-runtime").is_file());
+    assert!(!sandbox.join("vael/shims").exists());
+    let which_out = scope_run(&project, &sandbox, &["which", "demo-runtime"]);
+    assert!(
+        which_out
+            .replace('\\', "/")
+            .contains("vael/installs/vpkg/runtime-env-vpkg/0.1.0/bin/demo-runtime"),
+        "{which_out}"
+    );
+    #[cfg(unix)]
+    {
+        let exec_out = scope_run(&project, &sandbox, &["exec", "--", "demo-runtime"]);
+        assert_eq!(exec_out.trim(), "demo-runtime");
+    }
+
+    // 3. Resolve project env --json portably across Linux, macOS, and Windows.
+    let prog_files = if cfg!(windows) {
+        r"C:\Program Files"
+    } else {
+        "/opt/Program Files"
+    };
+    let env_out = Command::new(vget_bin())
+        .arg("--project")
+        .arg(&project)
+        .arg("--root")
+        .arg(&sandbox)
+        .args(["env", "--json"])
+        .env("Program Files", prog_files)
+        .output()
+        .unwrap();
+    assert!(
+        env_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&env_out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&env_out.stdout).unwrap();
+
+    let norm = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/");
+    let expected_app = norm(&ver_dir.join("app"));
+    let expected_app_bin = norm(&ver_dir.join("app/bin"));
+    let expected_ver_bin = norm(&ver_dir.join("bin"));
+    let expected_pkg_cfg = norm(&ver_dir.join("app/lib/pkgconfig"));
+    let expected_sdk = format!("{}/Vendor/SDK", prog_files.replace('\\', "/"));
+    let expected_cache = norm(&project.join(".runtime-cache"));
+
+    let path_entries: Vec<String> = parsed["path_entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().replace('\\', "/"))
+        .collect();
+    assert!(
+        path_entries.contains(&expected_app_bin),
+        "missing app/bin in {path_entries:?}"
+    );
+    assert!(
+        path_entries.contains(&expected_ver_bin),
+        "missing bin in {path_entries:?}"
+    );
+
+    assert_eq!(
+        parsed["env"]["JAVA_HOME"]
+            .as_str()
+            .unwrap()
+            .replace('\\', "/"),
+        expected_app
+    );
+    assert_eq!(
+        parsed["env"]["PKG_CONFIG_PATH"]
+            .as_str()
+            .unwrap()
+            .replace('\\', "/"),
+        expected_pkg_cfg
+    );
+    let ssl_cert = parsed["env"]["SSL_CERT_FILE"]
+        .as_str()
+        .unwrap()
+        .replace('\\', "/");
+    assert!(
+        ssl_cert.ends_with("/etc/ssl/certs/ca-certificates.crt"),
+        "{ssl_cert}"
+    );
+    assert_eq!(
+        parsed["env"]["CUSTOM_SDK"]
+            .as_str()
+            .unwrap()
+            .replace('\\', "/"),
+        expected_sdk
+    );
+    assert_eq!(
+        parsed["env"]["RUNTIME_CACHE"]
+            .as_str()
+            .unwrap()
+            .replace('\\', "/"),
+        expected_cache
+    );
+
+    let ops = parsed["env_ops"].as_array().unwrap();
+    assert_eq!(ops.len(), 5, "{ops:?}");
+    assert_eq!(ops[1]["key"], "PKG_CONFIG_PATH");
+    assert_eq!(ops[1]["op"], "prepend_path");
+    assert_eq!(ops[3]["key"], "CUSTOM_SDK");
+    assert_eq!(ops[3]["op"], "default");
+}

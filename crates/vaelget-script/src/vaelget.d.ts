@@ -675,6 +675,62 @@ export interface VaelInstallSdk {
     value: RegistryValueDataConfig;
     overwrite?: boolean;
   }): void;
+  /**
+   * Set or update a managed environment variable (`demands.env = true`).
+   *
+   * `value` is mutually exclusive with `root` and `path`, and at least one of
+   * `value`, `root`, or `path` is required. Providing `path` without `root`
+   * defaults `root` to `"system"` (`/` on Unix, `%SystemDrive%\\` on Windows);
+   * `op` defaults to `"set"`. Blocked keys (`PATH`, `LD_*`, `PROMPT_COMMAND`,
+   * etc.) and empty `prepend_path`/`append_path` values fail validation.
+   * `{{project_dir}}` expands only in `project` scope, and unset `${ENV_VAR}`
+   * roots are skipped at activation.
+   */
+  setEnv(
+    opts:
+      | {
+          /** Environment variable name (blocked keys such as `PATH`, `LD_*`, and `PROMPT_COMMAND` are rejected). */
+          key: string;
+          /** Literal or token-expanded value (`{{project_dir}}` in `project` scope); mutually exclusive with `root` and `path`. */
+          value: string;
+          root?: never;
+          path?: never;
+          /** How to apply the value to the target environment (defaults to `"set"`). */
+          op?: EnvVarOp;
+        }
+      | {
+          /** Environment variable name (blocked keys such as `PATH`, `LD_*`, and `PROMPT_COMMAND` are rejected). */
+          key: string;
+          value?: never;
+          /** Base path anchor (`"app"`, `"bin"`, `"data"`, `"config"`, `"cache"`, `"system"`, `"/"`, or `"${ENV_VAR}"`). */
+          root: EnvPathRoot;
+          /** Relative path joined onto `root`; mutually exclusive with `value`. */
+          path?: string;
+          /** How to apply the value to the target environment (defaults to `"set"`). */
+          op?: EnvVarOp;
+        }
+      | {
+          /** Environment variable name (blocked keys such as `PATH`, `LD_*`, and `PROMPT_COMMAND` are rejected). */
+          key: string;
+          value?: never;
+          root?: never;
+          /** Relative path joined onto `"system"` when `root` is omitted; mutually exclusive with `value`. */
+          path: string;
+          /** How to apply the value to the target environment (defaults to `"set"`). */
+          op?: EnvVarOp;
+        },
+  ): void;
+  /**
+   * Prepend a package directory (`"bin"`, `"app"`, or `"data"`) to `PATH` (`demands.env = true`).
+   *
+   * Omitting `opts` or `opts.root` defaults `root` to `"bin"`.
+   */
+  addToPath(opts?: {
+    /** Package directory anchor (`"bin"`, `"app"`, or `"data"`; defaults to `"bin"`). */
+    root?: PathRoot;
+    /** Optional relative subdirectory joined onto `root`. */
+    path?: string;
+  }): void;
   getActions(): readonly unknown[];
 }
 
