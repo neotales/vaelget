@@ -256,35 +256,165 @@ fn kill_macos(name: &str, timeout: Duration, force: bool) -> Outcome<ProcessKill
     })
 }
 
+fn parse_windows_tasklist_pids(csv_output: &str, image_name: &str, self_pid: u32) -> Vec<u32> {
+    let mut pids = Vec::new();
+    for line in csv_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('"') {
+            continue;
+        }
+        let fields = split_csv_row(trimmed);
+        if fields.len() < 2 {
+            continue;
+        }
+        if !fields[0].eq_ignore_ascii_case(image_name) {
+            continue;
+        }
+        let Ok(pid) = fields[1].trim().parse::<u32>() else {
+            continue;
+        };
+        if pid > 1 && pid != self_pid {
+            pids.push(pid);
+        }
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+fn split_csv_row(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    current.push('"');
+                    chars.next();
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == ',' {
+            fields.push(std::mem::take(&mut current));
+        } else {
+            current.push(ch);
+        }
+    }
+    fields.push(current);
+    fields
+}
+
+fn find_windows_matching_pids(image: &str) -> Vec<u32> {
+    let self_pid = std::process::id();
+    let filter = format!("IMAGENAME eq {image}");
+    let Ok(out) = Command::new("tasklist")
+        .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_windows_tasklist_pids(&String::from_utf8_lossy(&out.stdout), image, self_pid)
+}
+
 fn kill_windows(name: &str, timeout: Duration, force: bool) -> Outcome<ProcessKillRecord> {
     let image = if name.to_ascii_lowercase().ends_with(".exe") {
         name.to_owned()
     } else {
         format!("{name}.exe")
     };
-    let _ = Command::new("taskkill")
-        .args(["/IM", &image, "/T"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let matched = find_windows_matching_pids(&image);
+    if matched.is_empty() {
+        return Ok(ProcessKillRecord {
+            os: TargetOs::Windows,
+            name: name.to_owned(),
+            matched_pids: Vec::new(),
+            terminated_pids: Vec::new(),
+            forced: force,
+            executed: true,
+        });
+    }
 
-    if force {
-        std::thread::sleep(timeout.min(Duration::from_millis(500)));
+    for &pid in &matched {
         let _ = Command::new("taskkill")
-            .args(["/F", "/IM", &image, "/T"])
+            .args(["/PID", &pid.to_string(), "/T"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
     }
 
+    let deadline = Instant::now() + timeout;
+    let mut alive = matched.clone();
+    while !alive.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+        let running = find_windows_matching_pids(&image);
+        alive.retain(|pid| running.binary_search(pid).is_ok());
+    }
+
+    if !alive.is_empty() && force {
+        for &pid in &alive {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/PID", &pid.to_string(), "/T"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let kill_deadline = Instant::now() + Duration::from_millis(500);
+        while !alive.is_empty() && Instant::now() < kill_deadline {
+            std::thread::sleep(Duration::from_millis(25));
+            let running = find_windows_matching_pids(&image);
+            alive.retain(|pid| running.binary_search(pid).is_ok());
+        }
+    }
+
+    let terminated = matched
+        .iter()
+        .copied()
+        .filter(|pid| !alive.contains(pid))
+        .collect();
+
     Ok(ProcessKillRecord {
         os: TargetOs::Windows,
         name: name.to_owned(),
-        matched_pids: Vec::new(),
-        terminated_pids: Vec::new(),
+        matched_pids: matched,
+        terminated_pids: terminated,
         forced: force,
         executed: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_windows_tasklist_pids;
+
+    #[test]
+    fn parses_windows_tasklist_csv_and_excludes_self_and_non_matches() {
+        let csv = "\
+INFO: No tasks are running which match the specified criteria.\r\n\
+\"mytool.exe\",\"4242\",\"Console\",\"1\",\"12,345 K\"\r\n\
+\"MyTool.EXE\",\"1001\",\"Services\",\"0\",\"4,000 K\"\r\n\
+\"mytool.exe\",\"999\",\"Console\",\"1\",\"8,000 K\"\r\n\
+\"mytool.exe\",\"1\",\"Services\",\"0\",\"1,000 K\"\r\n\
+\"other.exe\",\"5555\",\"Console\",\"1\",\"2,000 K\"\r\n\
+\"mytool.exe\",\"4242\",\"Console\",\"1\",\"12,345 K\"\r\n";
+
+        let pids = parse_windows_tasklist_pids(csv, "mytool.exe", 999);
+        assert_eq!(pids, vec![1001, 4242]);
+        assert!(
+            parse_windows_tasklist_pids("INFO: No tasks running.\r\n", "mytool.exe", 999)
+                .is_empty()
+        );
+    }
 }

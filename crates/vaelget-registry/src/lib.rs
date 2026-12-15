@@ -1,10 +1,14 @@
-//! Static-hostable `.vpkg` and cross-platform manifest registry.
+//! Static-hostable `.vpkg` and cross-platform manifest registry supporting
+//! both the v2 two-protocol (`api` + `flat`) JSON-canonical layout and legacy v1 TOML reads.
 //!
-//! Layout:
-//! - `registry.toml` — registry metadata and index catalog
-//! - `index/<prefix>/<pkg-id>.toml` — per-package version & target index
-//! - `packages/<pkg-id>/<version>/<artifact>` — `.vpkg` archive or manifest
+//! v2 `flat` layout:
+//! - `feed.json` (+ optional `feed.json.sig`) — root discovery descriptor & snapshot metadata
+//! - `catalog.ndjson.zst` — Tier-1 zstd-compressed NDJSON search catalog with `index_sha256`
+//! - `index/<shard>/<pkg-id>.ndjson` — Tier-2 Cargo-sharded per-package version index
+//! - `packages/<pkg-id>/<version>/manifest.json` (+ `<artifact>` & optional `.sig`) — Tier-3 payloads
 #![forbid(unsafe_code)]
+
+pub mod feed;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -15,12 +19,26 @@ use std::time::Duration;
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use vaelget_core::{
-    CoreError, Outcome, PackageId, TargetTriple, sha256_hex, validate_relative_path,
+    CoreError, FeedSignatureFile, InstallScope, Outcome, PackageId, SignatureEnvelope, TargetArch,
+    TargetOs, TargetTriple, VerifyingKey, sha256_hex, validate_relative_path,
+    verify_feed_signatures,
 };
 use vaelget_manifest::{
-    DependencySpec, ExternalSource, ManifestFormat, OspmTarget, PackageKind, VaelManifest,
+    DemandRisk, DependencySpec, ExternalSource, ManifestFormat, OspmTarget, PackageKind,
+    VaelManifest,
 };
 use vaelget_vpkg::inspect;
+
+pub use feed::{
+    ApiProtocolSpec, CatalogEntry, FeedDescriptor, FeedVerifyReport, FlatIndexVersion,
+    FlatProtocolSpec, PublishStatus, index_shard_rel_path, parse_duration_spec, sign_feed,
+    update_feed_expiry,
+};
+
+use feed::{
+    collect_manifest_targets, decode_catalog_zst, decode_ndjson_versions, encode_catalog_zst,
+    encode_ndjson_versions, now_epoch_secs, now_rfc3339_utc, parse_rfc3339_utc,
+};
 
 const MAX_META_DEPTH: usize = 8;
 const MAX_FETCH_BYTES: u64 = 16 * 1024 * 1024;
@@ -203,7 +221,7 @@ struct GraphSolver<'a> {
     client: &'a RegistryClient,
     target: &'a TargetTriple,
     installed: &'a BTreeMap<PackageId, String>,
-    available: BTreeSet<PackageId>,
+    index_cache: BTreeMap<PackageId, Option<PackageIndex>>,
     root: Option<PackageId>,
     local_root: Option<PackageId>,
     steps: usize,
@@ -220,12 +238,6 @@ impl GraphSolver<'_> {
         let Some(item) = state.pending.pop() else {
             return Ok(state);
         };
-        if item.optional
-            && self.local_root.as_ref() != Some(&item.id)
-            && !self.available.contains(&item.id)
-        {
-            return self.solve(state);
-        }
         let req = VersionReq::parse(&item.requirement).map_err(|e| {
             CoreError::Registry(format!("invalid version req {:?}: {e}", item.requirement))
         })?;
@@ -249,7 +261,22 @@ impl GraphSolver<'_> {
                 requirements.join(", ")
             )));
         }
-        let index = self.client.show(&item.id)?;
+        let cached_index = if let Some(entry) = self.index_cache.get(&item.id) {
+            entry.clone()
+        } else {
+            let loaded = self.client.show_optional(&item.id)?;
+            self.index_cache.insert(item.id.clone(), loaded.clone());
+            loaded
+        };
+        let Some(index) = cached_index else {
+            if item.optional && self.local_root.as_ref() != Some(&item.id) {
+                return self.solve(state);
+            }
+            return Err(CoreError::Registry(format!(
+                "missing package {} in registry",
+                item.id
+            )));
+        };
         if index.id != item.id {
             return Err(CoreError::Registry(format!(
                 "index id mismatch for {}",
@@ -374,7 +401,7 @@ impl GraphSolver<'_> {
     }
 }
 
-/// Initializes a new local static registry directory at `root`.
+/// Initializes a new local v2 static flat-feed registry directory at `root`.
 pub fn init_registry(root: &Path, name: &str, base_url: Option<&str>) -> Outcome<()> {
     if name.trim().is_empty() {
         return Err(CoreError::Registry(
@@ -383,17 +410,42 @@ pub fn init_registry(root: &Path, name: &str, base_url: Option<&str>) -> Outcome
     }
     fs::create_dir_all(root.join("index"))?;
     fs::create_dir_all(root.join("packages"))?;
-    let meta = RegistryMetadata {
-        schema_version: 1,
+
+    let catalog_bytes = encode_catalog_zst(&[])?;
+    let catalog_sha256 = sha256_hex(&catalog_bytes);
+    fs::write(root.join("catalog.ndjson.zst"), catalog_bytes)?;
+
+    let feed = FeedDescriptor {
+        schema_version: 2,
         name: name.trim().to_owned(),
         base_url: base_url.map(|s| s.trim_end_matches('/').to_owned()),
-        packages: Vec::new(),
+        snapshot_version: 1,
+        generated_at: now_rfc3339_utc(),
+        expires_at: None,
+        api: None,
+        flat: Some(FlatProtocolSpec {
+            catalog: "catalog.ndjson.zst".to_owned(),
+            catalog_sha256,
+            index_template: "index/{shard}/{id}.ndjson".to_owned(),
+            shard_scheme: "cargo-2level".to_owned(),
+            manifest_format: "json".to_owned(),
+        }),
     };
-    write_toml(&root.join("registry.toml"), &meta)
+    write_json(&root.join("feed.json"), &feed)
 }
 
-/// Publishes a `.vpkg` archive into a local registry directory.
-pub fn publish_vpkg(root: &Path, vpkg_path: &Path, force: bool) -> Outcome<PublishedVersion> {
+struct PreparedPublish {
+    manifest: VaelManifest,
+    manifest_json: String,
+    manifest_toml: String,
+    manifest_sha256: String,
+    vpkg_bytes: Option<Vec<u8>>,
+    sig_bytes: Option<Vec<u8>>,
+    artifact_sha256: String,
+    targets: Vec<TargetTriple>,
+}
+
+fn prepare_vpkg_publish(vpkg_path: &Path) -> Outcome<PreparedPublish> {
     let info = inspect(vpkg_path)?;
     if info.manifest.package.kind != PackageKind::Package {
         return Err(CoreError::Registry(
@@ -401,35 +453,80 @@ pub fn publish_vpkg(root: &Path, vpkg_path: &Path, force: bool) -> Outcome<Publi
         ));
     }
     let bytes = fs::read(vpkg_path)?;
-    let sha256 = sha256_hex(&bytes);
-    let id = &info.manifest.package.id;
-    let ver = &info.manifest.package.version;
-    let rel_artifact = format!("packages/{}/{}/{}-{}.vpkg", id, ver, id, ver);
-    let dest = root.join(&rel_artifact);
-    if dest.exists() && !force {
-        return Err(CoreError::Registry(format!(
-            "artifact {rel_artifact} already exists (pass --force to overwrite)"
-        )));
-    }
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&dest, &bytes)?;
-
-    let manifest_toml = toml::to_string_pretty(&info.manifest)
-        .map_err(|e| CoreError::Registry(format!("failed to serialize manifest: {e}")))?;
-
-    let entry = PublishedVersion {
-        version: ver.clone(),
-        kind: PackageKind::Package,
-        sha256,
-        artifact: rel_artifact,
-        manifest_toml,
-        targets: Vec::new(),
-        yanked: false,
+    let artifact_sha256 = sha256_hex(&bytes);
+    let sig_path = PathBuf::from(format!("{}.sig", vpkg_path.display()));
+    let sig_bytes = if fs::symlink_metadata(&sig_path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+    {
+        let raw_sig = fs::read(&sig_path)?;
+        serde_json::from_slice::<SignatureEnvelope>(&raw_sig).map_err(|e| {
+            CoreError::Registry(format!(
+                "invalid sibling signature {}: {e}",
+                sig_path.display()
+            ))
+        })?;
+        Some(raw_sig)
+    } else {
+        None
     };
-    upsert_index(root, &info.manifest, entry.clone(), force)?;
-    Ok(entry)
+
+    let manifest_json = info.manifest.to_json_string()?;
+    let manifest_toml = info.manifest.to_toml_string()?;
+    let manifest_sha256 = sha256_hex(manifest_json.as_bytes());
+    let targets = collect_manifest_targets(&info.manifest);
+    Ok(PreparedPublish {
+        manifest: info.manifest,
+        manifest_json,
+        manifest_toml,
+        manifest_sha256,
+        vpkg_bytes: Some(bytes),
+        sig_bytes,
+        artifact_sha256,
+        targets,
+    })
+}
+
+fn prepare_manifest_publish(manifest: &VaelManifest) -> Outcome<PreparedPublish> {
+    manifest.validate()?;
+    if manifest.package.kind == PackageKind::Package {
+        return Err(CoreError::Registry(
+            "kind = \"package\" must be packed into .vpkg and published with publish_vpkg"
+                .to_owned(),
+        ));
+    }
+    let manifest_json = manifest.to_json_string()?;
+    let manifest_toml = manifest.to_toml_string()?;
+    let manifest_sha256 = sha256_hex(manifest_json.as_bytes());
+    let targets = collect_manifest_targets(manifest);
+    Ok(PreparedPublish {
+        manifest: manifest.clone(),
+        manifest_json,
+        manifest_toml,
+        manifest_sha256: manifest_sha256.clone(),
+        vpkg_bytes: None,
+        sig_bytes: None,
+        artifact_sha256: manifest_sha256,
+        targets,
+    })
+}
+
+/// Publishes a `.vpkg` archive into a local registry directory, rejecting existing versions unless `force` is set.
+pub fn publish_vpkg(root: &Path, vpkg_path: &Path, force: bool) -> Outcome<PublishedVersion> {
+    let prepared = prepare_vpkg_publish(vpkg_path)?;
+    upsert_registry(root, prepared, force, false).map(PublishStatus::into_version)
+}
+
+/// Idempotently publishes a `.vpkg` archive for cron/crawler indexing.
+///
+/// Skips rewriting existing `(id, version)` entries whose SHA-256 and canonical `manifest.json`
+/// digest already match, and fails closed if content changed without `force`.
+pub fn publish_vpkg_idempotent(
+    root: &Path,
+    vpkg_path: &Path,
+    force: bool,
+) -> Outcome<PublishStatus> {
+    let prepared = prepare_vpkg_publish(vpkg_path)?;
+    upsert_registry(root, prepared, force, true)
 }
 
 /// Publishes a standalone `kind = "meta"` or `kind = "external"` manifest into a local registry.
@@ -451,63 +548,228 @@ pub fn publish_manifest_value(
     manifest: &VaelManifest,
     force: bool,
 ) -> Outcome<PublishedVersion> {
-    manifest.validate()?;
-    if manifest.package.kind == PackageKind::Package {
-        return Err(CoreError::Registry(
-            "kind = \"package\" must be packed into .vpkg and published with publish_vpkg"
-                .to_owned(),
-        ));
-    }
-    let manifest_toml = toml::to_string_pretty(manifest)
-        .map_err(|e| CoreError::Registry(format!("failed to serialize manifest: {e}")))?;
-    let sha256 = sha256_hex(manifest_toml.as_bytes());
-    let id = &manifest.package.id;
-    let ver = &manifest.package.version;
-    let rel_artifact = format!("packages/{}/{}/{}-{}.toml", id, ver, id, ver);
-    let dest = root.join(&rel_artifact);
-    if dest.exists() && !force {
-        return Err(CoreError::Registry(format!(
-            "manifest {rel_artifact} already exists (pass --force to overwrite)"
-        )));
-    }
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&dest, manifest_toml.as_bytes())?;
-
-    let targets: Vec<TargetTriple> = match manifest.package.kind {
-        PackageKind::Meta => manifest
-            .targets
-            .iter()
-            .filter_map(|t| TargetTriple::new(t.os, t.arch, t.abi.clone()).ok())
-            .collect(),
-        PackageKind::External => manifest
-            .sources
-            .iter()
-            .filter_map(|s| TargetTriple::new(s.os, s.arch, s.abi.clone()).ok())
-            .collect(),
-        PackageKind::Package => Vec::new(),
-    };
-
-    let entry = PublishedVersion {
-        version: ver.clone(),
-        kind: manifest.package.kind,
-        sha256,
-        artifact: rel_artifact,
-        manifest_toml,
-        targets,
-        yanked: false,
-    };
-    upsert_index(root, manifest, entry.clone(), force)?;
-    Ok(entry)
+    let prepared = prepare_manifest_publish(manifest)?;
+    upsert_registry(root, prepared, force, false).map(PublishStatus::into_version)
 }
 
-fn upsert_index(
+/// Idempotently publishes an in-memory `kind = "meta"` or `kind = "external"` [`VaelManifest`]
+/// into a local registry directory for cron/crawler indexing.
+pub fn publish_manifest_value_idempotent(
     root: &Path,
     manifest: &VaelManifest,
-    entry: PublishedVersion,
     force: bool,
-) -> Outcome<()> {
+) -> Outcome<PublishStatus> {
+    let prepared = prepare_manifest_publish(manifest)?;
+    upsert_registry(root, prepared, force, true)
+}
+
+fn upsert_registry(
+    root: &Path,
+    prepared: PreparedPublish,
+    force: bool,
+    idempotent: bool,
+) -> Outcome<PublishStatus> {
+    if root.join("feed.json").is_file() {
+        upsert_v2_feed(root, prepared, force, idempotent)
+    } else if root.join("registry.toml").is_file() {
+        upsert_v1_registry(root, prepared, force, idempotent)
+    } else {
+        Err(CoreError::Registry(format!(
+            "not a vaelget registry (missing feed.json): {}",
+            root.display()
+        )))
+    }
+}
+
+fn upsert_v2_feed(
+    root: &Path,
+    prepared: PreparedPublish,
+    force: bool,
+    idempotent: bool,
+) -> Outcome<PublishStatus> {
+    let feed_path = root.join("feed.json");
+    let mut feed: FeedDescriptor = read_json(&feed_path)?;
+    if feed.schema_version != 2 {
+        return Err(CoreError::Registry(
+            "unsupported feed schema_version".to_owned(),
+        ));
+    }
+    let flat = feed
+        .flat
+        .as_mut()
+        .ok_or_else(|| CoreError::Registry("feed.json missing [flat] section".to_owned()))?;
+    validate_relative_path(&flat.catalog)?;
+
+    let id = &prepared.manifest.package.id;
+    let ver = &prepared.manifest.package.version;
+    let shard_rel = index_shard_rel_path(id);
+    let shard_path = root.join(&shard_rel);
+
+    let mut versions = if shard_path.is_file() {
+        let raw = fs::read_to_string(&shard_path)?;
+        decode_ndjson_versions(&raw)?
+    } else {
+        Vec::new()
+    };
+
+    let rel_manifest = format!("packages/{id}/{ver}/manifest.json");
+    let (rel_artifact, rel_sig) = if prepared.vpkg_bytes.is_some() {
+        let vpkg_rel = format!("packages/{id}/{ver}/{id}-{ver}.vpkg");
+        let sig_rel = prepared
+            .sig_bytes
+            .as_ref()
+            .map(|_| format!("packages/{id}/{ver}/{id}-{ver}.vpkg.sig"));
+        (vpkg_rel, sig_rel)
+    } else {
+        (rel_manifest.clone(), None)
+    };
+
+    let published_entry = PublishedVersion {
+        version: ver.clone(),
+        kind: prepared.manifest.package.kind,
+        sha256: prepared.artifact_sha256.clone(),
+        artifact: rel_artifact.clone(),
+        manifest_toml: prepared.manifest_toml.clone(),
+        targets: prepared.targets.clone(),
+        yanked: false,
+    };
+
+    if let Some(pos) = versions.iter().position(|v| v.version == *ver) {
+        let existing = &versions[pos];
+        let same_content = existing.sha256 == prepared.artifact_sha256
+            && existing.manifest_sha256 == prepared.manifest_sha256
+            && rel_sig
+                .as_ref()
+                .is_none_or(|sig| existing.sig.as_ref() == Some(sig));
+        if !force {
+            if idempotent && same_content {
+                return Ok(PublishStatus::Unchanged(published_entry));
+            }
+            if idempotent {
+                return Err(CoreError::Registry(format!(
+                    "version {ver} of {id} already exists with different sha256 (pass --force to overwrite)"
+                )));
+            }
+            return Err(CoreError::Registry(format!(
+                "version {ver} of {id} is already published"
+            )));
+        }
+        versions.remove(pos);
+    }
+
+    let manifest_dest = root.join(&rel_manifest);
+    let artifact_dest = root.join(&rel_artifact);
+    if !force && (manifest_dest.exists() || artifact_dest.exists()) {
+        return Err(CoreError::Registry(format!(
+            "artifact {rel_artifact} already exists (pass --force to overwrite)"
+        )));
+    }
+    if let Some(parent) = manifest_dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&manifest_dest, prepared.manifest_json.as_bytes())?;
+    if let Some(ref bytes) = prepared.vpkg_bytes {
+        fs::write(&artifact_dest, bytes)?;
+        if let (Some(sig_rel), Some(sig_bytes)) = (&rel_sig, &prepared.sig_bytes) {
+            fs::write(root.join(sig_rel), sig_bytes)?;
+        }
+    }
+
+    let highest_risk = compute_highest_risk(&prepared.manifest);
+    let flat_entry = FlatIndexVersion {
+        version: ver.clone(),
+        kind: prepared.manifest.package.kind,
+        sha256: prepared.artifact_sha256,
+        artifact: rel_artifact,
+        manifest: rel_manifest,
+        manifest_sha256: prepared.manifest_sha256,
+        sig: rel_sig,
+        targets: prepared.targets.clone(),
+        highest_risk: highest_risk.clone(),
+        yanked: false,
+    };
+    versions.push(flat_entry);
+    versions.sort_by(|a, b| {
+        let va = Version::parse(&a.version).ok();
+        let vb = Version::parse(&b.version).ok();
+        va.cmp(&vb)
+    });
+
+    if let Some(parent) = shard_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let ndjson_bytes = encode_ndjson_versions(&versions)?;
+    fs::write(&shard_path, &ndjson_bytes)?;
+    let index_sha256 = sha256_hex(&ndjson_bytes);
+
+    let catalog_path = root.join(&flat.catalog);
+    let mut catalog_entries = if catalog_path.is_file() {
+        let cat_bytes = fs::read(&catalog_path)?;
+        if sha256_hex(&cat_bytes) != flat.catalog_sha256 {
+            return Err(CoreError::Registry(
+                "existing catalog.ndjson.zst does not match catalog_sha256 in feed.json".to_owned(),
+            ));
+        }
+        decode_catalog_zst(&cat_bytes)?
+    } else {
+        Vec::new()
+    };
+
+    let latest_ver = versions
+        .iter()
+        .rev()
+        .find(|v| !v.yanked)
+        .or_else(|| versions.last())
+        .map(|v| v.version.clone())
+        .unwrap_or_else(|| ver.clone());
+    let summary_targets: Vec<TargetTriple> = {
+        let mut set = BTreeSet::new();
+        for v in &versions {
+            for t in &v.targets {
+                set.insert(t.clone());
+            }
+        }
+        set.into_iter().collect()
+    };
+    let catalog_entry = CatalogEntry {
+        id: id.clone(),
+        name: prepared.manifest.package.name.clone(),
+        kind: prepared.manifest.package.kind,
+        latest: latest_ver,
+        targets: summary_targets,
+        summary: prepared.manifest.package.description.clone(),
+        tags: prepared.manifest.package.tags.clone(),
+        highest_risk,
+        index_sha256,
+    };
+    if let Some(existing) = catalog_entries
+        .iter_mut()
+        .find(|e| e.id == catalog_entry.id)
+    {
+        *existing = catalog_entry;
+    } else {
+        catalog_entries.push(catalog_entry);
+        catalog_entries.sort_by(|a, b| a.id.cmp(&b.id));
+    }
+
+    let new_catalog_bytes = encode_catalog_zst(&catalog_entries)?;
+    let new_catalog_sha256 = sha256_hex(&new_catalog_bytes);
+    fs::write(&catalog_path, new_catalog_bytes)?;
+
+    flat.catalog_sha256 = new_catalog_sha256;
+    feed.snapshot_version = feed.snapshot_version.saturating_add(1);
+    feed.generated_at = now_rfc3339_utc();
+    write_json(&feed_path, &feed)?;
+
+    Ok(PublishStatus::Published(published_entry))
+}
+
+fn upsert_v1_registry(
+    root: &Path,
+    prepared: PreparedPublish,
+    force: bool,
+    idempotent: bool,
+) -> Outcome<PublishStatus> {
     let reg_path = root.join("registry.toml");
     let mut reg: RegistryMetadata = read_toml(&reg_path)?;
     if reg.schema_version != 1 {
@@ -515,44 +777,85 @@ fn upsert_index(
             "unsupported registry schema_version".to_owned(),
         ));
     }
+    let id = &prepared.manifest.package.id;
+    let ver = &prepared.manifest.package.version;
+    let (rel_artifact, body_bytes, effective_sha) = if let Some(ref bytes) = prepared.vpkg_bytes {
+        (
+            format!("packages/{id}/{ver}/{id}-{ver}.vpkg"),
+            bytes.as_slice(),
+            prepared.artifact_sha256.clone(),
+        )
+    } else {
+        let toml_sha = sha256_hex(prepared.manifest_toml.as_bytes());
+        (
+            format!("packages/{id}/{ver}/{id}-{ver}.toml"),
+            prepared.manifest_toml.as_bytes(),
+            toml_sha,
+        )
+    };
 
-    let idx_path = root.join(index_rel_path(&manifest.package.id));
+    let idx_path = root.join(legacy_index_rel_path(id));
     let mut pkg_idx = if idx_path.is_file() {
         read_toml(&idx_path)?
     } else {
         PackageIndex {
-            id: manifest.package.id.clone(),
-            name: manifest.package.name.clone(),
-            description: manifest.package.description.clone(),
-            tags: manifest.package.tags.clone(),
+            id: id.clone(),
+            name: prepared.manifest.package.name.clone(),
+            description: prepared.manifest.package.description.clone(),
+            tags: prepared.manifest.package.tags.clone(),
             versions: Vec::new(),
         }
     };
 
-    if let Some(pos) = pkg_idx
-        .versions
-        .iter()
-        .position(|v| v.version == entry.version)
-    {
+    let entry = PublishedVersion {
+        version: ver.clone(),
+        kind: prepared.manifest.package.kind,
+        sha256: effective_sha.clone(),
+        artifact: rel_artifact.clone(),
+        manifest_toml: prepared.manifest_toml.clone(),
+        targets: prepared.targets,
+        yanked: false,
+    };
+
+    if let Some(pos) = pkg_idx.versions.iter().position(|v| v.version == *ver) {
+        let same_content = pkg_idx.versions[pos].sha256 == effective_sha;
         if !force {
+            if idempotent && same_content {
+                return Ok(PublishStatus::Unchanged(entry));
+            }
+            if idempotent {
+                return Err(CoreError::Registry(format!(
+                    "version {ver} of {id} already exists with different sha256 (pass --force to overwrite)"
+                )));
+            }
             return Err(CoreError::Registry(format!(
-                "version {} of {} is already published",
-                entry.version, manifest.package.id
+                "version {ver} of {id} is already published"
             )));
         }
-        pkg_idx.versions[pos] = entry;
+        pkg_idx.versions[pos] = entry.clone();
     } else {
-        pkg_idx.versions.push(entry);
+        pkg_idx.versions.push(entry.clone());
     }
+
+    let dest = root.join(&rel_artifact);
+    if dest.exists() && !force {
+        return Err(CoreError::Registry(format!(
+            "artifact {rel_artifact} already exists (pass --force to overwrite)"
+        )));
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&dest, body_bytes)?;
 
     pkg_idx.versions.sort_by(|a, b| {
         let va = Version::parse(&a.version).ok();
         let vb = Version::parse(&b.version).ok();
         va.cmp(&vb)
     });
-    pkg_idx.name = manifest.package.name.clone();
-    pkg_idx.description = manifest.package.description.clone();
-    pkg_idx.tags = manifest.package.tags.clone();
+    pkg_idx.name = prepared.manifest.package.name.clone();
+    pkg_idx.description = prepared.manifest.package.description.clone();
+    pkg_idx.tags = prepared.manifest.package.tags.clone();
 
     if let Some(parent) = idx_path.parent() {
         fs::create_dir_all(parent)?;
@@ -566,15 +869,15 @@ fn upsert_index(
         .find(|v| !v.yanked)
         .or_else(|| pkg_idx.versions.last())
         .map(|v| v.version.clone())
-        .unwrap_or_else(|| manifest.package.version.clone());
+        .unwrap_or_else(|| ver.clone());
 
     let summary = RegistrySummary {
-        id: manifest.package.id.clone(),
-        name: manifest.package.name.clone(),
-        kind: manifest.package.kind,
+        id: id.clone(),
+        name: prepared.manifest.package.name.clone(),
+        kind: prepared.manifest.package.kind,
         latest_version: latest,
-        description: manifest.package.description.clone(),
-        tags: manifest.package.tags.clone(),
+        description: prepared.manifest.package.description.clone(),
+        tags: prepared.manifest.package.tags.clone(),
     };
     if let Some(existing) = reg.packages.iter_mut().find(|p| p.id == summary.id) {
         *existing = summary;
@@ -582,7 +885,8 @@ fn upsert_index(
         reg.packages.push(summary);
         reg.packages.sort_by(|a, b| a.id.cmp(&b.id));
     }
-    write_toml(&reg_path, &reg)
+    write_toml(&reg_path, &reg)?;
+    Ok(PublishStatus::Published(entry))
 }
 
 /// Client for querying and resolving packages from a local directory or HTTPS registry.
@@ -623,12 +927,6 @@ impl RegistryClient {
         target: &TargetTriple,
         installed: &BTreeMap<PackageId, String>,
     ) -> Outcome<DependencyResolution> {
-        let available = self
-            .metadata()?
-            .packages
-            .into_iter()
-            .map(|p| p.id)
-            .collect();
         let mut state = SolverState::default();
         if let Some((id, req)) = root {
             state.pending.push(PendingDependency {
@@ -652,7 +950,7 @@ impl RegistryClient {
             client: self,
             target,
             installed,
-            available,
+            index_cache: BTreeMap::new(),
             root: root.map(|(id, _)| id.clone()),
             local_root: local.map(|m| m.package.id.clone()),
             steps: 0,
@@ -680,9 +978,9 @@ impl RegistryClient {
     pub fn open(location: &str) -> Outcome<Self> {
         if let Some(path) = location.strip_prefix("file://") {
             let p = PathBuf::from(path);
-            if !p.join("registry.toml").is_file() {
+            if !p.join("feed.json").is_file() && !p.join("registry.toml").is_file() {
                 return Err(CoreError::Registry(format!(
-                    "not a vaelget registry (missing registry.toml): {}",
+                    "not a vaelget registry (missing feed.json or registry.toml): {}",
                     p.display()
                 )));
             }
@@ -692,17 +990,210 @@ impl RegistryClient {
             return Ok(Self::Https(location.trim_end_matches('/').to_owned()));
         }
         let p = PathBuf::from(location);
-        if !p.join("registry.toml").is_file() {
+        if !p.join("feed.json").is_file() && !p.join("registry.toml").is_file() {
             return Err(CoreError::Registry(format!(
-                "not a vaelget registry (missing registry.toml): {}",
+                "not a vaelget registry (missing feed.json or registry.toml): {}",
                 p.display()
             )));
         }
         Ok(Self::Local(p))
     }
 
-    /// Reads `registry.toml`.
+    /// Fetches and parses the optional v2 `feed.json` discovery descriptor.
+    pub fn feed_descriptor_optional(&self) -> Outcome<Option<FeedDescriptor>> {
+        let Some(bytes) = self.fetch_bytes_optional("feed.json")? else {
+            return Ok(None);
+        };
+        let feed: FeedDescriptor = serde_json::from_slice(&bytes)
+            .map_err(|e| CoreError::Registry(format!("invalid feed.json: {e}")))?;
+        if feed.schema_version != 2 {
+            return Err(CoreError::Registry(
+                "unsupported feed schema_version".to_owned(),
+            ));
+        }
+        Ok(Some(feed))
+    }
+
+    /// Performs lightweight client trust verification on `feed.json` (`feed.json.sig`, `expires_at`,
+    /// and `catalog_sha256` when a flat section is present).
+    pub fn verify_client_trust(
+        &self,
+        trusted_keys: &[VerifyingKey],
+        require_signature: bool,
+    ) -> Outcome<()> {
+        if !require_signature && trusted_keys.is_empty() {
+            return Ok(());
+        }
+        let feed_bytes = self.fetch_bytes_optional("feed.json")?.ok_or_else(|| {
+            CoreError::Registry("signed feed required, but registry has no v2 feed.json".to_owned())
+        })?;
+        let feed: FeedDescriptor = serde_json::from_slice(&feed_bytes)
+            .map_err(|e| CoreError::Registry(format!("invalid feed.json: {e}")))?;
+        if feed.schema_version != 2 {
+            return Err(CoreError::Registry(
+                "unsupported feed schema_version".to_owned(),
+            ));
+        }
+        check_feed_expiry(&feed)?;
+        if trusted_keys.is_empty() {
+            return Err(CoreError::Registry(
+                "signed feed verification requires at least one trusted public key".to_owned(),
+            ));
+        }
+        let sig_bytes = self
+            .fetch_bytes_optional("feed.json.sig")?
+            .ok_or_else(|| CoreError::Registry("missing required feed.json.sig".to_owned()))?;
+        let sig_file: FeedSignatureFile = serde_json::from_slice(&sig_bytes)
+            .map_err(|e| CoreError::Registry(format!("invalid feed.json.sig: {e}")))?;
+        verify_feed_signatures(&feed_bytes, &sig_file, trusted_keys)?;
+
+        if let Some(ref flat) = feed.flat {
+            validate_relative_path(&flat.catalog)?;
+            let cat_bytes = self.fetch_bytes_optional(&flat.catalog)?.ok_or_else(|| {
+                CoreError::Registry(format!(
+                    "missing catalog {} referenced by feed.json",
+                    flat.catalog
+                ))
+            })?;
+            if sha256_hex(&cat_bytes) != flat.catalog_sha256 {
+                return Err(CoreError::Registry(
+                    "catalog.ndjson.zst sha256 mismatch against signed feed.json".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Performs full cryptographic and Merkle verification across `feed.json`, `feed.json.sig`,
+    /// `catalog.ndjson.zst`, and every package shard's `index_sha256`.
+    pub fn verify_feed(
+        &self,
+        trusted_keys: &[VerifyingKey],
+        require_signature: bool,
+    ) -> Outcome<FeedVerifyReport> {
+        let feed_bytes = self
+            .fetch_bytes_optional("feed.json")?
+            .ok_or_else(|| CoreError::Registry("missing feed.json".to_owned()))?;
+        let feed: FeedDescriptor = serde_json::from_slice(&feed_bytes)
+            .map_err(|e| CoreError::Registry(format!("invalid feed.json: {e}")))?;
+        if feed.schema_version != 2 {
+            return Err(CoreError::Registry(
+                "unsupported feed schema_version".to_owned(),
+            ));
+        }
+        check_feed_expiry(&feed)?;
+
+        let (signature_verified, verified_key_id) =
+            match self.fetch_bytes_optional("feed.json.sig")? {
+                Some(sig_bytes) => {
+                    let sig_file: FeedSignatureFile = serde_json::from_slice(&sig_bytes)
+                        .map_err(|e| CoreError::Registry(format!("invalid feed.json.sig: {e}")))?;
+                    if !trusted_keys.is_empty() {
+                        let key = verify_feed_signatures(&feed_bytes, &sig_file, trusted_keys)?;
+                        (true, Some(key.key_id()))
+                    } else if require_signature {
+                        return Err(CoreError::Registry(
+                            "cannot verify feed.json.sig without a trusted public key".to_owned(),
+                        ));
+                    } else {
+                        (false, None)
+                    }
+                }
+                None => {
+                    if require_signature || !trusted_keys.is_empty() {
+                        return Err(CoreError::Registry(
+                            "missing required feed.json.sig".to_owned(),
+                        ));
+                    }
+                    (false, None)
+                }
+            };
+
+        let flat = feed
+            .flat
+            .as_ref()
+            .ok_or_else(|| CoreError::Registry("feed.json has no [flat] section".to_owned()))?;
+        validate_relative_path(&flat.catalog)?;
+        let cat_bytes = self
+            .fetch_bytes_optional(&flat.catalog)?
+            .ok_or_else(|| CoreError::Registry(format!("missing catalog {}", flat.catalog)))?;
+        let actual_cat_sha = sha256_hex(&cat_bytes);
+        if actual_cat_sha != flat.catalog_sha256 {
+            return Err(CoreError::Registry(format!(
+                "catalog sha256 mismatch: expected {}, got {actual_cat_sha}",
+                flat.catalog_sha256
+            )));
+        }
+        let entries = decode_catalog_zst(&cat_bytes)?;
+        for entry in &entries {
+            let shard_rel = index_shard_rel_path(&entry.id);
+            let shard_bytes = self
+                .fetch_bytes_optional(&shard_rel)?
+                .ok_or_else(|| CoreError::Registry(format!("missing package shard {shard_rel}")))?;
+            let actual_shard_sha = sha256_hex(&shard_bytes);
+            if actual_shard_sha != entry.index_sha256 {
+                return Err(CoreError::Registry(format!(
+                    "shard {shard_rel} index_sha256 mismatch: expected {}, got {actual_shard_sha}",
+                    entry.index_sha256
+                )));
+            }
+            let shard_text = std::str::from_utf8(&shard_bytes).map_err(|_| {
+                CoreError::Registry(format!("shard {shard_rel} is not valid UTF-8"))
+            })?;
+            for ver in decode_ndjson_versions(shard_text)? {
+                validate_relative_path(&ver.artifact)?;
+                validate_relative_path(&ver.manifest)?;
+            }
+        }
+
+        Ok(FeedVerifyReport {
+            name: feed.name,
+            schema_version: feed.schema_version,
+            snapshot_version: feed.snapshot_version,
+            generated_at: feed.generated_at,
+            expires_at: feed.expires_at,
+            signature_verified,
+            verified_key_id,
+            package_count: entries.len(),
+            catalog_sha256: actual_cat_sha,
+        })
+    }
+
+    /// Reads registry catalog metadata (`feed.json` + `catalog.ndjson.zst` on v2, or legacy `registry.toml`).
     pub fn metadata(&self) -> Outcome<RegistryMetadata> {
+        if let Some(feed) = self.feed_descriptor_optional()? {
+            check_feed_expiry(&feed)?;
+            let flat = feed.flat.as_ref().ok_or_else(|| {
+                CoreError::Registry("feed.json missing [flat] catalog".to_owned())
+            })?;
+            validate_relative_path(&flat.catalog)?;
+            let cat_bytes = self
+                .fetch_bytes_optional(&flat.catalog)?
+                .ok_or_else(|| CoreError::Registry(format!("missing catalog {}", flat.catalog)))?;
+            if sha256_hex(&cat_bytes) != flat.catalog_sha256 {
+                return Err(CoreError::Registry(
+                    "catalog.ndjson.zst sha256 mismatch against feed.json".to_owned(),
+                ));
+            }
+            let packages = decode_catalog_zst(&cat_bytes)?
+                .into_iter()
+                .map(|entry| RegistrySummary {
+                    id: entry.id,
+                    name: entry.name,
+                    kind: entry.kind,
+                    latest_version: entry.latest,
+                    description: entry.summary,
+                    tags: entry.tags,
+                })
+                .collect();
+            return Ok(RegistryMetadata {
+                schema_version: feed.schema_version,
+                name: feed.name,
+                base_url: feed.base_url,
+                packages,
+            });
+        }
+
         let text = self.fetch_text("registry.toml")?;
         let meta: RegistryMetadata = toml::from_str(&text)
             .map_err(|e| CoreError::Registry(format!("invalid registry.toml: {e}")))?;
@@ -716,6 +1207,13 @@ impl RegistryClient {
 
     /// Searches packages in the registry catalog (empty query returns all).
     pub fn search(&self, query: &str) -> Outcome<Vec<RegistrySummary>> {
+        if let Self::Https(base) = self
+            && let Some(feed) = self.feed_descriptor_optional()?
+            && let Some(ref api) = feed.api
+            && let Some(api_hits) = try_https_api_search(base, api, query)?
+        {
+            return Ok(api_hits);
+        }
         let meta = self.metadata()?;
         let q = query.trim().to_ascii_lowercase();
         if q.is_empty() {
@@ -737,11 +1235,72 @@ impl RegistryClient {
 
     /// Reads the full version index for `id`.
     pub fn show(&self, id: &PackageId) -> Outcome<PackageIndex> {
-        let rel = index_rel_path(id);
-        let text = self.fetch_text(&rel)?;
+        self.show_optional(id)?.ok_or_else(|| {
+            CoreError::Registry(format!("missing package index for {}", id.as_str()))
+        })
+    }
+
+    /// Reads the full version index for `id`, returning `Ok(None)` when absent from the registry.
+    pub fn show_optional(&self, id: &PackageId) -> Outcome<Option<PackageIndex>> {
+        let shard_rel = index_shard_rel_path(id);
+        if let Some(raw_ndjson) = self.fetch_text_optional(&shard_rel)? {
+            let entries = decode_ndjson_versions(&raw_ndjson)?;
+            let mut versions = Vec::with_capacity(entries.len());
+            let mut latest_manifest: Option<VaelManifest> = None;
+            for entry in entries {
+                let published = self.hydrate_flat_version(&entry)?;
+                if latest_manifest.is_none() || !entry.yanked {
+                    latest_manifest = Some(VaelManifest::parse(
+                        &published.manifest_toml,
+                        ManifestFormat::Toml,
+                    )?);
+                }
+                versions.push(published);
+            }
+            let (name, description, tags) = match latest_manifest {
+                Some(m) => (m.package.name, m.package.description, m.package.tags),
+                None => (id.as_str().to_owned(), None, Vec::new()),
+            };
+            return Ok(Some(PackageIndex {
+                id: id.clone(),
+                name,
+                description,
+                tags,
+                versions,
+            }));
+        }
+
+        let rel = legacy_index_rel_path(id);
+        let Some(text) = self.fetch_text_optional(&rel)? else {
+            return Ok(None);
+        };
         let idx: PackageIndex = toml::from_str(&text)
             .map_err(|e| CoreError::Registry(format!("invalid package index {rel}: {e}")))?;
-        Ok(idx)
+        Ok(Some(idx))
+    }
+
+    fn hydrate_flat_version(&self, entry: &FlatIndexVersion) -> Outcome<PublishedVersion> {
+        validate_relative_path(&entry.artifact)?;
+        validate_relative_path(&entry.manifest)?;
+        let raw_manifest = self.fetch_text(&entry.manifest)?;
+        let actual_sha = sha256_hex(raw_manifest.as_bytes());
+        if actual_sha != entry.manifest_sha256 {
+            return Err(CoreError::Registry(format!(
+                "manifest sha256 mismatch for {} {}",
+                entry.manifest, entry.version
+            )));
+        }
+        let manifest = VaelManifest::parse(&raw_manifest, ManifestFormat::Json)?;
+        let manifest_toml = manifest.to_toml_string()?;
+        Ok(PublishedVersion {
+            version: entry.version.clone(),
+            kind: entry.kind,
+            sha256: entry.sha256.clone(),
+            artifact: entry.artifact.clone(),
+            manifest_toml,
+            targets: entry.targets.clone(),
+            yanked: entry.yanked,
+        })
     }
 
     /// Returns the newest newer, non-yanked version permitted by the upgrade policy.
@@ -751,29 +1310,48 @@ impl RegistryClient {
         current_version: &str,
         allow_major: bool,
     ) -> Outcome<Option<PublishedVersion>> {
+        match self.latest_compatible_version_optional(id, current_version, allow_major)? {
+            Some(ver) => Ok(Some(ver)),
+            None if self.show_optional(id)?.is_some() => Ok(None),
+            None => Err(CoreError::Registry(format!(
+                "missing package index for {}",
+                id.as_str()
+            ))),
+        }
+    }
+
+    /// Returns the newest newer, non-yanked version if `id` exists in this registry (`Ok(None)` if absent).
+    pub fn latest_compatible_version_optional(
+        &self,
+        id: &PackageId,
+        current_version: &str,
+        allow_major: bool,
+    ) -> Outcome<Option<PublishedVersion>> {
         let current = Version::parse(current_version).map_err(|e| {
             CoreError::Registry(format!("invalid current version {current_version:?}: {e}"))
         })?;
-        let index = self.show(id)?;
-        if index.id != *id {
-            return Err(CoreError::Registry(format!(
-                "index id mismatch: expected {}, got {}",
-                id, index.id
-            )));
+        let shard_rel = index_shard_rel_path(id);
+        if let Some(raw_ndjson) = self.fetch_text_optional(&shard_rel)? {
+            let entries = decode_ndjson_versions(&raw_ndjson)?;
+            let selected = entries
+                .into_iter()
+                .filter(|entry| !entry.yanked)
+                .filter_map(|entry| Version::parse(&entry.version).ok().map(|v| (v, entry)))
+                .filter(|(version, _)| is_compatible_upgrade(version, &current, allow_major))
+                .max_by(|a, b| a.0.cmp(&b.0))
+                .map(|(_, entry)| entry);
+            return selected
+                .map(|entry| self.hydrate_flat_version(&entry))
+                .transpose();
         }
-        Ok(index
-            .versions
-            .into_iter()
-            .filter(|entry| !entry.yanked)
-            .filter_map(|entry| Version::parse(&entry.version).ok().map(|v| (v, entry)))
-            .filter(|(version, _)| {
-                version > &current
-                    && (allow_major
-                        || (version.major == current.major
-                            && (current.major != 0 || version.minor == current.minor)))
-            })
-            .max_by(|a, b| a.0.cmp(&b.0))
-            .map(|(_, entry)| entry))
+
+        let rel = legacy_index_rel_path(id);
+        let Some(text) = self.fetch_text_optional(&rel)? else {
+            return Ok(None);
+        };
+        let index: PackageIndex = toml::from_str(&text)
+            .map_err(|e| CoreError::Registry(format!("invalid package index {rel}: {e}")))?;
+        select_latest_compatible(index, id, current_version, allow_major)
     }
 
     /// Resolves `id` (optionally constrained by `version_req`) for `target`,
@@ -855,12 +1433,19 @@ impl RegistryClient {
         if matches!(
             manifest.package.kind,
             PackageKind::Meta | PackageKind::External
-        ) && sha256_hex(selected.manifest_toml.as_bytes()) != selected.sha256
-        {
-            return Err(CoreError::Registry(format!(
-                "manifest sha256 mismatch in registry index for {} {}",
-                id, selected.version
-            )));
+        ) {
+            let valid_sha = if selected.artifact.ends_with(".json") {
+                self.fetch_bytes_optional(&selected.artifact)?
+                    .is_some_and(|bytes| sha256_hex(&bytes) == selected.sha256)
+            } else {
+                sha256_hex(selected.manifest_toml.as_bytes()) == selected.sha256
+            };
+            if !valid_sha {
+                return Err(CoreError::Registry(format!(
+                    "manifest sha256 mismatch in registry index for {} {}",
+                    id, selected.version
+                )));
+            }
         }
 
         match manifest.package.kind {
@@ -923,77 +1508,246 @@ impl RegistryClient {
     }
 
     fn fetch_text(&self, rel: &str) -> Outcome<String> {
+        match self.fetch_text_optional(rel)? {
+            Some(text) => Ok(text),
+            None => Err(CoreError::Registry(match self {
+                Self::Local(root) => format!("missing registry path {}", root.join(rel).display()),
+                Self::Https(base) => {
+                    format!(
+                        "missing registry URL {base}/{}",
+                        rel.trim_start_matches('/')
+                    )
+                }
+            })),
+        }
+    }
+
+    fn fetch_bytes_optional(&self, rel: &str) -> Outcome<Option<Vec<u8>>> {
         match self {
             Self::Local(root) => {
                 let path = root.join(rel);
                 if !path.is_file() {
-                    return Err(CoreError::Registry(format!(
-                        "missing registry path {}",
-                        path.display()
-                    )));
+                    return Ok(None);
                 }
-                Ok(fs::read_to_string(path)?)
+                Ok(Some(fs::read(path)?))
             }
             Self::Https(base) => {
-                let mut current = format!("{base}/{}", rel.trim_start_matches('/'));
-                let config = ureq::Agent::config_builder()
-                    .timeout_global(Some(Duration::from_secs(30)))
-                    .max_redirects(0)
-                    .build();
-                let agent = ureq::Agent::new_with_config(config);
-                for hop in 0..=5 {
-                    if !current.starts_with("https://") {
-                        return Err(CoreError::Registry(format!(
-                            "refusing non-HTTPS registry URL: {current}"
-                        )));
-                    }
-                    let resp = agent.get(&current).call().map_err(|e| {
-                        CoreError::Registry(format!("HTTPS fetch failed for {current}: {e}"))
-                    })?;
-                    if resp.status().is_redirection() {
-                        if hop == 5 {
-                            return Err(CoreError::Registry(
-                                "too many HTTPS redirects from registry".to_owned(),
-                            ));
-                        }
-                        let loc = resp
-                            .headers()
-                            .get("location")
-                            .and_then(|v| v.to_str().ok())
-                            .ok_or_else(|| {
-                                CoreError::Registry("redirect missing Location header".to_owned())
-                            })?;
-                        if !loc.starts_with("https://") {
-                            return Err(CoreError::Registry(format!(
-                                "refusing registry redirect away from HTTPS: {loc}"
-                            )));
-                        }
-                        current = loc.to_owned();
-                        continue;
-                    }
-                    let mut buf = Vec::new();
-                    resp.into_body()
-                        .into_reader()
-                        .take(MAX_FETCH_BYTES + 1)
-                        .read_to_end(&mut buf)?;
-                    if buf.len() as u64 > MAX_FETCH_BYTES {
-                        return Err(CoreError::Registry(
-                            "registry index exceeds size limit".to_owned(),
-                        ));
-                    }
-                    return String::from_utf8(buf).map_err(|_| {
-                        CoreError::Registry("registry document is not UTF-8".to_owned())
-                    });
-                }
-                Err(CoreError::Registry(
-                    "registry HTTPS redirect loop exceeded".to_owned(),
-                ))
+                fetch_https_bytes_optional(&format!("{base}/{}", rel.trim_start_matches('/')))
             }
         }
     }
+
+    fn fetch_text_optional(&self, rel: &str) -> Outcome<Option<String>> {
+        let Some(bytes) = self.fetch_bytes_optional(rel)? else {
+            return Ok(None);
+        };
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| CoreError::Registry("registry document is not UTF-8".to_owned()))
+    }
 }
 
-fn index_rel_path(id: &PackageId) -> String {
+fn fetch_https_bytes_optional(url: &str) -> Outcome<Option<Vec<u8>>> {
+    let mut current = url.to_owned();
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(30)))
+        .max_redirects(0)
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
+    for hop in 0..=5 {
+        if !current.starts_with("https://") {
+            return Err(CoreError::Registry(format!(
+                "refusing non-HTTPS registry URL: {current}"
+            )));
+        }
+        let resp = match agent.get(&current).call() {
+            Ok(resp) => resp,
+            Err(ureq::Error::StatusCode(404)) => return Ok(None),
+            Err(e) => {
+                return Err(CoreError::Registry(format!(
+                    "HTTPS fetch failed for {current}: {e}"
+                )));
+            }
+        };
+        if resp.status().is_redirection() {
+            if hop == 5 {
+                return Err(CoreError::Registry(
+                    "too many HTTPS redirects from registry".to_owned(),
+                ));
+            }
+            let loc = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    CoreError::Registry("redirect missing Location header".to_owned())
+                })?;
+            if !loc.starts_with("https://") {
+                return Err(CoreError::Registry(format!(
+                    "refusing registry redirect away from HTTPS: {loc}"
+                )));
+            }
+            current = loc.to_owned();
+            continue;
+        }
+        let mut buf = Vec::new();
+        resp.into_body()
+            .into_reader()
+            .take(MAX_FETCH_BYTES + 1)
+            .read_to_end(&mut buf)?;
+        if buf.len() as u64 > MAX_FETCH_BYTES {
+            return Err(CoreError::Registry(
+                "registry index exceeds size limit".to_owned(),
+            ));
+        }
+        return Ok(Some(buf));
+    }
+    Err(CoreError::Registry(
+        "registry HTTPS redirect loop exceeded".to_owned(),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ApiSearchResponse {
+    Wrapped { packages: Vec<ApiSearchItem> },
+    List(Vec<ApiSearchItem>),
+}
+
+#[derive(Deserialize)]
+struct ApiSearchItem {
+    id: PackageId,
+    name: String,
+    kind: PackageKind,
+    #[serde(alias = "latest_version")]
+    latest: String,
+    #[serde(default, alias = "description")]
+    summary: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+fn try_https_api_search(
+    feed_base: &str,
+    api: &ApiProtocolSpec,
+    query: &str,
+) -> Outcome<Option<Vec<RegistrySummary>>> {
+    let api_base = if api.base_url.starts_with("https://") {
+        api.base_url.trim_end_matches('/').to_owned()
+    } else if api.base_url.trim().is_empty() || api.base_url.trim() == "." {
+        feed_base.to_owned()
+    } else {
+        format!(
+            "{}/{}",
+            feed_base.trim_end_matches('/'),
+            api.base_url.trim_start_matches('/').trim_end_matches('/')
+        )
+    };
+    let search_path = api.search.trim_start_matches('/');
+    let url = format!(
+        "{api_base}/{search_path}?q={}",
+        encode_query_component(query.trim())
+    );
+    let Some(bytes) = fetch_https_bytes_optional(&url)? else {
+        return Ok(None);
+    };
+    let parsed: ApiSearchResponse = serde_json::from_slice(&bytes)
+        .map_err(|e| CoreError::Registry(format!("invalid API search response: {e}")))?;
+    let items = match parsed {
+        ApiSearchResponse::Wrapped { packages } | ApiSearchResponse::List(packages) => packages,
+    };
+    Ok(Some(
+        items
+            .into_iter()
+            .map(|item| RegistrySummary {
+                id: item.id,
+                name: item.name,
+                kind: item.kind,
+                latest_version: item.latest,
+                description: item.summary,
+                tags: item.tags,
+            })
+            .collect(),
+    ))
+}
+
+fn encode_query_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn check_feed_expiry(feed: &FeedDescriptor) -> Outcome<()> {
+    if let Some(ref expires_at) = feed.expires_at {
+        let exp_epoch = parse_rfc3339_utc(expires_at)?;
+        if now_epoch_secs() > exp_epoch {
+            return Err(CoreError::Registry(format!(
+                "feed snapshot expired at {expires_at}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn compute_highest_risk(manifest: &VaelManifest) -> String {
+    let probes = [
+        (TargetOs::Linux, TargetArch::X86_64),
+        (TargetOs::Macos, TargetArch::Aarch64),
+        (TargetOs::Windows, TargetArch::X86_64),
+    ];
+    let mut highest = DemandRisk::Low;
+    for (os, arch) in probes {
+        if let Ok(triple) = TargetTriple::new(os, arch, None) {
+            let risk = manifest
+                .demands_report(InstallScope::User, &triple)
+                .highest_risk;
+            if risk > highest {
+                highest = risk;
+            }
+        }
+    }
+    highest.as_str().to_owned()
+}
+
+fn is_compatible_upgrade(candidate: &Version, current: &Version, allow_major: bool) -> bool {
+    candidate > current
+        && (allow_major
+            || (candidate.major == current.major
+                && (current.major != 0 || candidate.minor == current.minor)))
+}
+
+fn select_latest_compatible(
+    index: PackageIndex,
+    id: &PackageId,
+    current_version: &str,
+    allow_major: bool,
+) -> Outcome<Option<PublishedVersion>> {
+    let current = Version::parse(current_version).map_err(|e| {
+        CoreError::Registry(format!("invalid current version {current_version:?}: {e}"))
+    })?;
+    if index.id != *id {
+        return Err(CoreError::Registry(format!(
+            "index id mismatch: expected {}, got {}",
+            id, index.id
+        )));
+    }
+    Ok(index
+        .versions
+        .into_iter()
+        .filter(|entry| !entry.yanked)
+        .filter_map(|entry| Version::parse(&entry.version).ok().map(|v| (v, entry)))
+        .filter(|(version, _)| is_compatible_upgrade(version, &current, allow_major))
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, entry)| entry))
+}
+
+fn legacy_index_rel_path(id: &PackageId) -> String {
     let prefix = id.as_str().chars().next().unwrap_or('_');
     format!("index/{prefix}/{}.toml", id.as_str())
 }
@@ -1007,6 +1761,19 @@ fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Outcome<T> {
 fn write_toml<T: Serialize>(path: &Path, value: &T) -> Outcome<()> {
     let raw = toml::to_string_pretty(value)
         .map_err(|e| CoreError::Registry(format!("failed to serialize TOML: {e}")))?;
+    fs::write(path, raw)?;
+    Ok(())
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Outcome<T> {
+    let raw = fs::read(path)?;
+    serde_json::from_slice(&raw)
+        .map_err(|e| CoreError::Registry(format!("failed to parse {}: {e}", path.display())))
+}
+
+fn write_json<T: Serialize>(path: &Path, value: &T) -> Outcome<()> {
+    let raw = serde_json::to_vec_pretty(value)
+        .map_err(|e| CoreError::Registry(format!("failed to serialize JSON: {e}")))?;
     fs::write(path, raw)?;
     Ok(())
 }

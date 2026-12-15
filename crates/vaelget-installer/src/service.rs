@@ -332,22 +332,28 @@ fn resolve_service_exec(
     exec_ref: &str,
     target_os: TargetOs,
 ) -> Outcome<PathBuf> {
-    if let Some(app_rel) = exec_ref.strip_prefix("app:") {
-        Ok(roots.get(SafeRoot::App).join(app_rel))
+    let (base_dir, rel) = if let Some(app_rel) = exec_ref.strip_prefix("app:") {
+        (roots.get(SafeRoot::App), app_rel)
     } else {
-        let bin_name = exec_ref.strip_prefix("bin:").unwrap_or(exec_ref);
-        let mut p = roots.get(SafeRoot::Bin).join(bin_name);
-        if target_os == TargetOs::Windows && !p.exists() {
-            let lower = bin_name.to_ascii_lowercase();
-            if !(lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat")) {
-                let exe_candidate = roots.get(SafeRoot::Bin).join(format!("{bin_name}.exe"));
-                if exe_candidate.exists() {
-                    p = exe_candidate;
+        (
+            roots.get(SafeRoot::Bin),
+            exec_ref.strip_prefix("bin:").unwrap_or(exec_ref),
+        )
+    };
+    let mut p = base_dir.join(rel);
+    if target_os == TargetOs::Windows && !p.exists() {
+        let lower = rel.to_ascii_lowercase();
+        if !(lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat")) {
+            for ext in [".exe", ".cmd", ".bat"] {
+                let candidate = base_dir.join(format!("{rel}{ext}"));
+                if candidate.exists() {
+                    p = candidate;
+                    break;
                 }
             }
         }
-        Ok(p)
     }
+    Ok(p)
 }
 
 fn render_systemd_service(

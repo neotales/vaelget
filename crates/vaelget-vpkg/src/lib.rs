@@ -145,6 +145,21 @@ impl VpkgBuilder {
         })
     }
 
+    /// Starts building a `.vpkg` archive embedding a canonical `vpkg.json` manifest.
+    pub fn from_manifest_json(manifest: VaelManifest) -> Outcome<Self> {
+        manifest.validate()?;
+        let manifest_json = manifest.to_json_string()?;
+        let manifest_toml = manifest.to_toml_string()?;
+        let mut entries = BTreeMap::new();
+        entries.insert("vpkg.json".to_owned(), (manifest_json.into_bytes(), false));
+        Ok(Self {
+            manifest,
+            manifest_toml,
+            entries,
+            compression_level: DEFAULT_ZSTD_LEVEL,
+        })
+    }
+
     /// Builds a single-binary `.vpkg` package in memory without requiring a `vpkg.toml` file.
     pub fn for_binary(
         id: PackageId,
@@ -359,7 +374,7 @@ impl VpkgBuilder {
 
         let payload_count = final_entries
             .keys()
-            .filter(|k| *k != "CHECKSUMS.sha256" && *k != "vpkg.toml")
+            .filter(|k| *k != "CHECKSUMS.sha256" && *k != "vpkg.toml" && *k != "vpkg.json")
             .count();
 
         let metadata = VpkgMetadata {
@@ -409,11 +424,21 @@ impl VpkgBuilder {
                 continue;
             }
             let name = src.strip_prefix("bin/").unwrap_or(&src);
-            let present = self.entries.contains_key(&format!("bin/{name}"))
-                || self.entries.contains_key(&src)
-                || (!name.ends_with(".exe")
-                    && (self.entries.contains_key(&format!("bin/{name}.exe"))
-                        || self.entries.contains_key(&format!("{name}.exe"))));
+            let mut present = self.entries.contains_key(&format!("bin/{name}"))
+                || self.entries.contains_key(&src);
+            if !present && windows_exec_ext(name).is_none() {
+                for ext in [".exe", ".cmd", ".bat"] {
+                    let candidate_bin = format!("bin/{name}{ext}");
+                    let candidate_raw = format!("{src}{ext}");
+                    if self.entries.keys().any(|k| {
+                        k.eq_ignore_ascii_case(&candidate_bin)
+                            || k.eq_ignore_ascii_case(&candidate_raw)
+                    }) {
+                        present = true;
+                        break;
+                    }
+                }
+            }
             if spec.os.is_some() || spec.arch.is_some() {
                 filtered_total += 1;
                 filtered_matched += usize::from(present);
@@ -493,6 +518,19 @@ impl VpkgBuilder {
     }
 }
 
+fn windows_exec_ext(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".exe") {
+        Some(".exe")
+    } else if lower.ends_with(".cmd") {
+        Some(".cmd")
+    } else if lower.ends_with(".bat") {
+        Some(".bat")
+    } else {
+        None
+    }
+}
+
 /// Returns the artifact path with `.sig` appended.
 pub fn signature_path_for(artifact: &Path) -> PathBuf {
     let mut path = artifact.as_os_str().to_os_string();
@@ -565,24 +603,69 @@ pub fn verify_bytes_signature(
     ))
 }
 
+/// Ordered list of declarative manifest filenames recognized inside a source directory.
+const DECLARATIVE_MANIFEST_FILENAMES: &[&str] =
+    &["vpkg.json", "vpkg.toml", "vpkg.yaml", "vpkg.yml"];
+
+/// Finds the highest-precedence declarative manifest file inside `source_dir` (`vpkg.json` >
+/// `vpkg.toml` > `vpkg.yaml` > `vpkg.yml`), refusing symlinks.
+pub fn discover_declarative_manifest(source_dir: &Path) -> Option<PathBuf> {
+    for name in DECLARATIVE_MANIFEST_FILENAMES {
+        let candidate = source_dir.join(name);
+        if fs::symlink_metadata(&candidate)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// Packs `source_dir` into a deterministic `.vpkg` archive at `output_vpkg`.
 ///
 /// Expected layout inside `source_dir`:
-/// - `vpkg.toml` (mandatory [`VaelManifest`])
+/// - Declarative manifest (`vpkg.json`, `vpkg.toml`, `vpkg.yaml`, or `vpkg.yml`)
 /// - `bin/...` (optional executable binaries; only valid for `kind = "package"`)
 /// - `files/...` (optional non-binary payload files; only valid for `kind = "package"`)
 /// - `scripts/...` (optional `vaeljs-lite` scripts; valid for `kind = "package"` and `kind = "external"`)
+///
+/// `vpkg.json`, `vpkg.yaml`, and `vpkg.yml` sources are consolidated as canonical `vpkg.json`
+/// inside the archive; `vpkg.toml` preserves exact manifest bytes for reproducible builds.
 pub fn pack(source_dir: &Path, output_vpkg: &Path) -> Outcome<VpkgMetadata> {
-    let manifest_path = source_dir.join("vpkg.toml");
-    if !manifest_path.is_file() {
-        return Err(CoreError::Archive(format!(
-            "missing vpkg.toml in {}",
+    let manifest_path = discover_declarative_manifest(source_dir).ok_or_else(|| {
+        CoreError::Archive(format!(
+            "missing vpkg.json/vpkg.toml/vpkg.yaml in {}",
             source_dir.display()
-        )));
-    }
-    let manifest_raw = fs::read_to_string(&manifest_path)?;
-    let mut builder = VpkgBuilder::from_toml(manifest_raw)?;
+        ))
+    })?;
+    let mut builder = if manifest_path.file_name().and_then(|s| s.to_str()) == Some("vpkg.toml") {
+        let manifest_raw = fs::read_to_string(&manifest_path)?;
+        VpkgBuilder::from_toml(manifest_raw)?
+    } else {
+        let manifest_raw = fs::read_to_string(&manifest_path)?;
+        let format = ManifestFormat::from_path(&manifest_path)?;
+        let manifest = VaelManifest::parse(&manifest_raw, format)?;
+        VpkgBuilder::from_manifest_json(manifest)?
+    };
+    attach_source_dirs_and_write(&mut builder, source_dir, output_vpkg)
+}
 
+/// Packs an already-evaluated [`VaelManifest`] with `bin/`, `files/`, and `scripts/` from
+/// `source_dir` into `output_vpkg` using canonical `vpkg.json`.
+pub fn pack_manifest_json(
+    manifest: VaelManifest,
+    source_dir: &Path,
+    output_vpkg: &Path,
+) -> Outcome<VpkgMetadata> {
+    let mut builder = VpkgBuilder::from_manifest_json(manifest)?;
+    attach_source_dirs_and_write(&mut builder, source_dir, output_vpkg)
+}
+
+fn attach_source_dirs_and_write(
+    builder: &mut VpkgBuilder,
+    source_dir: &Path,
+    output_vpkg: &Path,
+) -> Outcome<VpkgMetadata> {
     let bin_dir = source_dir.join("bin");
     if bin_dir.exists() {
         builder.add_bins_dir(&bin_dir)?;
@@ -637,12 +720,12 @@ pub fn inspect_bytes(raw_archive: &[u8]) -> Outcome<VpkgInspection> {
     let archive_sha256 = sha256_hex(raw_archive);
     let summary = stream_inspect_vpkg_entries(raw_archive)?;
 
-    let manifest_bytes = summary
-        .manifest_bytes
-        .ok_or_else(|| CoreError::Archive("missing vpkg.toml in .vpkg archive".to_owned()))?;
+    let (manifest_format, manifest_bytes) = summary.manifest_entry.ok_or_else(|| {
+        CoreError::Archive("missing vpkg.json/vpkg.toml in .vpkg archive".to_owned())
+    })?;
     let manifest_str = std::str::from_utf8(&manifest_bytes)
-        .map_err(|_| CoreError::Archive("vpkg.toml is not valid UTF-8".to_owned()))?;
-    let manifest = VaelManifest::parse(manifest_str, ManifestFormat::Toml)?;
+        .map_err(|_| CoreError::Archive("manifest in .vpkg is not valid UTF-8".to_owned()))?;
+    let manifest = VaelManifest::parse(manifest_str, manifest_format)?;
 
     let checksum_bytes = summary
         .checksums_bytes
@@ -686,13 +769,32 @@ pub fn verify_and_extract_bytes(
     }
 
     let entries = decode_vpkg_entries(raw_archive)?;
-    let manifest_bytes = entries
-        .get("vpkg.toml")
-        .ok_or_else(|| CoreError::Archive("missing vpkg.toml in .vpkg archive".to_owned()))?;
-    let manifest_toml = std::str::from_utf8(manifest_bytes)
-        .map_err(|_| CoreError::Archive("vpkg.toml is not valid UTF-8".to_owned()))?
-        .to_owned();
-    let manifest = VaelManifest::parse(&manifest_toml, ManifestFormat::Toml)?;
+    let (manifest_toml, manifest) = match (entries.get("vpkg.json"), entries.get("vpkg.toml")) {
+        (Some(_), Some(_)) => {
+            return Err(CoreError::Archive(
+                "archive cannot contain both vpkg.json and vpkg.toml".to_owned(),
+            ));
+        }
+        (Some(json_bytes), None) => {
+            let manifest_json = std::str::from_utf8(json_bytes)
+                .map_err(|_| CoreError::Archive("vpkg.json is not valid UTF-8".to_owned()))?;
+            let manifest = VaelManifest::parse(manifest_json, ManifestFormat::Json)?;
+            let manifest_toml = manifest.to_toml_string()?;
+            (manifest_toml, manifest)
+        }
+        (None, Some(toml_bytes)) => {
+            let manifest_toml = std::str::from_utf8(toml_bytes)
+                .map_err(|_| CoreError::Archive("vpkg.toml is not valid UTF-8".to_owned()))?
+                .to_owned();
+            let manifest = VaelManifest::parse(&manifest_toml, ManifestFormat::Toml)?;
+            (manifest_toml, manifest)
+        }
+        (None, None) => {
+            return Err(CoreError::Archive(
+                "missing vpkg.json/vpkg.toml in .vpkg archive".to_owned(),
+            ));
+        }
+    };
 
     let _checksums = parse_and_verify_checksums(&entries)?;
 
@@ -708,7 +810,7 @@ pub fn verify_and_extract_bytes(
                 "case-insensitive path collision in .vpkg: {rel}"
             )));
         }
-        if rel == "vpkg.toml" || rel == "CHECKSUMS.sha256" {
+        if rel == "vpkg.json" || rel == "vpkg.toml" || rel == "CHECKSUMS.sha256" {
             continue;
         }
         if let Some(stripped) = rel.strip_prefix("bin/") {
@@ -849,7 +951,7 @@ fn ensure_real_directory(dir: &Path) -> Outcome<()> {
 struct StreamInspectionSummary {
     entries: BTreeSet<String>,
     observed_digests: BTreeMap<String, String>,
-    manifest_bytes: Option<Vec<u8>>,
+    manifest_entry: Option<(ManifestFormat, Vec<u8>)>,
     checksums_bytes: Option<Vec<u8>>,
 }
 
@@ -876,7 +978,7 @@ fn stream_inspect_vpkg_entries(raw_archive: &[u8]) -> Outcome<StreamInspectionSu
     let mut entries = BTreeSet::new();
     let mut seen_lower = BTreeSet::new();
     let mut observed_digests = BTreeMap::new();
-    let mut manifest_bytes = None;
+    let mut manifest_entry = None;
     let mut checksums_bytes = None;
     let mut total_bytes = 0u64;
     let mut chunk = [0u8; 64 * 1024];
@@ -920,11 +1022,11 @@ fn stream_inspect_vpkg_entries(raw_archive: &[u8]) -> Outcome<StreamInspectionSu
             ));
         }
 
-        if norm == "vpkg.toml" || norm == "CHECKSUMS.sha256" {
-            let cap = if norm == "vpkg.toml" {
-                MAX_MANIFEST_ENTRY_BYTES
-            } else {
+        if norm == "vpkg.json" || norm == "vpkg.toml" || norm == "CHECKSUMS.sha256" {
+            let cap = if norm == "CHECKSUMS.sha256" {
                 MAX_CHECKSUMS_ENTRY_BYTES
+            } else {
+                MAX_MANIFEST_ENTRY_BYTES
             };
             let mut buf = Vec::new();
             (&mut entry).take(cap + 1).read_to_end(&mut buf)?;
@@ -940,9 +1042,19 @@ fn stream_inspect_vpkg_entries(raw_archive: &[u8]) -> Outcome<StreamInspectionSu
                 ));
             }
             check_vpkg_bomb_ratio(compressed_len, total_bytes)?;
-            if norm == "vpkg.toml" {
+            if norm == "vpkg.json" || norm == "vpkg.toml" {
+                if manifest_entry.is_some() {
+                    return Err(CoreError::Archive(
+                        "archive cannot contain both vpkg.json and vpkg.toml".to_owned(),
+                    ));
+                }
+                let fmt = if norm == "vpkg.json" {
+                    ManifestFormat::Json
+                } else {
+                    ManifestFormat::Toml
+                };
                 observed_digests.insert(norm, sha256_hex(&buf));
-                manifest_bytes = Some(buf);
+                manifest_entry = Some((fmt, buf));
             } else {
                 checksums_bytes = Some(buf);
             }
@@ -977,21 +1089,22 @@ fn stream_inspect_vpkg_entries(raw_archive: &[u8]) -> Outcome<StreamInspectionSu
     Ok(StreamInspectionSummary {
         entries,
         observed_digests,
-        manifest_bytes,
+        manifest_entry,
         checksums_bytes,
     })
 }
 
 fn validate_archive_entry_path(raw_path: &Path) -> Outcome<String> {
     let norm = normalize_tar_rel_path(raw_path)?;
-    if norm != "vpkg.toml"
+    if norm != "vpkg.json"
+        && norm != "vpkg.toml"
         && norm != "CHECKSUMS.sha256"
         && !norm.starts_with("bin/")
         && !norm.starts_with("files/")
         && !norm.starts_with("scripts/")
     {
         return Err(CoreError::Archive(format!(
-            "unexpected entry outside vpkg.toml/bin/files/scripts in .vpkg: {norm}"
+            "unexpected entry outside vpkg.json/vpkg.toml/bin/files/scripts in .vpkg: {norm}"
         )));
     }
     reject_files_bin_entry(&norm)?;

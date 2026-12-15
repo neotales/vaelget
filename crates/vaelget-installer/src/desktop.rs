@@ -54,21 +54,24 @@ pub struct FileExtensionEntry<'a> {
 
 /// Resolves an executable reference (`app:<rel>`, `bin:<name>`, or `<name>`) against [`PlatformRoots`].
 pub fn resolve_launcher_exec(roots: &PlatformRoots, exec_ref: &str, target_os: TargetOs) -> String {
-    if let Some(app_rel) = exec_ref.strip_prefix("app:") {
-        return roots
-            .get(SafeRoot::App)
-            .join(app_rel)
-            .to_string_lossy()
-            .into_owned();
-    }
-    let bin_name = exec_ref.strip_prefix("bin:").unwrap_or(exec_ref);
-    let mut candidate = roots.get(SafeRoot::Bin).join(bin_name);
+    let (base_dir, rel) = if let Some(app_rel) = exec_ref.strip_prefix("app:") {
+        (roots.get(SafeRoot::App), app_rel)
+    } else {
+        (
+            roots.get(SafeRoot::Bin),
+            exec_ref.strip_prefix("bin:").unwrap_or(exec_ref),
+        )
+    };
+    let mut candidate = base_dir.join(rel);
     if target_os == TargetOs::Windows && !candidate.exists() {
-        let lower = bin_name.to_ascii_lowercase();
+        let lower = rel.to_ascii_lowercase();
         if !(lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat")) {
-            let exe_cand = roots.get(SafeRoot::Bin).join(format!("{bin_name}.exe"));
-            if exe_cand.exists() {
-                candidate = exe_cand;
+            for ext in [".exe", ".cmd", ".bat"] {
+                let probed = base_dir.join(format!("{rel}{ext}"));
+                if probed.exists() {
+                    candidate = probed;
+                    break;
+                }
             }
         }
     }

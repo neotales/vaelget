@@ -1212,12 +1212,14 @@ fn validate_script_path(path: &str, field: &str) -> Outcome<()> {
     validate_relative_path(path)?;
     let lower = path.to_ascii_lowercase();
     if !(lower.ends_with(".js")
+        || lower.ends_with(".vjs")
         || lower.ends_with(".mjs")
         || lower.ends_with(".ts")
+        || lower.ends_with(".vts")
         || lower.ends_with(".mts"))
     {
         return Err(CoreError::Manifest(format!(
-            "{field} must point to a .js, .mjs, .ts, or .mts file"
+            "{field} must point to a .vts, .ts, .mts, .vjs, .js, or .mjs file"
         )));
     }
     Ok(())

@@ -1,0 +1,17 @@
+# Concise host config: Vaelget only reads the `packages` section
+# (or the whole file as a concise profile); sibling host keys are ignored.
+# Try: vget validate vaelenv.yaml --section packages
+#      vget render vaelenv.yaml --section packages --format json
+#      vget --project . apply vaelenv.yaml --section packages --diff
+env:
+  EDITOR: nvim
+tasks:
+  bootstrap: vget apply vaelenv.yaml --section packages
+
+packages:
+  - ripgrep@14.1.0
+  - brew:jq
+  - id: macos-only-tool
+    provider: brew
+    package: hidden-tool
+    os: macos

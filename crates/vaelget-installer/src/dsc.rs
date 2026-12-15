@@ -647,6 +647,9 @@ pub struct DscExecuteOptions {
     pub run_id: String,
     /// Optional source profile path.
     pub profile_path: Option<String>,
+    /// Optional profile section (`--section`) used for this run, persisted
+    /// so manual resume can recover it.
+    pub profile_section: Option<String>,
     /// Policy for handling required reboots.
     pub reboot_policy: RebootPolicy,
     /// Resume an existing checkpoint instead of creating a run.
@@ -710,15 +713,32 @@ pub fn verify_dsc_reboot_barrier(
 }
 
 /// Validate and order the profile. Steps with filtered prerequisites are also skipped.
+///
+/// Delegates to [`plan_machine_profile_with_default_scope`] using
+/// `profile.defaults.scope` as the default scope, so `profile_sha256` is
+/// identical to planning with that scope explicitly.
 pub fn plan_machine_profile(
     profile: &MachineProfile,
     target: &TargetTriple,
     executor: &impl DscStepExecutor,
 ) -> Outcome<DscPlan> {
+    plan_machine_profile_with_default_scope(profile, target, profile.defaults.scope, executor)
+}
+
+/// Validate and order the profile using `default_scope` for packages that omit
+/// an explicit scope. Provider-aware resolution may override `default_scope`
+/// for providers that do not support it. Steps with filtered prerequisites
+/// are also skipped.
+pub fn plan_machine_profile_with_default_scope(
+    profile: &MachineProfile,
+    target: &TargetTriple,
+    default_scope: InstallScope,
+    executor: &impl DscStepExecutor,
+) -> Outcome<DscPlan> {
     let mut steps = Vec::new();
     let mut filtered = std::collections::BTreeSet::new();
     for spec in profile.ordered_packages()? {
-        let scope = spec.scope.unwrap_or(profile.defaults.scope);
+        let scope = spec.effective_scope(default_scope)?;
         let matches = spec
             .os
             .as_ref()

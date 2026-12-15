@@ -461,3 +461,105 @@ os = ["windows"]
     .unwrap();
     assert!(pack(&src, &tmp.path().join("filtered-missing.vpkg")).is_err());
 }
+
+#[test]
+fn canonical_vpkg_json_packs_from_yaml_and_rejects_dual_manifests() {
+    use vaelget_core::{PackageId, sha256_hex};
+    use vaelget_manifest::VaelManifest;
+    use vaelget_vpkg::{VpkgBuilder, inspect, pack, verify_and_extract};
+
+    let tmp = tempdir().unwrap();
+    let yaml_src = tmp.path().join("yaml-pkg");
+    fs::create_dir_all(yaml_src.join("bin")).unwrap();
+    fs::write(yaml_src.join("bin/demo"), b"#!/bin/sh\necho hi\n").unwrap();
+    fs::write(
+        yaml_src.join("vpkg.yaml"),
+        "schema_version: 1\npackage:\n  id: yaml-demo\n  version: 1.0.0\ninstall:\n  bin: bin/demo\n",
+    )
+    .unwrap();
+
+    let vpkg_path = tmp.path().join("yaml-demo.vpkg");
+    let meta = pack(&yaml_src, &vpkg_path).unwrap();
+    assert_eq!(meta.id, PackageId::new("yaml-demo").unwrap());
+    let inspected = inspect(&vpkg_path).unwrap();
+    assert!(inspected.entries.contains(&"vpkg.json".to_owned()));
+    assert!(!inspected.entries.contains(&"vpkg.toml".to_owned()));
+
+    let stage = tmp.path().join("stage");
+    let unpacked = verify_and_extract(&vpkg_path, Some(&meta.sha256), &stage).unwrap();
+    assert_eq!(unpacked.manifest.package.id.as_str(), "yaml-demo");
+    assert_eq!(unpacked.bin_files, vec!["demo"]);
+
+    // Builder::from_manifest_json directly works cleanly too.
+    let mut direct = VpkgBuilder::from_manifest_json(
+        VaelManifest::from_file(&yaml_src.join("vpkg.yaml")).unwrap(),
+    )
+    .unwrap();
+    direct.add_bin("demo", b"bin".as_slice()).unwrap();
+    let direct_path = tmp.path().join("direct.vpkg");
+    direct.write_file(&direct_path).unwrap();
+    assert!(
+        inspect(&direct_path)
+            .unwrap()
+            .entries
+            .contains(&"vpkg.json".to_owned())
+    );
+
+    // Manually crafted archive containing both vpkg.json and vpkg.toml must fail closed.
+    let json_bytes = br#"{"schema_version":1,"package":{"id":"dual","version":"1.0.0"}}"#;
+    let toml_bytes = b"[package]\nid = \"dual\"\nversion = \"1.0.0\"\n";
+    let checksums = format!(
+        "{}  vpkg.json\n{}  vpkg.toml\n",
+        sha256_hex(json_bytes),
+        sha256_hex(toml_bytes)
+    );
+    let dual_path = tmp.path().join("dual.vpkg");
+    let mut tar_bytes = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut tar_bytes);
+        for (path, contents) in [
+            ("CHECKSUMS.sha256", checksums.as_bytes()),
+            ("vpkg.json", json_bytes.as_slice()),
+            ("vpkg.toml", toml_bytes.as_slice()),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(contents.len() as u64);
+            header.set_mode(0o644);
+            header.set_uid(0);
+            header.set_gid(0);
+            header.set_mtime(0);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, path, Cursor::new(contents))
+                .unwrap();
+        }
+        builder.finish().unwrap();
+    }
+    let vpkg_bytes = zstd::stream::encode_all(Cursor::new(tar_bytes), 0).unwrap();
+    fs::write(&dual_path, vpkg_bytes).unwrap();
+    assert!(inspect(&dual_path).is_err());
+    assert!(verify_and_extract(&dual_path, None, &tmp.path().join("dual-stage")).is_err());
+}
+
+#[test]
+fn packs_extensionless_bins_when_windows_exe_cmd_or_bat_exists() {
+    for ext in [".exe", ".cmd", ".bat"] {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("winpkg");
+        fs::create_dir_all(src.join("bin")).unwrap();
+        fs::write(src.join(format!("bin/tool{ext}")), b"@echo off\r\n").unwrap();
+        fs::write(
+            src.join("vpkg.toml"),
+            "[package]\nid = \"winpkg\"\nversion = \"1.0.0\"\n[install]\nbin = \"bin/tool\"\n",
+        )
+        .unwrap();
+        let out = tmp.path().join("winpkg.vpkg");
+        pack(&src, &out).unwrap();
+        assert!(
+            inspect(&out)
+                .unwrap()
+                .entries
+                .contains(&format!("bin/tool{ext}"))
+        );
+    }
+}

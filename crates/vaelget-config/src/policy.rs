@@ -68,16 +68,22 @@ impl Default for VaelgetConfig {
     }
 }
 
-/// Package signature trust policy.
+/// Package and feed signature trust policy.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrustPolicy {
     /// Whether unsigned packages are forbidden.
     #[serde(default)]
     pub require_signatures: bool,
+    /// Whether unsigned feeds are forbidden when opening registries.
+    #[serde(default)]
+    pub require_signed_feeds: bool,
     /// Trusted public keys and their package scopes.
     #[serde(default)]
     pub trusted_keys: Vec<TrustedKeyEntry>,
+    /// Trusted public keys and their registry/feed scopes.
+    #[serde(default)]
+    pub trusted_feed_keys: Vec<TrustedFeedKeyEntry>,
 }
 
 /// Named public key with exact or trailing-wildcard package scopes.
@@ -91,6 +97,19 @@ pub struct TrustedKeyEntry {
     /// Exact package IDs or prefixes ending in `*`; empty trusts all packages.
     #[serde(default)]
     pub packages: Vec<String>,
+}
+
+/// Named public key with exact or trailing-wildcard registry/feed scopes.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedFeedKeyEntry {
+    /// Safe descriptive feed key name.
+    pub name: String,
+    /// Encoded Ed25519 public key.
+    pub public_key: String,
+    /// Exact feed URLs/paths/names or prefixes ending in `*`; empty trusts all feeds.
+    #[serde(default)]
+    pub feeds: Vec<String>,
 }
 
 impl TrustPolicy {
@@ -114,6 +133,36 @@ impl TrustPolicy {
         }
         Ok(keys)
     }
+
+    /// Returns feed verification keys whose scopes match `feed_location` or optional `feed_name`.
+    pub fn keys_for_feed(
+        &self,
+        feed_location: &str,
+        feed_name: Option<&str>,
+    ) -> Outcome<Vec<VerifyingKey>> {
+        let normalized_location = feed_location.trim_end_matches('/');
+        let mut keys = Vec::new();
+        for entry in &self.trusted_feed_keys {
+            validate_trusted_feed_key(entry)?;
+            if entry.feeds.is_empty()
+                || entry.feeds.iter().any(|pattern| {
+                    let pattern = pattern.trim_end_matches('/');
+                    matches_scope_pattern(pattern, normalized_location)
+                        || feed_name.is_some_and(|name| matches_scope_pattern(pattern, name))
+                })
+            {
+                keys.push(VerifyingKey::parse(&entry.public_key)?);
+            }
+        }
+        Ok(keys)
+    }
+}
+
+fn matches_scope_pattern(pattern: &str, candidate: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => candidate.starts_with(prefix),
+        None => candidate == pattern,
+    }
 }
 
 fn validate_trusted_key(entry: &TrustedKeyEntry) -> Outcome<()> {
@@ -126,6 +175,21 @@ fn validate_trusted_key(entry: &TrustedKeyEntry) -> Outcome<()> {
             }
         } else {
             PackageId::new(pattern)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_trusted_feed_key(entry: &TrustedFeedKeyEntry) -> Outcome<()> {
+    validate_safe_label(&entry.name, "trusted feed key name", 128)?;
+    VerifyingKey::parse(&entry.public_key)?;
+    for pattern in &entry.feeds {
+        let trimmed = pattern.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 512
+            || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(invalid("invalid trusted feed scope pattern"));
         }
     }
     Ok(())
@@ -231,6 +295,9 @@ impl VaelgetConfig {
         for entry in &self.trust.trusted_keys {
             validate_trusted_key(entry)?;
         }
+        for entry in &self.trust.trusted_feed_keys {
+            validate_trusted_feed_key(entry)?;
+        }
         if self.version != 1 {
             return Err(invalid("vaelget config version must equal 1"));
         }
@@ -299,7 +366,9 @@ allowed_external_hosts = []
 
 # [trust]
 # require_signatures = false
+# require_signed_feeds = false
 # trusted_keys = []
+# trusted_feed_keys = []
 "#
         .to_owned()
     }
@@ -334,5 +403,55 @@ pub fn load_vaelget_config(path: &Path) -> Outcome<VaelgetConfig> {
         Ok(raw) => parse_vaelget_config(&raw),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(VaelgetConfig::default()),
         Err(e) => Err(vaelget_core::CoreError::Io(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vaelget_core::SigningKeyPair;
+
+    #[test]
+    fn feed_trust_policy_scopes_and_validates_keys() {
+        let corp = SigningKeyPair::generate().unwrap().public_key();
+        let mirror = SigningKeyPair::generate().unwrap().public_key();
+        let toml_cfg = format!(
+            r#"version = 1
+
+[trust]
+require_signed_feeds = true
+
+[[trust.trusted_feed_keys]]
+name = "corp"
+public_key = "{}"
+feeds = ["https://feeds.corp.example/*", "corp-main"]
+
+[[trust.trusted_feed_keys]]
+name = "mirror"
+public_key = "{}"
+"#,
+            corp.to_encoded(),
+            mirror.to_encoded(),
+        );
+        let cfg = parse_vaelget_config(&toml_cfg).unwrap();
+        assert!(cfg.trust.require_signed_feeds);
+        assert_eq!(
+            cfg.trust
+                .keys_for_feed("https://feeds.corp.example/vaelget/", None)
+                .unwrap(),
+            vec![corp.clone(), mirror.clone()]
+        );
+        assert_eq!(
+            cfg.trust
+                .keys_for_feed("https://other.example/feed", Some("corp-main"))
+                .unwrap(),
+            vec![corp, mirror.clone()]
+        );
+        assert_eq!(
+            cfg.trust
+                .keys_for_feed("https://other.example/feed", Some("other"))
+                .unwrap(),
+            vec![mirror]
+        );
     }
 }

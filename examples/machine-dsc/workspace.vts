@@ -1,0 +1,21 @@
+// Concise scripted host config. Vaelget reads the `packages` section
+// (via the named export below, or via the default export's sibling
+// `packages`); other host fields (`env`, `tasks`) are ignored by `vget`.
+// Try: vget validate workspace.vts --section packages
+//      vget render workspace.vts --section packages --format toml
+//      vget --project . apply workspace.vts --section packages --diff
+
+const packages = [
+  "ripgrep@14.1.0",
+  "brew:jq",
+  { id: "macos-only-tool", provider: "brew", package: "hidden-tool", os: "macos" },
+];
+
+export default {
+  name: "workspace",
+  env: { EDITOR: "nvim" },
+  tasks: { bootstrap: "vget apply workspace.vts --section packages" },
+  packages,
+};
+
+export { packages };

@@ -542,6 +542,14 @@ impl VaelManifest {
 
         // 10. Warn if declarative launchers or services reference shared `bin:` executables not published by this package.
         if self.install.script.is_none() {
+            let strip_win_ext = |lower: &str| -> String {
+                lower
+                    .strip_suffix(".exe")
+                    .or_else(|| lower.strip_suffix(".cmd"))
+                    .or_else(|| lower.strip_suffix(".bat"))
+                    .unwrap_or(lower)
+                    .to_owned()
+            };
             let mut published_bins = BTreeSet::new();
             for entry in self.install.bin.iter().chain(self.install.bins.iter()) {
                 let spec = entry.to_spec();
@@ -550,10 +558,9 @@ impl VaelManifest {
                         spec.src.rsplit('/').next().unwrap_or(spec.src.as_str())
                     });
                     let lower = bin_name.to_ascii_lowercase();
-                    published_bins.insert(lower.clone());
-                    if let Some(stem) = lower.strip_suffix(".exe") {
-                        published_bins.insert(stem.to_owned());
-                    }
+                    let stem = strip_win_ext(&lower);
+                    published_bins.insert(lower);
+                    published_bins.insert(stem);
                 }
             }
             let is_owned_exec = |exec: &str| -> bool {
@@ -562,8 +569,8 @@ impl VaelManifest {
                 }
                 let raw = exec.strip_prefix("bin:").unwrap_or(exec);
                 let lower = raw.to_ascii_lowercase();
-                let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
-                published_bins.contains(&lower) || published_bins.contains(stem)
+                let stem = strip_win_ext(&lower);
+                published_bins.contains(&lower) || published_bins.contains(stem.as_str())
             };
 
             let mut unowned_service_refs = BTreeSet::new();

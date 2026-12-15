@@ -24,8 +24,11 @@ pub use demands::{
     diff_demands,
 };
 pub use machine::{
-    DesiredPackageSource, DesiredPackageSpec, EnsureState, MachineDefaults, MachineMetadata,
-    MachineProfile, MachineRegistryEntry, RebootBehavior, RebootPolicy,
+    DesiredPackageSource, DesiredPackageSpec, EnsureState, MAX_MACHINE_PROFILE_BYTES,
+    MAX_VALUE_DEPTH, MAX_VALUE_NODES, MachineDefaults, MachineMetadata, MachineParseOptions,
+    MachineProfile, MachineRegistryEntry, OspmScopeSupport, RebootBehavior, RebootPolicy,
+    SCOPES_GLOBAL_ONLY, SCOPES_PROJECT_USER_GLOBAL, SCOPES_USER_GLOBAL, SCOPES_USER_ONLY,
+    ospm_provider_scopes,
 };
 pub use schema::{
     ArchiveFormat, BinEntry, BinSpec, CompletionSpec, ConfigFileSpec, DependencySpec,

@@ -29,8 +29,8 @@ pub use config::{
     BundleFileMapping, BundlePackageEntry, CONFIG_FILENAMES, CONFIG_TYPES_DTS, ConfigEvalContext,
     ConfigOutputKind, EvaluatedBundle, EvaluatedConfig, EvaluatedConfigOutput, eval_config_file,
     eval_config_output_file, eval_config_output_source, eval_config_source,
-    eval_machine_config_file, eval_machine_config_source, find_config_script_in_dir,
-    is_config_script_path,
+    eval_machine_config_file, eval_machine_config_source, eval_machine_section_file,
+    eval_machine_section_source, find_config_script_in_dir, is_config_script_path,
 };
 
 const SDK_JS: &str = include_str!("sdk.js");
@@ -331,9 +331,16 @@ fn run_lifecycle_script(
         vfs.insert("/vaelget/sdk.js".to_owned(), SDK_JS.as_bytes().to_vec());
         for (rel, bytes) in extra_pkg_files {
             validate_relative_path(rel)?;
-            vfs.insert(format!("/pkg/{rel}"), bytes.clone());
+            let mapped = map_script_extension_if_vael(rel);
+            vfs.insert(
+                format!("/pkg/{mapped}"),
+                rewrite_vael_import_specifiers(bytes),
+            );
         }
-        vfs.insert(format!("/pkg/{normalized_script}"), script_source.to_vec());
+        vfs.insert(
+            format!("/pkg/{normalized_script}"),
+            rewrite_vael_import_specifiers(script_source),
+        );
         let runner_js = render_runner_js(
             "/vaelget/sdk.js",
             &format!("/pkg/{normalized_script}"),
@@ -378,19 +385,19 @@ fn run_lifecycle_script(
         fs::write(internal_dir.join("sdk.js"), SDK_JS.as_bytes())?;
 
         for (rel, bytes) in extra_pkg_files {
-            let safe_rel = validate_relative_path(rel)?;
+            let safe_rel = validate_relative_path(&map_script_extension_if_vael(rel))?;
             let dst = pkg_dir.join(safe_rel);
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::write(dst, bytes)?;
+            fs::write(dst, rewrite_vael_import_specifiers(bytes))?;
         }
         let script_rel = validate_relative_path(&normalized_script)?;
         let script_dst = pkg_dir.join(script_rel);
         if let Some(parent) = script_dst.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(script_dst, script_source)?;
+        fs::write(script_dst, rewrite_vael_import_specifiers(script_source))?;
 
         let runner_js = render_runner_js(
             "./sdk.js",
@@ -464,17 +471,143 @@ submitActionsJson(__serializeActions());
     )
 }
 
+/// Rewrites relative `.vts`/`.vjs` module specifiers in static
+/// `import`/`export ... from` and dynamic `import(...)` string literals to
+/// the `.ts`/`.js` names under which helpers are mounted in the runtime
+/// filesystem. Ordinary string data (not in an import context) is untouched.
+pub(crate) fn rewrite_vael_import_specifiers(source: &[u8]) -> Vec<u8> {
+    fn ends_with_keyword(s: &str, keyword: &str) -> bool {
+        let Some(prefix) = s.strip_suffix(keyword) else {
+            return false;
+        };
+        prefix
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+    }
+    fn push_tail(tail: &mut String, c: char) {
+        tail.push(c);
+        if tail.chars().count() > 128 {
+            tail.remove(0);
+        }
+    }
+
+    let text = String::from_utf8_lossy(source).into_owned();
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut tail = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            while i < chars.len() && chars[i] != '\n' {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            out.push(c);
+            out.push(chars[i + 1]);
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                out.push(chars[i]);
+                i += 1;
+            }
+            if i + 1 < chars.len() {
+                out.push(chars[i]);
+                out.push(chars[i + 1]);
+                i += 2;
+            }
+            continue;
+        }
+        if matches!(c, '\'' | '"' | '`') {
+            let quote = c;
+            i += 1;
+            let mut content = String::new();
+            let mut closed = false;
+            while i < chars.len() {
+                let ch = chars[i];
+                if ch == '\\' {
+                    content.push(ch);
+                    if i + 1 < chars.len() {
+                        content.push(chars[i + 1]);
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if ch == quote {
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                content.push(ch);
+                i += 1;
+            }
+            let trimmed = tail.trim_end();
+            let is_import_context = ends_with_keyword(trimmed, "from")
+                || ends_with_keyword(trimmed, "import")
+                || (trimmed.ends_with('(')
+                    && ends_with_keyword(trimmed[..trimmed.len() - 1].trim_end(), "import"));
+            let rewritten = if is_import_context
+                && closed
+                && !content.contains('\\')
+                && !content.contains("${")
+                && (content.starts_with("./") || content.starts_with("../"))
+            {
+                let lower = content.to_ascii_lowercase();
+                if lower.ends_with(".vts") {
+                    format!("{}.ts", &content[..content.len() - 4])
+                } else if lower.ends_with(".vjs") {
+                    format!("{}.js", &content[..content.len() - 4])
+                } else {
+                    content.clone()
+                }
+            } else {
+                content.clone()
+            };
+            out.push(quote);
+            out.push_str(&rewritten);
+            if closed {
+                out.push(quote);
+            }
+            tail.clear();
+            tail.push(' ');
+            continue;
+        }
+        out.push(c);
+        push_tail(&mut tail, c);
+        i += 1;
+    }
+    out.into_bytes()
+}
+
+fn map_script_extension_if_vael(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.ends_with(".vts") {
+        format!("{}.ts", &raw[..raw.len() - 4])
+    } else if lower.ends_with(".vjs") {
+        format!("{}.js", &raw[..raw.len() - 4])
+    } else {
+        raw.to_owned()
+    }
+}
+
 fn normalize_script_path(raw: &str) -> Outcome<String> {
     validate_relative_path(raw)?;
     let lower = raw.to_ascii_lowercase();
     if !(lower.ends_with(".js")
+        || lower.ends_with(".vjs")
         || lower.ends_with(".mjs")
         || lower.ends_with(".ts")
+        || lower.ends_with(".vts")
         || lower.ends_with(".mts"))
     {
         return Err(CoreError::Script(format!(
-            "unsupported script extension: {raw:?}"
+            "unsupported script extension: {raw:?} (expected .vts, .ts, .mts, .vjs, .js, or .mjs)"
         )));
     }
-    Ok(raw.to_owned())
+    Ok(map_script_extension_if_vael(raw))
 }

@@ -25,13 +25,15 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+const PACKAGE_DOMAIN_V1: &str = "vaelget-ed25519-v1";
+const FEED_DOMAIN_V1: &str = "vaelget-feed-ed25519-v1";
 const BEGIN: &str = "-----BEGIN VAELGET ED25519 PRIVATE KEY-----";
 const END: &str = "-----END VAELGET ED25519 PRIVATE KEY-----";
 fn error(message: &str) -> CoreError {
     CoreError::Archive(message.to_owned())
 }
-fn message(hash: &str) -> String {
-    format!("vaelget-ed25519-v1\n{hash}")
+fn domain_message(domain: &str, hash: &str) -> String {
+    format!("{domain}\n{hash}")
 }
 fn file_hash(path: &Path) -> Outcome<String> {
     let meta = fs::symlink_metadata(path)?;
@@ -65,6 +67,56 @@ pub struct SignatureEnvelope {
     /// Base64-encoded Ed25519 signature.
     pub signature: String,
 }
+/// Multi-signature container envelope for feed signatures (`schema_version = 2`),
+/// supporting key rotation and future hybrid/post-quantum algorithms.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignatureBundle {
+    /// Bundle format version, currently `2`.
+    pub schema_version: u32,
+    /// Ordered list of detached signature envelopes covering the same payload digest.
+    pub signatures: Vec<SignatureEnvelope>,
+}
+
+/// Detached feed signature file (`feed.json.sig`), accepting either a version-2
+/// [`SignatureBundle`] or a single legacy [`SignatureEnvelope`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FeedSignatureFile {
+    /// Multi-signature container (`schema_version = 2`).
+    Bundle(SignatureBundle),
+    /// Single detached signature envelope (`schema_version = 1`).
+    Single(SignatureEnvelope),
+}
+
+impl FeedSignatureFile {
+    /// Wraps a single envelope as a standalone [`FeedSignatureFile::Single`].
+    pub fn from_single(envelope: SignatureEnvelope) -> Self {
+        Self::Single(envelope)
+    }
+
+    /// Wraps one or more envelopes as a v2 [`FeedSignatureFile::Bundle`].
+    pub fn from_bundle(signatures: Vec<SignatureEnvelope>) -> Self {
+        Self::Bundle(SignatureBundle {
+            schema_version: 2,
+            signatures,
+        })
+    }
+
+    /// Validates container framing and returns the contained signature envelopes.
+    pub fn envelopes(&self) -> Outcome<&[SignatureEnvelope]> {
+        match self {
+            Self::Bundle(bundle) => {
+                if bundle.schema_version != 2 || bundle.signatures.is_empty() {
+                    return Err(error("invalid feed signature bundle"));
+                }
+                Ok(&bundle.signatures)
+            }
+            Self::Single(env) => Ok(std::slice::from_ref(env)),
+        }
+    }
+}
+
 /// An Ed25519 public verification key.
 #[derive(Clone, Eq, PartialEq)]
 pub struct VerifyingKey([u8; 32]);
@@ -95,7 +147,12 @@ impl VerifyingKey {
     pub fn key_id(&self) -> String {
         sha256_hex(&self.0)[..16].to_owned()
     }
-    fn verify_hash(&self, hash: &str, envelope: &SignatureEnvelope) -> Outcome<()> {
+    fn verify_hash_with_domain(
+        &self,
+        domain: &str,
+        hash: &str,
+        envelope: &SignatureEnvelope,
+    ) -> Outcome<()> {
         if envelope.schema_version != 1
             || envelope.algorithm != "ed25519"
             || envelope.key_id != self.key_id()
@@ -107,16 +164,20 @@ impl VerifyingKey {
             .decode(&envelope.signature)
             .map_err(|_| error("invalid signature encoding"))?;
         signature::UnparsedPublicKey::new(&signature::ED25519, self.0)
-            .verify(message(hash).as_bytes(), &sig)
+            .verify(domain_message(domain, hash).as_bytes(), &sig)
             .map_err(|_| error("invalid Ed25519 signature"))
     }
     /// Verifies the payload and envelope against this key.
     pub fn verify_bytes(&self, payload: &[u8], envelope: &SignatureEnvelope) -> Outcome<()> {
-        self.verify_hash(&sha256_hex(payload), envelope)
+        self.verify_hash_with_domain(PACKAGE_DOMAIN_V1, &sha256_hex(payload), envelope)
+    }
+    /// Verifies a feed descriptor payload against this key (`vaelget-feed-ed25519-v1`).
+    pub fn verify_feed_bytes(&self, payload: &[u8], envelope: &SignatureEnvelope) -> Outcome<()> {
+        self.verify_hash_with_domain(FEED_DOMAIN_V1, &sha256_hex(payload), envelope)
     }
     /// Streams and verifies a regular, non-symlink payload file.
     pub fn verify_file(&self, path: &Path, envelope: &SignatureEnvelope) -> Outcome<()> {
-        self.verify_hash(&file_hash(path)?, envelope)
+        self.verify_hash_with_domain(PACKAGE_DOMAIN_V1, &file_hash(path)?, envelope)
     }
 }
 /// Ed25519 signing key with zeroized PKCS#8 storage.
@@ -214,22 +275,30 @@ impl SigningKeyPair {
         bytes.copy_from_slice(self.key.public_key().as_ref());
         VerifyingKey(bytes)
     }
-    fn sign_hash(&self, hash: String) -> SignatureEnvelope {
+    fn sign_hash_with_domain(&self, domain: &str, hash: String) -> SignatureEnvelope {
         SignatureEnvelope {
             schema_version: 1,
             algorithm: "ed25519".to_owned(),
             key_id: self.public_key().key_id(),
-            signature: STANDARD.encode(self.key.sign(message(&hash).as_bytes()).as_ref()),
+            signature: STANDARD.encode(
+                self.key
+                    .sign(domain_message(domain, &hash).as_bytes())
+                    .as_ref(),
+            ),
             sha256: hash,
         }
     }
     /// Signs bytes using the domain-separated SHA-256 digest.
     pub fn sign_bytes(&self, payload: &[u8]) -> Outcome<SignatureEnvelope> {
-        Ok(self.sign_hash(sha256_hex(payload)))
+        Ok(self.sign_hash_with_domain(PACKAGE_DOMAIN_V1, sha256_hex(payload)))
+    }
+    /// Signs a feed descriptor payload using the feed-specific signing domain.
+    pub fn sign_feed_bytes(&self, payload: &[u8]) -> Outcome<SignatureEnvelope> {
+        Ok(self.sign_hash_with_domain(FEED_DOMAIN_V1, sha256_hex(payload)))
     }
     /// Streams and signs a regular, non-symlink file.
     pub fn sign_file(&self, path: &Path) -> Outcome<SignatureEnvelope> {
-        Ok(self.sign_hash(file_hash(path)?))
+        Ok(self.sign_hash_with_domain(PACKAGE_DOMAIN_V1, file_hash(path)?))
     }
 }
 /// Verifies a file against a matching trusted key, failing closed.
@@ -244,4 +313,83 @@ pub fn verify_envelope_against_keys(
         }
     }
     Err(error("no trusted key verified the signature"))
+}
+
+/// Verifies exact feed descriptor bytes against a detached [`FeedSignatureFile`] and trusted keys.
+///
+/// Unknown signature algorithms inside a multi-signature bundle are ignored so future PQ/hybrid
+/// signatures can coexist cleanly, while verification still fails closed unless at least one
+/// supported signature matches a trusted key.
+pub fn verify_feed_signatures(
+    payload: &[u8],
+    sig_file: &FeedSignatureFile,
+    keys: &[VerifyingKey],
+) -> Outcome<VerifyingKey> {
+    let envelopes = sig_file.envelopes()?;
+    if keys.is_empty() || envelopes.is_empty() {
+        return Err(error("no trusted feed key verified the feed signature"));
+    }
+    for envelope in envelopes {
+        if envelope.algorithm != "ed25519" {
+            continue;
+        }
+        for key in keys.iter().filter(|k| k.key_id() == envelope.key_id) {
+            if key.verify_feed_bytes(payload, envelope).is_ok() {
+                return Ok(key.clone());
+            }
+        }
+    }
+    Err(error("no trusted feed key verified the feed signature"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feed_signatures_enforce_domain_separation_and_support_bundles() {
+        let key = SigningKeyPair::generate().unwrap();
+        let other = SigningKeyPair::generate().unwrap();
+        let feed_bytes = br#"{"schema_version":2}"#;
+
+        let feed_env = key.sign_feed_bytes(feed_bytes).unwrap();
+        key.public_key()
+            .verify_feed_bytes(feed_bytes, &feed_env)
+            .unwrap();
+
+        // Cross-domain replay must fail closed in both directions.
+        assert!(
+            key.public_key()
+                .verify_bytes(feed_bytes, &feed_env)
+                .is_err()
+        );
+        let pkg_env = key.sign_bytes(feed_bytes).unwrap();
+        assert!(
+            key.public_key()
+                .verify_feed_bytes(feed_bytes, &pkg_env)
+                .is_err()
+        );
+
+        let single = FeedSignatureFile::from_single(feed_env.clone());
+        assert_eq!(
+            verify_feed_signatures(feed_bytes, &single, &[key.public_key()]).unwrap(),
+            key.public_key()
+        );
+        assert!(verify_feed_signatures(feed_bytes, &single, &[other.public_key()]).is_err());
+
+        // Unknown PQ algorithm alongside valid ed25519 succeeds, tampered payload fails.
+        let pq_stub = SignatureEnvelope {
+            schema_version: 1,
+            algorithm: "ml-dsa-65".to_owned(),
+            key_id: "future-pq-key".to_owned(),
+            sha256: sha256_hex(feed_bytes),
+            signature: "AAAA".to_owned(),
+        };
+        let bundle = FeedSignatureFile::from_bundle(vec![pq_stub, feed_env]);
+        assert_eq!(
+            verify_feed_signatures(feed_bytes, &bundle, &[key.public_key()]).unwrap(),
+            key.public_key()
+        );
+        assert!(verify_feed_signatures(b"tampered", &bundle, &[key.public_key()]).is_err());
+    }
 }

@@ -422,13 +422,26 @@ export type DesiredPackageSource =
   | { type: "vpkg"; package?: string; path?: string; registry?: string }
   | { type: "ospm"; provider: string; package: string };
 export interface DesiredPackageSpec {
-  id: string;
+  /** Step/package identifier. Optional in map form (the key is the id) or when inferable. */
+  id?: string;
   source?: DesiredPackageSource;
+  /** Flat OSPM provider shorthand (alternative to `source`). */
+  provider?: string;
+  /** Flat package name shorthand (alternative to `source`). */
+  package?: string;
+  /** Flat local package/manifest path shorthand (alternative to `source`). */
+  path?: string;
+  /** Flat registry name shorthand (alternative to `source`). */
+  registry?: string;
   scope?: InstallScope;
+  /** Alias for `scope`. */
+  target?: InstallScope;
   version?: string;
   ensure?: EnsureState;
-  os?: TargetOs[];
-  arch?: TargetArch[];
+  /** Single OS selector or list of selectors. */
+  os?: TargetOs | TargetOs[];
+  /** Single architecture selector or list of selectors. */
+  arch?: TargetArch | TargetArch[];
   dependsOn?: string[];
   depends_on?: string[];
   reboot?: RebootBehavior;
@@ -439,10 +452,19 @@ export interface DesiredPackageSpec {
   sideBySide?: boolean;
   side_by_side?: boolean;
 }
+/** Concise packages form: list of shorthand strings/objects, or a map keyed by id/provider shorthand. */
+export type DesiredPackagesConfig =
+  | Array<string | DesiredPackageSpec>
+  | Record<string, string | DesiredPackageSpec>;
+/** Concise registries form: list of entries, or a map of name to location. */
+export type MachineRegistriesConfig =
+  | Array<{ name: string; location: string }>
+  | Record<string, string>;
 export interface MachineProfileConfig {
   schemaVersion?: 1;
   schema_version?: 1;
-  machine: { id: string; name?: string; version?: string; description?: string };
+  /** Machine identity. Optional in concise host configs (derived from filename/fallback). */
+  machine?: { id: string; name?: string; version?: string; description?: string };
   defaults?: {
     scope?: InstallScope;
     rebootPolicy?: RebootPolicy;
@@ -450,9 +472,22 @@ export interface MachineProfileConfig {
     allowMajorUpgrades?: boolean;
     allow_major_upgrades?: boolean;
   };
-  registries?: Array<{ name: string; location: string }>;
-  packages?: DesiredPackageSpec[];
+  registries?: MachineRegistriesConfig;
+  packages?: DesiredPackagesConfig;
+  /** Alias for `packages`. */
+  tools?: DesiredPackagesConfig;
+  /** Embedded Vaelget section inside a host document. */
+  vaelget?: MachineProfileConfig;
 }
+/** Result of `definePackages`: a machine profile carrying only `packages`. */
+export interface DefinePackagesResult {
+  __vaelgetKind: "machine_profile";
+  packages: DesiredPackagesConfig;
+}
+/** Identity/factory helper for a concise desired-packages list or map. */
+export function definePackages(
+  packages: DesiredPackagesConfig | ((ctx: ConfigEvalContext) => DesiredPackagesConfig | Promise<DesiredPackagesConfig>),
+): DefinePackagesResult | ((ctx: ConfigEvalContext) => Promise<DefinePackagesResult>);
 export type MachineConfigFactory<T extends MachineProfileConfig = MachineProfileConfig> =
   (ctx: ConfigEvalContext) => T | Promise<T>;
 
@@ -626,6 +661,7 @@ declare module "vaelget:config" {
   export const REBOOT_POLICY: { readonly DEFER: "defer"; readonly PROMPT: "prompt"; readonly AUTO: "auto"; readonly NEVER: "never" };
   export const REBOOT: { readonly NONE: "none"; readonly IF_REQUIRED: "if_required"; readonly REQUIRED: "required" };
   export function defineMachineConfig<T extends MachineProfileConfig>(profile: T | MachineConfigFactory<T>): T | MachineConfigFactory<T>;
+  export function definePackages(packages: DesiredPackagesConfig | ((ctx: ConfigEvalContext) => DesiredPackagesConfig | Promise<DesiredPackagesConfig>)): DefinePackagesResult | ((ctx: ConfigEvalContext) => Promise<DefinePackagesResult>);
   export const OS: {
     readonly LINUX: "linux";
     readonly MACOS: "macos";
@@ -662,6 +698,7 @@ declare module "vaelget:config" {
   const _default: {
     defineConfig: typeof defineConfig;
     defineMachineConfig: typeof defineMachineConfig;
+    definePackages: typeof definePackages;
     ENSURE: typeof ENSURE;
     REBOOT_POLICY: typeof REBOOT_POLICY;
     REBOOT: typeof REBOOT;
@@ -682,6 +719,7 @@ declare module "vaelget:vpkg" {
 
 declare global {
   function defineMachineConfig<T extends MachineProfileConfig>(profile: T | MachineConfigFactory<T>): T | MachineConfigFactory<T>;
+  function definePackages(packages: DesiredPackagesConfig | ((ctx: ConfigEvalContext) => DesiredPackagesConfig | Promise<DesiredPackagesConfig>)): DefinePackagesResult | ((ctx: ConfigEvalContext) => Promise<DefinePackagesResult>);
   function defineConfig<T extends VaelManifestConfig>(
     config: T | ConfigFactory<T>,
   ): T | ConfigFactory<T>;

@@ -337,9 +337,9 @@ fn host_vael_modules_require_demands_and_explicit_acceptance() {
     let script = format!(
         r#"
 import {{ writeTextFile, readTextFile }} from "vael:fs";
-export function install(vg) {{
-  writeTextFile("{escaped_path}", "host-fs-ok");
-  const text = readTextFile("{escaped_path}");
+export async function install(vg) {{
+  await writeTextFile("{escaped_path}", "host-fs-ok");
+  const text = await readTextFile("{escaped_path}");
   vg.writeConfig("from-host.txt", text);
   vg.installScheduledTask({{
     name: "daily-check",
@@ -419,5 +419,122 @@ export function install() { exec("true", []); }
     assert!(
         exec_res.is_err(),
         "un-demanded vael:exec must be denied even when vael:fs is accepted"
+    );
+}
+
+#[test]
+fn vts_and_vjs_work_for_package_configs_and_lifecycle_scripts() {
+    let dir = tempdir().unwrap();
+    let vjs_cfg = dir.path().join("vpkg.vjs");
+    std::fs::write(
+        &vjs_cfg,
+        r#"
+import { defineConfig } from "vaelget:config";
+export default defineConfig({
+  package: { id: "vjs-pkg", version: "1.2.3" },
+  install: { script: "scripts/install.vts" },
+});
+"#,
+    )
+    .unwrap();
+    assert!(vaelget_script::is_config_script_path(&vjs_cfg));
+    let found = vaelget_script::find_config_script_in_dir(dir.path()).unwrap();
+    assert_eq!(found, vjs_cfg);
+
+    let eval = vaelget_script::eval_config_output_file(
+        &vjs_cfg,
+        BTreeMap::new(),
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+    let manifest = match eval.kind {
+        vaelget_script::ConfigOutputKind::Single(m) => m,
+        other => panic!("expected single manifest, got {other:?}"),
+    };
+    assert_eq!(manifest.package.id.as_str(), "vjs-pkg");
+
+    let helper_vts = BTreeMap::from([(
+        "scripts/helper.vts".to_owned(),
+        b"export function greeting(name: string): string { return `hi:${name}`; }\n".to_vec(),
+    )]);
+    let install_vts = br#"
+import { greeting } from "./helper.ts";
+export function install(vg: any) {
+  vg.writeConfig("out.txt", greeting("vts"));
+}
+"#;
+    let out_vts = run_install_script_with_demands(
+        "scripts/install.vts",
+        install_vts,
+        &helper_vts,
+        &sample_ctx("linux"),
+        &ScriptOptions::default(),
+        InstallScope::User,
+        &ManifestDemands {
+            script: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(out_vts.actions.len(), 1);
+
+    let install_vjs = br#"
+export function install(vg) {
+  vg.installBin("bin/tool", "tool");
+}
+"#;
+    let out_vjs = run_install_script_with_demands(
+        "scripts/install.vjs",
+        install_vjs,
+        &BTreeMap::new(),
+        &sample_ctx("linux"),
+        &ScriptOptions::default(),
+        InstallScope::User,
+        &ManifestDemands {
+            script: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(out_vjs.actions.len(), 1);
+}
+
+#[test]
+fn lifecycle_helpers_with_vts_and_vjs_extensions_resolve() {
+    let helpers = BTreeMap::from([
+        (
+            "scripts/helper.vts".to_owned(),
+            b"export function greeting(name: string): string { return `hi:${name}`; }\nexport default function defName(): string { return \"default-vts\"; }\n".to_vec(),
+        ),
+        (
+            "scripts/helper2.vjs".to_owned(),
+            b"export function greeting2(name) { return `yo:${name}`; }\nexport default function def2() { return \"default-vjs\"; }\n".to_vec(),
+        ),
+    ]);
+    let install_vts = br#"
+import defName, { greeting } from "./helper.vts";
+import def2, { greeting2 } from "./helper2.vjs";
+export function install(vg: any) {
+  vg.writeConfig("out.txt", `${greeting("vts")}|${defName()}|${greeting2("vjs")}|${def2()}`);
+}
+"#;
+    let out = run_install_script_with_demands(
+        "scripts/install.vts",
+        install_vts,
+        &helpers,
+        &sample_ctx("linux"),
+        &ScriptOptions::default(),
+        InstallScope::User,
+        &ManifestDemands {
+            script: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(out.actions.len(), 1);
+    assert!(
+        format!("{:?}", out.actions[0]).contains("out.txt"),
+        "{:?}",
+        out.actions[0]
     );
 }
