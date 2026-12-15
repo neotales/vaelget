@@ -4,11 +4,13 @@ import { getContextJson } from "vaelget:internal";
 const hasOwn = Object.hasOwn;
 const freeze = Object.freeze;
 const createNull = () => Object.create(null);
+const objectKeys = Object.keys;
 const isArray = Array.isArray;
 const jsonStringify = JSON.stringify;
 const jsonParse = JSON.parse;
 const pushArray = Array.prototype.push;
 const mapArray = Array.prototype.map;
+const joinArray = Array.prototype.join;
 
 const rawContext = getContextJson();
 const parsedContext = jsonParse(rawContext);
@@ -53,8 +55,31 @@ function stringList(val) {
   return mapArray.call(val, (v) => String(v));
 }
 
+function cloneNullValue(value) {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (isArray(value)) {
+    const out = [];
+    for (let i = 0; i < value.length; i++) {
+      pushArray.call(out, cloneNullValue(value[i]));
+    }
+    return freeze(out);
+  }
+  const cloned = createNull();
+  const keys = objectKeys(value);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const prop = value[key];
+    if (prop !== undefined) {
+      cloned[key] = cloneNullValue(prop);
+    }
+  }
+  return freeze(cloned);
+}
+
 function record(obj) {
-  pushArray.call(actions, freeze(obj));
+  pushArray.call(actions, cloneNullValue(obj));
 }
 
 export function mkdir(root, path) {
@@ -367,13 +392,100 @@ export function setRegistryValue(opts) {
   });
 }
 
+export function setEnv(opts) {
+  if (!opts || typeof opts !== "object" || isArray(opts)) {
+    throw new TypeError("setEnv requires an options object");
+  }
+  const key = assertString(own(opts, "key"), "key");
+  const val = own(opts, "value");
+  const root = own(opts, "root");
+  const rel = own(opts, "path");
+  const op = own(opts, "op");
+  const entry = {
+    action: "set_env",
+    key,
+  };
+  if (val !== undefined && val !== null) {
+    if (typeof val !== "string") {
+      throw new TypeError("value must be a string");
+    }
+    entry.value = val;
+  }
+  if (root !== undefined && root !== null) {
+    entry.root = assertString(root, "root");
+  }
+  if (rel !== undefined && rel !== null) {
+    entry.rel_path = assertString(rel, "path");
+  }
+  if (
+    (val === undefined || val === null) &&
+    (root === undefined || root === null) &&
+    rel !== undefined &&
+    rel !== null
+  ) {
+    entry.root = "system";
+  }
+  if (op !== undefined && op !== null) {
+    entry.op = assertString(op, "op");
+  }
+  record(entry);
+}
+
+export function addToPath(opts) {
+  if (opts === undefined) {
+    record({
+      action: "add_to_path",
+      root: "bin",
+    });
+    return;
+  }
+  if (!opts || typeof opts !== "object" || isArray(opts)) {
+    throw new TypeError("addToPath requires an options object");
+  }
+  const root = own(opts, "root");
+  const rel = own(opts, "path");
+  const entry = {
+    action: "add_to_path",
+    root: root !== undefined && root !== null ? assertString(root, "root") : "bin",
+  };
+  if (rel !== undefined && rel !== null) {
+    entry.rel_path = assertString(rel, "path");
+  }
+  record(entry);
+}
+
 export function getActions() {
   return mapArray.call(actions, (entry) => entry);
 }
 
+function serializeValue(value) {
+  if (value === null || typeof value !== "object") {
+    return jsonStringify(value);
+  }
+  if (isArray(value)) {
+    const parts = [];
+    for (let i = 0; i < value.length; i++) {
+      const item = value[i];
+      pushArray.call(parts, item === undefined ? "null" : serializeValue(item));
+    }
+    return `[${joinArray.call(parts, ",")}]`;
+  }
+  const keys = objectKeys(value);
+  const parts = [];
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const prop = value[key];
+    if (prop !== undefined) {
+      pushArray.call(parts, `${jsonStringify(key)}:${serializeValue(prop)}`);
+    }
+  }
+  return `{${joinArray.call(parts, ",")}}`;
+}
+
 export function __serializeActions() {
-  // Clone through null-prototype objects without invoking custom `toJSON` hooks.
-  return jsonStringify(actions);
+  // Serialize cloned null-prototype entries manually so `Object.prototype.toJSON`
+  // and `Array.prototype.toJSON` cannot intercept `JSON.stringify`.
+  return serializeValue(actions);
 }
 
 export const sdk = freeze({
@@ -395,6 +507,8 @@ export const sdk = freeze({
   installScheduledTask,
   killProcess,
   setRegistryValue,
+  setEnv,
+  addToPath,
   getActions,
 });
 

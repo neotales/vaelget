@@ -9,6 +9,7 @@ These examples use `vget` to validate manifests, render scripted configs, pack p
 | [hello-vpkg](hello-vpkg/vpkg.toml) | TOML package | Install script, fonts, icons, desktop and menu entries |
 | [hello-meta](hello-meta/vpkg.toml) | TOML metapackage | Route by OS to a Vaelget package or `winget` |
 | [advanced-vpkg](advanced-vpkg/vpkg.toml) | TOML package | Permissions, services, scheduled tasks, config, and demands |
+| [runtime-env-vpkg](runtime-env-vpkg/vpkg.toml) | TOML package | Side-by-side runtime env vars, path roots, and operators |
 | [external-tool](external-tool/vpkg.toml) | TOML external manifest | Download an upstream archive and verify its SHA-256 |
 | [matrix-meta](matrix-meta/vpkg.ts) | TypeScript metapackage | Build a target matrix with `defineConfig` |
 | [multi-target-vpkg](multi-target-vpkg/vpkg.ts) | TypeScript bundle | Pack target-specific archives and a metapackage |
