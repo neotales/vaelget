@@ -312,27 +312,31 @@ jobs:
           set -euo pipefail
           smoke_dir="$(mktemp -d)"
           tar -xzf "dist/vaelget-${VERSION}-${MATRIX_LABEL}.tar.gz" -C "${smoke_dir}"
-          runner_cmd=()
-          case "${MATRIX_CROSS}" in
-            i686)
-              runner_cmd=(qemu-i386 -L /usr/i686-linux-gnu)
-              ;;
-            armv7)
-              runner_cmd=(qemu-arm -L /usr/arm-linux-gnueabihf)
-              ;;
-          esac
-          vget_version="$("${runner_cmd[@]}" "${smoke_dir}/vget" --version)"
+          run_bin() {
+            case "${MATRIX_CROSS}" in
+              i686)
+                qemu-i386 -L /usr/i686-linux-gnu "$@"
+                ;;
+              armv7)
+                qemu-arm -L /usr/arm-linux-gnueabihf "$@"
+                ;;
+              *)
+                "$@"
+                ;;
+            esac
+          }
+          vget_version="$(run_bin "${smoke_dir}/vget" --version)"
           case "${vget_version}" in
             *"${VERSION}"*) ;;
             *) echo "vget --version output lacks ${VERSION}: ${vget_version}" >&2; exit 1 ;;
           esac
-          vpm_version="$("${runner_cmd[@]}" "${smoke_dir}/vpm" --version)"
+          vpm_version="$(run_bin "${smoke_dir}/vpm" --version)"
           case "${vpm_version}" in
             *"${VERSION}"*) ;;
             *) echo "vpm --version output lacks ${VERSION}: ${vpm_version}" >&2; exit 1 ;;
           esac
-          "${runner_cmd[@]}" "${smoke_dir}/vget" validate examples/machine-dsc/vaelenv.yaml --section packages
-          rendered="$("${runner_cmd[@]}" "${smoke_dir}/vget" render examples/machine-dsc/vaelenv.yaml --section packages --format json)"
+          run_bin "${smoke_dir}/vget" validate examples/machine-dsc/vaelenv.yaml --section packages
+          rendered="$(run_bin "${smoke_dir}/vget" render examples/machine-dsc/vaelenv.yaml --section packages --format json)"
           case "${rendered}" in
             *'"ripgrep"'*) ;;
             *) echo "rendered output lacks \"ripgrep\": ${rendered}" >&2; exit 1 ;;
