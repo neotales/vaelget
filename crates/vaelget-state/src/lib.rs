@@ -283,6 +283,26 @@ impl StateStore {
         Ok(Self { connection })
     }
 
+    /// Opens an existing SQLite state database in read-only mode without creating files or
+    /// running write migrations. Intended for embedders (such as Vaelhearth `cd` hooks) that
+    /// inspect installed project versions without modifying state.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Outcome<Self> {
+        let connection = rusqlite::Connection::open_with_flags(
+            path.as_ref(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|error| store_error(error, "could not open state database read-only"))?;
+        connection
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|error| {
+                store_error(error, "could not configure database contention timeout")
+            })?;
+        if inspect_schema(&connection)?.is_none() {
+            return Err(schema_invalid("uninitialized state database"));
+        }
+        Ok(Self { connection })
+    }
+
     /// Atomically creates a run and all its initial steps.
     pub fn create_dsc_run(&mut self, run: &DscRunRecord, steps: &[DscStepRecord]) -> Outcome<()> {
         let tx = self
@@ -1030,6 +1050,9 @@ impl StateStore {
         version: &str,
         scope: InstallScope,
     ) -> Outcome<Option<InstalledVersion>> {
+        if !table_exists(&self.connection, "installed_versions")? {
+            return Ok(None);
+        }
         self.connection
             .query_row(
                 "SELECT id,version,scope,kind,source,manifest_sha256,install_dir,bins_json,active,installed_at
@@ -1047,6 +1070,9 @@ impl StateStore {
         id: Option<&PackageId>,
         scope: Option<InstallScope>,
     ) -> Outcome<Vec<InstalledVersion>> {
+        if !table_exists(&self.connection, "installed_versions")? {
+            return Ok(Vec::new());
+        }
         let mut sql = String::from(
             "SELECT id,version,scope,kind,source,manifest_sha256,install_dir,bins_json,active,installed_at
              FROM installed_versions",
@@ -1090,6 +1116,9 @@ impl StateStore {
         version: &str,
         scope: InstallScope,
     ) -> Outcome<Vec<InstalledArtifact>> {
+        if !table_exists(&self.connection, "versioned_artifacts")? {
+            return Ok(Vec::new());
+        }
         let mut stmt = self
             .connection
             .prepare(
@@ -1620,11 +1649,19 @@ fn validate_pin(pin: &Pin) -> Outcome<()> {
     Ok(())
 }
 
-fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
-    let tx = connection
-        .transaction()
-        .map_err(|e| store_error(e, "could not begin state migration"))?;
-    let mut stmt = tx
+fn table_exists(connection: &rusqlite::Connection, table_name: &str) -> Outcome<bool> {
+    let exists: i64 = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table_name],
+            |row| row.get(0),
+        )
+        .map_err(|e| store_error(e, "could not inspect state tables"))?;
+    Ok(exists != 0)
+}
+
+fn inspect_schema(connection: &rusqlite::Connection) -> Outcome<Option<i64>> {
+    let mut stmt = connection
         .prepare("SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")
         .map_err(|e| store_error(e, "could not inspect database schema"))?;
     let existing: Vec<(String, String, Option<String>)> = stmt
@@ -1635,28 +1672,7 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
     drop(stmt);
 
     if existing.is_empty() {
-        for (_, ddl) in CORE_TABLE_DDL
-            .iter()
-            .chain(V3_VERSIONED_TABLE_DDL.iter())
-            .chain(V4_TABLE_DDL.iter())
-            .chain(V5_TABLE_DDL.iter())
-        {
-            tx.execute(ddl, [])
-                .map_err(|e| store_error(e, "could not create state table"))?;
-        }
-        tx.execute(V2_ARTIFACTS_INDEX_DDL, [])
-            .map_err(|e| store_error(e, "could not create state index"))?;
-        tx.execute(V3_VERSIONED_ARTIFACTS_INDEX_DDL, [])
-            .map_err(|e| store_error(e, "could not create versioned state index"))?;
-        tx.execute(V4_INDEX_DDL, [])
-            .map_err(|e| store_error(e, "could not create dependency index"))?;
-        tx.execute(V5_INDEX_DDL, [])
-            .map_err(|e| store_error(e, "could not create DSC index"))?;
-        tx.execute("INSERT INTO schema_migrations(version) VALUES(5)", [])
-            .map_err(|e| store_error(e, "could not record schema migration"))?;
-        return tx
-            .commit()
-            .map_err(|e| store_error(e, "could not commit state migration"));
+        return Ok(None);
     }
 
     let mut tables = BTreeMap::new();
@@ -1681,7 +1697,7 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
     if !tables.contains_key("schema_migrations") {
         return Err(schema_invalid("preexisting unversioned database"));
     }
-    let version: Option<i64> = tx
+    let version: Option<i64> = connection
         .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
             r.get(0)
         })
@@ -1694,6 +1710,101 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
             if !indexes.is_empty() {
                 return Err(schema_invalid("unexpected indexes in v1 state db"));
             }
+            Ok(Some(1))
+        }
+        Some(2) => {
+            validate_table_set(&tables, CORE_TABLE_DDL, false)?;
+            if indexes.len() != 1
+                || indexes
+                    .get("idx_installed_artifacts_pkg")
+                    .map(String::as_str)
+                    != Some(V2_ARTIFACTS_INDEX_DDL)
+            {
+                return Err(schema_invalid("index mismatch in v2 state db"));
+            }
+            Ok(Some(2))
+        }
+        Some(v @ 3..=5) => {
+            let mut all_tables =
+                Vec::with_capacity(CORE_TABLE_DDL.len() + V3_VERSIONED_TABLE_DDL.len());
+            all_tables.extend_from_slice(CORE_TABLE_DDL);
+            all_tables.extend_from_slice(V3_VERSIONED_TABLE_DDL);
+            if v >= 4 {
+                all_tables.extend_from_slice(V4_TABLE_DDL);
+            }
+            if v == 5 {
+                all_tables.extend_from_slice(V5_TABLE_DDL);
+            }
+            validate_table_set(&tables, &all_tables, false)?;
+            if indexes.len()
+                != if v == 5 {
+                    4
+                } else if v == 4 {
+                    3
+                } else {
+                    2
+                }
+                || indexes
+                    .get("idx_installed_artifacts_pkg")
+                    .map(String::as_str)
+                    != Some(V2_ARTIFACTS_INDEX_DDL)
+                || indexes
+                    .get("idx_versioned_artifacts_pkg")
+                    .map(String::as_str)
+                    != Some(V3_VERSIONED_ARTIFACTS_INDEX_DDL)
+                || (v >= 4
+                    && indexes
+                        .get("idx_package_dependencies_dep")
+                        .map(String::as_str)
+                        != Some(V4_INDEX_DDL))
+                || (v == 5
+                    && indexes.get("idx_dsc_run_steps_run").map(String::as_str)
+                        != Some(V5_INDEX_DDL))
+            {
+                return Err(schema_invalid("index mismatch in v3 state db"));
+            }
+            Ok(Some(v))
+        }
+        Some(v) if v > 5 => Err(CoreError::StateStore {
+            code: "STATE_SCHEMA_FUTURE",
+            message: "state database uses a newer unsupported schema version",
+            source: Box::new(std::io::Error::other("future schema version")),
+        }),
+        _ => Err(schema_invalid("invalid schema_migrations version")),
+    }
+}
+
+fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
+    let tx = connection
+        .transaction()
+        .map_err(|e| store_error(e, "could not begin state migration"))?;
+    let Some(version) = inspect_schema(&tx)? else {
+        for (_, ddl) in CORE_TABLE_DDL
+            .iter()
+            .chain(V3_VERSIONED_TABLE_DDL.iter())
+            .chain(V4_TABLE_DDL.iter())
+            .chain(V5_TABLE_DDL.iter())
+        {
+            tx.execute(ddl, [])
+                .map_err(|e| store_error(e, "could not create state table"))?;
+        }
+        tx.execute(V2_ARTIFACTS_INDEX_DDL, [])
+            .map_err(|e| store_error(e, "could not create state index"))?;
+        tx.execute(V3_VERSIONED_ARTIFACTS_INDEX_DDL, [])
+            .map_err(|e| store_error(e, "could not create versioned state index"))?;
+        tx.execute(V4_INDEX_DDL, [])
+            .map_err(|e| store_error(e, "could not create dependency index"))?;
+        tx.execute(V5_INDEX_DDL, [])
+            .map_err(|e| store_error(e, "could not create DSC index"))?;
+        tx.execute("INSERT INTO schema_migrations(version) VALUES(5)", [])
+            .map_err(|e| store_error(e, "could not record schema migration"))?;
+        return tx
+            .commit()
+            .map_err(|e| store_error(e, "could not commit state migration"));
+    };
+
+    match version {
+        1 => {
             // Upgrade schema_migrations table constraint from CHECK(version=1) to CHECK(version>=1)
             // using the exact canonical DDL string so sqlite_master matches fresh v3 databases.
             tx.execute("DROP TABLE schema_migrations", [])
@@ -1715,16 +1826,7 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
             tx.execute("INSERT INTO schema_migrations(version) VALUES(3)", [])
                 .map_err(|e| store_error(e, "could not record v3 migration"))?;
         }
-        Some(2) => {
-            validate_table_set(&tables, CORE_TABLE_DDL, false)?;
-            if indexes.len() != 1
-                || indexes
-                    .get("idx_installed_artifacts_pkg")
-                    .map(String::as_str)
-                    != Some(V2_ARTIFACTS_INDEX_DDL)
-            {
-                return Err(schema_invalid("index mismatch in v2 state db"));
-            }
+        2 => {
             for (_, ddl) in V3_VERSIONED_TABLE_DDL {
                 tx.execute(ddl, [])
                     .map_err(|e| store_error(e, "could not create v3 versioned table"))?;
@@ -1734,57 +1836,11 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
             tx.execute("INSERT INTO schema_migrations(version) VALUES(3)", [])
                 .map_err(|e| store_error(e, "could not record v3 migration"))?;
         }
-        Some(3..=5) => {
-            let mut all_tables =
-                Vec::with_capacity(CORE_TABLE_DDL.len() + V3_VERSIONED_TABLE_DDL.len());
-            all_tables.extend_from_slice(CORE_TABLE_DDL);
-            all_tables.extend_from_slice(V3_VERSIONED_TABLE_DDL);
-            if version >= Some(4) {
-                all_tables.extend_from_slice(V4_TABLE_DDL);
-            }
-            if version == Some(5) {
-                all_tables.extend_from_slice(V5_TABLE_DDL);
-            }
-            validate_table_set(&tables, &all_tables, false)?;
-            if indexes.len()
-                != if version == Some(5) {
-                    4
-                } else if version == Some(4) {
-                    3
-                } else {
-                    2
-                }
-                || indexes
-                    .get("idx_installed_artifacts_pkg")
-                    .map(String::as_str)
-                    != Some(V2_ARTIFACTS_INDEX_DDL)
-                || indexes
-                    .get("idx_versioned_artifacts_pkg")
-                    .map(String::as_str)
-                    != Some(V3_VERSIONED_ARTIFACTS_INDEX_DDL)
-                || (version >= Some(4)
-                    && indexes
-                        .get("idx_package_dependencies_dep")
-                        .map(String::as_str)
-                        != Some(V4_INDEX_DDL))
-                || (version == Some(5)
-                    && indexes.get("idx_dsc_run_steps_run").map(String::as_str)
-                        != Some(V5_INDEX_DDL))
-            {
-                return Err(schema_invalid("index mismatch in v3 state db"));
-            }
-        }
-        Some(v) if v > 5 => {
-            return Err(CoreError::StateStore {
-                code: "STATE_SCHEMA_FUTURE",
-                message: "state database uses a newer unsupported schema version",
-                source: Box::new(std::io::Error::other("future schema version")),
-            });
-        }
+        3..=5 => {}
         _ => return Err(schema_invalid("invalid schema_migrations version")),
     }
 
-    if version < Some(4) {
+    if version < 4 {
         for (_, ddl) in V4_TABLE_DDL {
             tx.execute(ddl, [])
                 .map_err(|e| store_error(e, "could not create v4 table"))?;
@@ -1794,7 +1850,7 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
         tx.execute("INSERT INTO schema_migrations(version) VALUES(4)", [])
             .map_err(|e| store_error(e, "could not record v4 migration"))?;
     }
-    if version < Some(5) {
+    if version < 5 {
         for (_, ddl) in V5_TABLE_DDL {
             tx.execute(ddl, [])
                 .map_err(|e| store_error(e, "could not create v5 table"))?;
@@ -1804,7 +1860,7 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
         tx.execute("INSERT INTO schema_migrations(version) VALUES(5)", [])
             .map_err(|e| store_error(e, "could not record v5 migration"))?;
     }
-    if version == Some(5) {
+    if version == 5 {
         // Idempotently add profile_section to pre-existing v5 databases.
         let mut stmt = tx
             .prepare("PRAGMA table_info(dsc_runs)")

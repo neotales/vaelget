@@ -751,3 +751,102 @@ export function install(vg) {
         ]
     );
 }
+
+#[test]
+fn define_config_and_sdk_support_allow_relative_symlinks_and_app_install_bin() {
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("vpkg.ts");
+    std::fs::write(
+        &cfg_path,
+        r#"
+import { defineConfig, KIND, OS, ARCH } from "vaelget:config";
+export default defineConfig({
+  package: { id: "node-demo", version: "22.1.0", kind: KIND.EXTERNAL },
+  demands: { tmp: true, network: true },
+  sources: [
+    {
+      os: OS.LINUX,
+      arch: ARCH.X86_64,
+      url: "https://example.com/node.tar.xz",
+      sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      format: "tar.xz",
+      stripComponents: 1,
+      allowRelativeSymlinks: true,
+    },
+  ],
+  install: {
+    copyDirs: [
+      { src: ".", root: "app", dest: ".", allowRelativeSymlinks: true },
+    ],
+    extractArchives: [
+      { src: "extra.tar.gz", format: "tar.gz", root: "tmp", dest: ".", allowRelativeSymlinks: true },
+    ],
+    bins: [{ src: "app:bin/node" }, { src: "app:bin/npm" }],
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let evaluated =
+        vaelget_script::eval_config_file(&cfg_path, BTreeMap::new(), &ScriptOptions::default())
+            .unwrap();
+    assert!(evaluated.manifest.sources[0].allow_relative_symlinks);
+    assert!(evaluated.manifest.install.copy_dirs[0].allow_relative_symlinks);
+    assert!(evaluated.manifest.install.extract_archives[0].allow_relative_symlinks);
+    assert_eq!(evaluated.manifest.install.bins.len(), 2);
+
+    let script = br#"
+export function install(vg) {
+  vg.extractArchive({
+    src: "extra.tar.gz",
+    format: "tar.gz",
+    root: "tmp",
+    dest: ".",
+    allowRelativeSymlinks: true,
+  });
+  vg.copyDir("tmp:.", "app", ".", { allowRelativeSymlinks: true });
+  vg.installBin("app:bin/node");
+}
+"#;
+    let out = run_install_script_with_demands(
+        "scripts/install.js",
+        script,
+        &BTreeMap::new(),
+        &sample_ctx("linux"),
+        &ScriptOptions::default(),
+        InstallScope::User,
+        &ManifestDemands {
+            tmp: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        out.actions,
+        vec![
+            InstallAction::ExtractArchive {
+                src: "extra.tar.gz".into(),
+                format: vaelget_manifest::ArchiveFormat::TarGz,
+                root: SafeRoot::Tmp,
+                dest: ".".into(),
+                strip_components: 0,
+                members: vec![],
+                sha256: None,
+                overwrite: false,
+                allow_relative_symlinks: true,
+            },
+            InstallAction::CopyDir {
+                src: "tmp:.".into(),
+                root: SafeRoot::App,
+                dest: ".".into(),
+                overwrite: false,
+                allow_relative_symlinks: true,
+            },
+            InstallAction::InstallBin {
+                src: "app:bin/node".into(),
+                name: None,
+            },
+        ]
+    );
+}

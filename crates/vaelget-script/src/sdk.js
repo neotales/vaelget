@@ -108,6 +108,7 @@ export function copyDir(src, root, dest, opts) {
     root: assertString(root, "root"),
     dest: assertString(dest, "dest"),
     overwrite: Boolean(own(opts, "overwrite")),
+    allow_relative_symlinks: Boolean(own(opts, "allowRelativeSymlinks")),
   });
 }
 
@@ -129,6 +130,7 @@ export function writeConfig(dest, content, opts) {
   writeFile("config", dest, content, opts);
 }
 
+// Accepts `<rel>`, `tmp:<rel>`, or `app:<rel>` (trampoline shim into SafeRoot::App).
 export function installBin(src, name) {
   const entry = {
     action: "install_bin",
@@ -234,6 +236,7 @@ export function extractArchive(opts) {
     strip_components: typeof strip === "number" ? strip : 0,
     members: stringList(own(opts, "members")),
     overwrite: Boolean(own(opts, "overwrite")),
+    allow_relative_symlinks: Boolean(own(opts, "allowRelativeSymlinks")),
   };
   const sha = own(opts, "sha256");
   if (sha !== undefined && sha !== null) entry.sha256 = assertString(sha, "sha256");

@@ -750,6 +750,7 @@ fn project_scope_rejects_host_mutations_and_allows_local_actions() {
             root: SafeRoot::Data,
             dest: "assets".into(),
             overwrite: false,
+            allow_relative_symlinks: false,
         },
         InstallAction::WriteFile {
             root: SafeRoot::Data,
@@ -801,6 +802,7 @@ fn project_scope_rejects_host_mutations_and_allows_local_actions() {
             members: vec![],
             sha256: None,
             overwrite: false,
+            allow_relative_symlinks: false,
         },
         InstallAction::SetPermissions {
             root: SafeRoot::Data,
@@ -1480,4 +1482,181 @@ value = ""
 op = "default"
 "#;
     assert!(VaelManifest::parse(empty_set_toml, ManifestFormat::Toml).is_ok());
+}
+
+#[test]
+fn copy_dir_dot_install_bin_app_and_allow_relative_symlinks_validate() {
+    use vaelget_manifest::validate_action;
+
+    // 1. CopyDir allows src="." / src="tmp:." and dest=".", gated by demands.tmp for "tmp:."
+    let copy_dot_toml = r#"
+schema_version = 1
+[package]
+id = "copy-dot"
+version = "1.0.0"
+[[install.copy_dirs]]
+src = "."
+root = "app"
+dest = "."
+allow_relative_symlinks = true
+[[install.bins]]
+src = "app:bin/java"
+"#;
+    let parsed = VaelManifest::parse(copy_dot_toml, ManifestFormat::Toml).unwrap();
+    assert!(parsed.install.copy_dirs[0].allow_relative_symlinks);
+    let compiled = compile_declarative_actions(&parsed.install, &Default::default()).unwrap();
+    assert!(matches!(
+        &compiled[0],
+        InstallAction::CopyDir { src, root: SafeRoot::App, dest, allow_relative_symlinks: true, .. }
+        if src == "." && dest == "."
+    ));
+    assert!(matches!(
+        &compiled[1],
+        InstallAction::InstallBin { src, name: None } if src == "app:bin/java"
+    ));
+
+    // CopyDir src="tmp:." requires demands.tmp = true
+    let copy_tmp_dot = InstallAction::CopyDir {
+        src: "tmp:.".into(),
+        root: SafeRoot::App,
+        dest: ".".into(),
+        overwrite: false,
+        allow_relative_symlinks: false,
+    };
+    assert!(
+        validate_action_with_demands(
+            &copy_tmp_dot,
+            InstallScope::User,
+            &ManifestDemands::default()
+        )
+        .is_err()
+    );
+    assert!(
+        validate_action_with_demands(
+            &copy_tmp_dot,
+            InstallScope::User,
+            &ManifestDemands {
+                tmp: true,
+                ..Default::default()
+            }
+        )
+        .is_ok()
+    );
+
+    // CopyFile still rejects "." for src and dest
+    assert!(
+        validate_action(&InstallAction::CopyFile {
+            src: ".".into(),
+            root: SafeRoot::App,
+            dest: "file.txt".into(),
+            executable: false,
+            overwrite: false,
+        })
+        .is_err()
+    );
+    assert!(
+        validate_action(&InstallAction::CopyFile {
+            src: "file.txt".into(),
+            root: SafeRoot::App,
+            dest: ".".into(),
+            executable: false,
+            overwrite: false,
+        })
+        .is_err()
+    );
+
+    // 2. InstallBin app:<rel> validates path safety and rejects reserved system binaries
+    assert!(
+        validate_action(&InstallAction::InstallBin {
+            src: "app:bin/sh".into(),
+            name: None,
+        })
+        .is_err()
+    );
+    assert!(
+        validate_action(&InstallAction::InstallBin {
+            src: "app:bin/java".into(),
+            name: Some("sudo".into()),
+        })
+        .is_err()
+    );
+    assert!(
+        validate_action(&InstallAction::InstallBin {
+            src: "app:../escape".into(),
+            name: None,
+        })
+        .is_err()
+    );
+
+    // 3. allow_relative_symlinks defaults to false and parses true on ExternalSource & ExtractArchiveSpec
+    let ext_toml = r#"
+schema_version = 1
+[package]
+id = "node-ext"
+version = "22.0.0"
+kind = "external"
+[demands]
+tmp = true
+network = true
+[[sources]]
+os = "linux"
+arch = "x86_64"
+url = "https://example.com/node.tar.xz"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+format = "tar.xz"
+strip_components = 1
+allow_relative_symlinks = true
+[[sources]]
+os = "windows"
+arch = "x86_64"
+url = "https://example.com/node.zip"
+sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
+format = "zip"
+[[install.extract_archives]]
+src = "nested.tar.gz"
+format = "tar.gz"
+root = "tmp"
+dest = "."
+allow_relative_symlinks = true
+"#;
+    let ext_manifest = VaelManifest::parse(ext_toml, ManifestFormat::Toml).unwrap();
+    assert!(ext_manifest.sources[0].allow_relative_symlinks);
+    assert!(!ext_manifest.sources[1].allow_relative_symlinks);
+    assert!(ext_manifest.install.extract_archives[0].allow_relative_symlinks);
+}
+
+#[test]
+fn demands_report_strips_app_prefix_on_single_segment_app_bin() {
+    let toml_src = r#"
+schema_version = 1
+[package]
+id = "app-bin-demands"
+version = "1.0.0"
+
+[demands]
+desktop_shortcuts = true
+
+[[install.copy_dirs]]
+src = "."
+root = "app"
+dest = "."
+
+[[install.bins]]
+src = "app:java"
+
+[[install.desktop_icons]]
+name = "Java Tool"
+exec = "bin:java"
+"#;
+    let manifest = VaelManifest::parse(toml_src, ManifestFormat::Toml).unwrap();
+    let target = TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap();
+    let report = manifest.demands_report(InstallScope::User, &target);
+    assert!(
+        !report
+            .items
+            .iter()
+            .any(|item| item.summary.contains("unowned")),
+        "unexpected unowned-binary warning for app:java: {:?}",
+        report.items
+    );
 }

@@ -563,3 +563,59 @@ fn packs_extensionless_bins_when_windows_exe_cmd_or_bat_exists() {
         );
     }
 }
+
+#[test]
+fn packs_package_with_copy_dir_dot_and_app_trampoline_bins() {
+    let tmp = tempdir().unwrap();
+    let src = tmp.path().join("rt-pkg");
+    fs::create_dir_all(src.join("bin")).unwrap();
+    fs::create_dir_all(src.join("files/lib")).unwrap();
+    fs::write(src.join("bin/demo-rt"), b"#!/bin/sh\necho rt\n").unwrap();
+    fs::write(src.join("files/lib/runtime.dat"), b"payload").unwrap();
+    fs::write(
+        src.join("vpkg.toml"),
+        r#"schema_version = 1
+[package]
+id = "demo-rt"
+version = "1.0.0"
+
+[[install.copy_dirs]]
+src = "."
+root = "app"
+dest = "."
+
+[[install.bins]]
+src = "app:bin/demo-rt"
+"#,
+    )
+    .unwrap();
+
+    let out = tmp.path().join("demo-rt.vpkg");
+    pack(&src, &out).unwrap();
+    let inspected = inspect(&out).unwrap();
+    assert!(inspected.entries.contains(&"bin/demo-rt".to_owned()));
+    assert!(
+        inspected
+            .entries
+            .contains(&"files/lib/runtime.dat".to_owned())
+    );
+
+    // Missing any staging payload for copy_dirs src = "." must still fail closed.
+    let empty_src = tmp.path().join("empty-rt-pkg");
+    fs::create_dir_all(&empty_src).unwrap();
+    fs::write(
+        empty_src.join("vpkg.toml"),
+        r#"schema_version = 1
+[package]
+id = "empty-rt"
+version = "1.0.0"
+
+[[install.copy_dirs]]
+src = "."
+root = "app"
+dest = "."
+"#,
+    )
+    .unwrap();
+    assert!(pack(&empty_src, &tmp.path().join("empty-rt.vpkg")).is_err());
+}

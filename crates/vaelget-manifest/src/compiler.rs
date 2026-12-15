@@ -58,6 +58,7 @@ pub fn compile_declarative_actions_for_target(
             members: e.members.clone(),
             sha256: e.sha256.clone(),
             overwrite: e.overwrite,
+            allow_relative_symlinks: e.allow_relative_symlinks,
         });
     }
     for f in &spec.files {
@@ -81,6 +82,7 @@ pub fn compile_declarative_actions_for_target(
             root: d.root,
             dest: d.dest.clone(),
             overwrite: d.overwrite,
+            allow_relative_symlinks: d.allow_relative_symlinks,
         });
     }
     for entry in spec.bin.iter().chain(spec.bins.iter()) {

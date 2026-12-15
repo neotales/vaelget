@@ -50,10 +50,10 @@ Install scripts export `install(vg)` and return validated install actions throug
 | --- | --- |
 | `vg.mkdir(root, path)` | Create a directory |
 | `vg.copyFile(src, root, dest, opts?)` | Copy a file |
-| `vg.copyDir(src, root, dest, opts?)` | Copy a directory |
+| `vg.copyDir(src, root, dest, opts?)` | Copy a staging or `tmp:` directory (`"."` / `"tmp:."` for root) |
 | `vg.writeConfig(dest, content, opts?)` | Write config data |
 | `vg.writeFile(root, dest, content, opts?)` | Write a file |
-| `vg.installBin(src, name?)` | Install a binary |
+| `vg.installBin(src, name?)` | Install a binary or `app:<rel>` trampoline shim |
 | `vg.installFont(src, name?)` | Install a font |
 | `vg.installIcon(src, name, size?)` | Install an icon |
 | `vg.installDesktopIcon(options)` | Create a desktop entry |
@@ -67,6 +67,8 @@ Install scripts export `install(vg)` and return validated install actions throug
 | `vg.setRegistryValue(options)` | Set a Windows registry value |
 | `vg.setEnv(options)` | Set or update a managed environment variable (`demands.env = true`) |
 | `vg.addToPath(options?)` | Prepend a package directory to `PATH` (`demands.env = true`) |
+
+On `vg.copyDir` and `vg.extractArchive`, `allowRelativeSymlinks` defaults to `false` and is Unix-only; escaping, absolute, chained, directory, and dangling symlinks are rejected. On Windows, extensionless `app:<rel>` targets probe `.exe`, `.cmd`, and `.bat` before `<rel>`.
 
 The installer checks every action against the manifest's `[demands]` and package scope before it writes to disk. A declared uninstall script is stored with the package bundle SHA-256. Vaelget checks that digest before running the script.
 

@@ -13,15 +13,18 @@ use vaelget_manifest::ArchiveFormat;
 use xz2::read::XzDecoder;
 use zip::ZipArchive;
 
-use crate::safety::{OverwrittenFileBackup, atomic_write_bytes, resolve_contained_file};
-use crate::write_install_bytes;
+use crate::safety::{
+    OverwrittenFileBackup, atomic_write_bytes, resolve_contained_file,
+    validate_and_resolve_symlink_target, write_ephemeral_symlink,
+};
+use crate::{write_install_bytes, write_install_symlink};
 
 /// Maximum single extracted file size (256 MiB).
 pub const MAX_EXTRACTED_FILE_BYTES: u64 = 256 * 1024 * 1024;
-/// Maximum cumulative extracted bytes across all archive extractions in one install (1 GiB).
-pub const MAX_TOTAL_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024;
+/// Maximum cumulative extracted bytes across all archive extractions in one install (2 GiB).
+pub const MAX_TOTAL_EXTRACTED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Maximum cumulative archive entries across one install.
-pub const MAX_ARCHIVE_ENTRIES: usize = 16_384;
+pub const MAX_ARCHIVE_ENTRIES: usize = 65_536;
 
 /// Shared cumulative budget across chained nested archive extractions.
 #[derive(Clone, Debug)]
@@ -54,10 +57,27 @@ pub struct ExtractedFileRecord {
     pub shared: bool,
 }
 
+/// Materialized relative symlink record returned when extracting into a persistent root.
+#[derive(Clone, Debug)]
+pub struct ExtractedSymlinkRecord {
+    /// Absolute symlink path written.
+    pub abs_path: PathBuf,
+    /// Relative symlink target stored in the link.
+    pub target: String,
+    /// Optional backup if an existing regular file was overwritten.
+    pub file_backup: Option<OverwrittenFileBackup>,
+    /// Optional backup if an existing symlink was overwritten `(path, prev_target)`.
+    pub symlink_backup: Option<(PathBuf, String)>,
+    /// Whether an identical pre-existing symlink was reused instead of written.
+    pub shared: bool,
+}
+
 /// Sink abstraction so extraction works identically for staging/tmp AND journaled persistent roots.
 pub trait ExtractionSink {
     /// Writes one extracted regular file `rel_path` with `bytes` and `executable` bit.
     fn write_entry(&mut self, rel_path: &Path, bytes: &[u8], executable: bool) -> Outcome<()>;
+    /// Materializes one validated relative file symlink `rel_path -> target`.
+    fn write_symlink(&mut self, rel_path: &Path, target: &str) -> Outcome<()>;
 }
 
 /// Simple filesystem sink used for ephemeral staging/tmp directories.
@@ -74,6 +94,10 @@ impl ExtractionSink for EphemeralDirSink {
         let abs = resolve_contained_file(&self.root, rel_path, &mut created)?;
         let _ = atomic_write_bytes(&abs, bytes, executable, self.overwrite)?;
         Ok(())
+    }
+
+    fn write_symlink(&mut self, rel_path: &Path, target: &str) -> Outcome<()> {
+        write_ephemeral_symlink(&self.root, rel_path, target, self.overwrite)
     }
 }
 
@@ -93,6 +117,8 @@ pub struct PersistentRootSink<'a> {
     pub created_dirs: &'a mut Vec<PathBuf>,
     /// Extracted file records (forwarded to `PendingJournal`).
     pub extracted_files: &'a mut Vec<ExtractedFileRecord>,
+    /// Extracted symlink records (forwarded to `PendingJournal`).
+    pub extracted_symlinks: &'a mut Vec<ExtractedSymlinkRecord>,
 }
 
 impl ExtractionSink for PersistentRootSink<'_> {
@@ -120,14 +146,61 @@ impl ExtractionSink for PersistentRootSink<'_> {
         });
         Ok(())
     }
+
+    fn write_symlink(&mut self, rel_path: &Path, target: &str) -> Outcome<()> {
+        let combined = if self.dest_prefix.as_os_str().is_empty() {
+            rel_path.to_path_buf()
+        } else {
+            self.dest_prefix.join(rel_path)
+        };
+        let res = write_install_symlink(
+            self.root,
+            &combined,
+            target,
+            self.overwrite,
+            self.allow_identical,
+            self.protected_slot,
+            self.created_dirs,
+        )?;
+        self.extracted_symlinks.push(ExtractedSymlinkRecord {
+            abs_path: res.abs_path,
+            target: target.to_owned(),
+            file_backup: res.file_backup,
+            symlink_backup: res.symlink_backup,
+            shared: res.shared,
+        });
+        Ok(())
+    }
 }
 
-/// Streams and extracts an archive file from `archive_path` into `sink`.
+/// Streams and extracts an archive file from `archive_path` into `sink` (fail-closed on symlinks).
 pub fn extract_archive_file(
     archive_path: &Path,
     format: ArchiveFormat,
     strip_components: u32,
     members: &[String],
+    budget: &mut ExtractionBudget,
+    sink: &mut dyn ExtractionSink,
+) -> Outcome<()> {
+    extract_archive_file_with_options(
+        archive_path,
+        format,
+        strip_components,
+        members,
+        false,
+        budget,
+        sink,
+    )
+}
+
+/// Streams and extracts an archive file from `archive_path` into `sink`, optionally allowing
+/// strictly-contained relative file symlinks on Unix targets when `allow_relative_symlinks` is `true`.
+pub fn extract_archive_file_with_options(
+    archive_path: &Path,
+    format: ArchiveFormat,
+    strip_components: u32,
+    members: &[String],
+    allow_relative_symlinks: bool,
     budget: &mut ExtractionBudget,
     sink: &mut dyn ExtractionSink,
 ) -> Outcome<()> {
@@ -150,6 +223,7 @@ pub fn extract_archive_file(
             compressed_len,
             strip_components,
             members,
+            allow_relative_symlinks,
             budget,
             sink,
         ),
@@ -158,19 +232,29 @@ pub fn extract_archive_file(
             compressed_len,
             strip_components,
             members,
+            allow_relative_symlinks,
             budget,
             sink,
         ),
         ArchiveFormat::TarZst => {
             let dec = zstd::stream::read::Decoder::new(BufReader::new(file))
                 .map_err(|e| CoreError::Archive(format!("zstd init failed: {e}")))?;
-            extract_tar(dec, compressed_len, strip_components, members, budget, sink)
+            extract_tar(
+                dec,
+                compressed_len,
+                strip_components,
+                members,
+                allow_relative_symlinks,
+                budget,
+                sink,
+            )
         }
         ArchiveFormat::TarXz => extract_tar(
             XzDecoder::new(BufReader::new(file)),
             compressed_len,
             strip_components,
             members,
+            allow_relative_symlinks,
             budget,
             sink,
         ),
@@ -179,6 +263,7 @@ pub fn extract_archive_file(
             compressed_len,
             strip_components,
             members,
+            allow_relative_symlinks,
             budget,
             sink,
         ),
@@ -199,6 +284,7 @@ fn extract_tar<R: Read>(
     compressed_len: u64,
     strip_components: u32,
     members: &[String],
+    allow_relative_symlinks: bool,
     budget: &mut ExtractionBudget,
     sink: &mut dyn ExtractionSink,
 ) -> Outcome<()> {
@@ -208,6 +294,8 @@ fn extract_tar<R: Read>(
         .map_err(|e| CoreError::Archive(format!("failed to read tar entries: {e}")))?;
 
     let mut seen_lower: BTreeSet<String> = BTreeSet::new();
+    let mut extracted_regular_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut pending_symlinks: Vec<(PathBuf, String, PathBuf)> = Vec::new();
     let mut total_this_archive = 0u64;
 
     for entry_res in entries {
@@ -222,7 +310,8 @@ fn extract_tar<R: Read>(
         if entry_type.is_dir() {
             continue;
         }
-        if !entry_type.is_file() {
+        let is_symlink = entry_type.is_symlink();
+        if !entry_type.is_file() && !(allow_relative_symlinks && is_symlink) {
             return Err(CoreError::Archive(format!(
                 "refusing non-regular tar entry (symlink/hardlink/device): {:?}",
                 entry.path().ok()
@@ -248,6 +337,27 @@ fn extract_tar<R: Read>(
             )));
         }
 
+        if is_symlink {
+            let link_path = entry
+                .link_name()
+                .map_err(|e| CoreError::Archive(format!("invalid tar symlink target: {e}")))?
+                .ok_or_else(|| {
+                    CoreError::Archive(format!(
+                        "tar symlink missing link target: {}",
+                        raw_path.display()
+                    ))
+                })?;
+            let link_target = link_path
+                .to_str()
+                .ok_or_else(|| {
+                    CoreError::Archive("non-UTF8 symlink target in tar archive".to_owned())
+                })?
+                .to_owned();
+            let resolved = validate_and_resolve_symlink_target(&rel_dest, &link_target)?;
+            pending_symlinks.push((rel_dest, link_target, resolved));
+            continue;
+        }
+
         let declared_size = entry.header().size().unwrap_or(0);
         if declared_size > MAX_EXTRACTED_FILE_BYTES {
             return Err(CoreError::Archive(
@@ -269,8 +379,10 @@ fn extract_tar<R: Read>(
 
         let executable = entry.header().mode().is_ok_and(|m| (m & 0o111) != 0);
         sink.write_entry(&rel_dest, &buf, executable)?;
+        extracted_regular_files.insert(rel_dest);
     }
-    Ok(())
+
+    materialize_pending_symlinks(&pending_symlinks, &extracted_regular_files, sink)
 }
 
 fn extract_zip(
@@ -278,6 +390,7 @@ fn extract_zip(
     compressed_len: u64,
     strip_components: u32,
     members: &[String],
+    allow_relative_symlinks: bool,
     budget: &mut ExtractionBudget,
     sink: &mut dyn ExtractionSink,
 ) -> Outcome<()> {
@@ -288,6 +401,8 @@ fn extract_zip(
     }
 
     let mut seen_lower: BTreeSet<String> = BTreeSet::new();
+    let mut extracted_regular_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut pending_symlinks: Vec<(PathBuf, String, PathBuf)> = Vec::new();
     let mut total_this_archive = 0u64;
 
     for i in 0..archive.len() {
@@ -302,7 +417,8 @@ fn extract_zip(
             .name()
             .map_err(|e| CoreError::Archive(format!("invalid zip entry name: {e}")))?
             .into_owned();
-        if entry.is_symlink() {
+        let is_symlink = entry.is_symlink();
+        if is_symlink && !allow_relative_symlinks {
             return Err(CoreError::Archive(format!(
                 "refusing symlink entry in zip: {entry_name}"
             )));
@@ -321,6 +437,29 @@ fn extract_zip(
                 "case-insensitive path collision in zip: {}",
                 rel_dest.display()
             )));
+        }
+
+        if is_symlink {
+            if entry.size() > 512 {
+                return Err(CoreError::Archive(format!(
+                    "zip symlink target exceeds 512 bytes: {entry_name}"
+                )));
+            }
+            let mut buf = Vec::new();
+            let max_read = 512u64.min(budget.remaining_bytes);
+            let copied = io::copy(&mut (&mut entry).take(max_read + 1), &mut buf)?;
+            if copied > 512 || copied > budget.remaining_bytes {
+                return Err(CoreError::Archive(
+                    "zip symlink target exceeds 512 bytes or cumulative byte limit".to_owned(),
+                ));
+            }
+            budget.remaining_bytes -= copied;
+            total_this_archive = total_this_archive.saturating_add(copied);
+            let link_target = String::from_utf8(buf)
+                .map_err(|_| CoreError::Archive("non-UTF8 symlink target in zip".to_owned()))?;
+            let resolved = validate_and_resolve_symlink_target(&rel_dest, &link_target)?;
+            pending_symlinks.push((rel_dest, link_target, resolved));
+            continue;
         }
 
         if entry.size() > MAX_EXTRACTED_FILE_BYTES {
@@ -343,6 +482,27 @@ fn extract_zip(
 
         let executable = entry.unix_mode().is_some_and(|m| (m & 0o111) != 0);
         sink.write_entry(&rel_dest, &buf, executable)?;
+        extracted_regular_files.insert(rel_dest);
+    }
+
+    materialize_pending_symlinks(&pending_symlinks, &extracted_regular_files, sink)
+}
+
+fn materialize_pending_symlinks(
+    pending_symlinks: &[(PathBuf, String, PathBuf)],
+    extracted_regular_files: &BTreeSet<PathBuf>,
+    sink: &mut dyn ExtractionSink,
+) -> Outcome<()> {
+    for (rel_dest, link_target, resolved) in pending_symlinks {
+        if !extracted_regular_files.contains(resolved) {
+            return Err(CoreError::Archive(format!(
+                "symlink {} -> {} target {:?} is missing, a directory, or another symlink",
+                rel_dest.display(),
+                link_target,
+                resolved.display()
+            )));
+        }
+        sink.write_symlink(rel_dest, link_target)?;
     }
     Ok(())
 }
