@@ -42,12 +42,16 @@ vget registry index ./packages \
 - **Cron idempotency:** Unchanged `(id, version, sha256, manifest_sha256)` entries are skipped (`unchanged`) without bumping `snapshot_version`; content changes for an existing version fail closed unless `--force` is passed.
 - **Safety:** Refuses symlinks, skips hidden directories, `node_modules`, `target`, machine DSC profiles (`machine.*`), and unrelated non-manifest config files cleanly.
 
+Bundles produced by `defineExternalReleases` (or `defineBundle` with `latest`) publish all `package`, `meta`, and `external` entries, then pin the catalog `latest` version before signing `feed.json`. `vget registry set-latest <DIR> <PACKAGE_ID> <VERSION>` applies the same pin to an existing feed (idempotently: unchanged pins do not bump `snapshot_version` and missing or yanked versions fail closed). `vget registry show` lists every version, while `registry resolve` / `install` without a version req honor the catalog `latest` pin and explicit requirements such as `=2.0.0` still select non-latest versions. `registry verify` fails closed if any catalog `latest` points to a missing or yanked version.
+
 ## Sign and verify feeds
 
 Feed signing binds `feed.json.sig` (`vaelget-feed-ed25519-v1`) -> `feed.json` (`snapshot_version`, `expires_at`, `catalog_sha256`) -> `catalog.ndjson.zst` (`index_sha256`) -> `index/<shard>/<id>.ndjson` (`manifest_sha256`) -> `packages/<id>/<ver>/manifest.json` + `.vpkg`.
 
 ```sh
 vget keygen --out feed.key --pub-out feed.pub
+vget registry sign /srv/vaelget-feed --key feed.key --expires-in 14d
+vget registry set-latest /srv/vaelget-feed my-pkg 1.2.0
 vget registry sign /srv/vaelget-feed --key feed.key --expires-in 14d
 vget registry verify /srv/vaelget-feed --pubkey feed.pub --require-sig
 vget --registry /srv/vaelget-feed --feed-pubkey feed.pub install my-pkg

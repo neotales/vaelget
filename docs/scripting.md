@@ -15,7 +15,11 @@ Package discovery checks `vpkg.vts`, `vpkg.ts`, `vpkg.mts`, `vpkg.vjs`, `vpkg.js
 
 ## Write package and machine configs
 
-Package configs can use `defineConfig`, `defineBundle`, or `defineTargetMatrix`. Machine configs can use `defineMachineConfig`. `definePackages` creates a machine package section for an embedded host config:
+Package configs can use `defineConfig`, `defineBundle`, `defineTargetMatrix`, or `defineExternalReleases`. Machine configs can use `defineMachineConfig`. `definePackages` creates a machine package section for an embedded host config:
+
+`sourceMatrix(entries, options)` builds deterministic `[[sources]]` arrays for `kind = "external"` manifests from an object keyed by target triple (`"linux-x86_64"`, `"linux-x86_64-musl"`, `"windows-x86_64"`, ...) or an array of target entries. Options can be plain values or `(target, entry) => value` callbacks: `github` auto-wires `{ repo, tag, asset }` from `entry.asset` when `entry.url` is absent, `url`, `format` (defaults to `"zip"` on Windows and `"tar.gz"` elsewhere unless `defaultArchiveFormat: false`), `stripComponents`/`strip_components`, `verifyBin`/`verify_bin`, `extract`, `allowRelativeSymlinks`/`allow_relative_symlinks`, `omitAbi` (for example `["musl"]` to make that entry an ABI-less Linux fallback), and a `map(source, target, entry)` escape hatch. Per-entry fields always override shared `options` (including callback results); options act as defaults and fallbacks.
+
+`defineExternalReleases({ package, releases, sources, install?, demands?, dependencies?, latest? })` emits one `kind = "external"` manifest per release into a `defineBundle`-compatible bundle; `sources(rel, version)` usually calls `sourceMatrix`. An optional `latest` pin is validated against the emitted release versions and applied by `vget registry index` before feed signing. `defineBundle` also passes through an optional `latest` field.
 
 ```ts
 import { definePackages } from "vaelget:config";

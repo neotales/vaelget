@@ -37,11 +37,12 @@ use vaelget_manifest::{
 };
 use vaelget_registry::{
     RegistryClient, ResolvedArtifact, init_registry, parse_duration_spec, publish_manifest,
-    publish_manifest_value, publish_vpkg, sign_feed,
+    publish_manifest_value, publish_vpkg, set_package_latest, sign_feed,
 };
 use vaelget_script::{
-    BundlePackageEntry, CONFIG_TYPES_DTS, ConfigOutputKind, ScriptOptions, eval_config_output_file,
-    eval_machine_section_file, find_config_script_in_dir, is_config_script_path,
+    BundlePackageEntry, CONFIG_TYPES_DTS, ConfigOutputKind, EvaluatedBundle, ScriptOptions,
+    eval_config_output_file, eval_machine_section_file, find_config_script_in_dir,
+    is_config_script_path,
 };
 use vaelget_state::StateStore;
 use vaelget_vpkg::{
@@ -608,6 +609,15 @@ enum RegistryCmd {
         /// Snapshot expiration window recorded in `feed.json` (e.g. `14d`, `24h`).
         #[arg(long)]
         expires_in: Option<String>,
+    },
+    /// Explicitly set or pin the catalog `latest` version for a package in a v2 flat feed.
+    SetLatest {
+        /// Local flat-feed directory containing `feed.json` and `catalog.ndjson.zst`.
+        dir: PathBuf,
+        /// Package identifier.
+        package_id: String,
+        /// Non-yanked version present in the package shard to mark as `latest`.
+        version: String,
     },
     /// Sign `feed.json` at `dir` with an Ed25519 private key, writing `feed.json.sig`.
     Sign {
@@ -2764,9 +2774,42 @@ fn run_inner(
                         report.snapshot_version,
                         &report.catalog_sha256[..report.catalog_sha256.len().min(12)],
                     );
+                    if !report.latest_updated.is_empty() {
+                        println!(
+                            "updated latest for {} package(s):",
+                            report.latest_updated.len()
+                        );
+                        for update in &report.latest_updated {
+                            println!("  {} -> {}", update.id, update.latest);
+                        }
+                    }
                     if report.signed {
                         println!("signed feed.json -> {}/feed.json.sig", report.feed);
                     }
+                }
+                Ok(())
+            }
+            RegistryCmd::SetLatest {
+                dir,
+                package_id,
+                version,
+            } => {
+                let pkg_id = PackageId::new(package_id)?;
+                let changed = set_package_latest(dir, &pkg_id, version)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "package_id": pkg_id.as_str(),
+                            "latest": version,
+                            "changed": changed,
+                        }))
+                        .map_err(|e| CoreError::Registry(e.to_string()))?
+                    );
+                } else if changed {
+                    println!("set latest {} = {}", pkg_id, version);
+                } else {
+                    println!("latest {} already {}", pkg_id, version);
                 }
                 Ok(())
             }
@@ -4820,50 +4863,7 @@ fn handle_validate(
                 print_valid_single(&parsed, json_mode)?;
             }
             ConfigOutputKind::Bundle(bundle) => {
-                if json_mode {
-                    let pkg_vals: Vec<_> = bundle
-                        .packages
-                        .iter()
-                        .map(|p| serde_json::to_value(&p.manifest))
-                        .collect::<Result<_, _>>()
-                        .map_err(|e| CoreError::Manifest(e.to_string()))?;
-                    let meta_val = bundle
-                        .meta
-                        .as_ref()
-                        .map(serde_json::to_value)
-                        .transpose()
-                        .map_err(|e| CoreError::Manifest(e.to_string()))?;
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "kind": "bundle",
-                            "packages": pkg_vals,
-                            "meta": meta_val,
-                        }))
-                        .map_err(|e| CoreError::Manifest(e.to_string()))?
-                    );
-                } else {
-                    let ids: Vec<&str> = bundle
-                        .packages
-                        .iter()
-                        .map(|p| p.manifest.package.id.as_str())
-                        .collect();
-                    if let Some(ref meta) = bundle.meta {
-                        println!(
-                            "valid bundle: {} package(s) ({}), meta {} {}",
-                            bundle.packages.len(),
-                            ids.join(", "),
-                            meta.package.id,
-                            meta.package.version
-                        );
-                    } else {
-                        println!(
-                            "valid bundle: {} package(s) ({})",
-                            bundle.packages.len(),
-                            ids.join(", ")
-                        );
-                    }
-                }
+                print_valid_bundle(&bundle, json_mode)?;
             }
         }
         return Ok(());
@@ -4897,6 +4897,130 @@ fn print_valid_machine(profile: &MachineProfile, json_mode: bool) -> Outcome<()>
             "valid machine profile {} ({} packages)",
             profile.machine.id,
             profile.packages.len()
+        );
+    }
+    Ok(())
+}
+
+fn print_valid_bundle(bundle: &EvaluatedBundle, json_mode: bool) -> Outcome<()> {
+    for entry in &bundle.packages {
+        entry.manifest.validate()?;
+    }
+    if let Some(ref meta) = bundle.meta {
+        meta.validate()?;
+    }
+    let mut ids = BTreeSet::new();
+    for entry in &bundle.packages {
+        ids.insert(entry.manifest.package.id.as_str());
+    }
+    if let Some(ref latest) = bundle.latest {
+        if ids.len() != 1 {
+            return Err(CoreError::Manifest(format!(
+                "bundle with explicit `latest` must contain a single package id (found: {})",
+                ids.into_iter().collect::<Vec<_>>().join(", ")
+            )));
+        }
+        if !bundle
+            .packages
+            .iter()
+            .any(|entry| entry.manifest.package.version == *latest)
+        {
+            return Err(CoreError::Manifest(format!(
+                "bundle `latest` {latest:?} does not match any package version in bundle.packages"
+            )));
+        }
+    }
+    let single_id = if ids.len() == 1 {
+        ids.iter().next().copied()
+    } else {
+        None
+    };
+    let all_external = !bundle.packages.is_empty()
+        && bundle
+            .packages
+            .iter()
+            .all(|entry| entry.manifest.package.kind == PackageKind::External);
+    let is_external_releases = all_external && single_id.is_some();
+
+    if json_mode {
+        let pkg_vals: Vec<_> = bundle
+            .packages
+            .iter()
+            .map(|p| serde_json::to_value(&p.manifest))
+            .collect::<Result<_, _>>()
+            .map_err(|e| CoreError::Manifest(e.to_string()))?;
+        let meta_val = bundle
+            .meta
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| CoreError::Manifest(e.to_string()))?;
+        let mut obj = serde_json::json!({
+            "kind": if is_external_releases { "external_releases" } else { "bundle" },
+            "packages": pkg_vals,
+            "meta": meta_val,
+            "latest": bundle.latest,
+        });
+        if is_external_releases {
+            obj["package_id"] = serde_json::json!(single_id);
+            obj["version_count"] = serde_json::json!(bundle.packages.len());
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&obj).map_err(|e| CoreError::Manifest(e.to_string()))?
+        );
+        return Ok(());
+    }
+
+    if let (true, Some(id)) = (is_external_releases, single_id) {
+        let latest = match bundle.latest.clone() {
+            Some(ver) => ver,
+            None => bundle
+                .packages
+                .iter()
+                .filter_map(|entry| {
+                    semver::Version::parse(&entry.manifest.package.version)
+                        .ok()
+                        .map(|ver| (ver, entry.manifest.package.version.clone()))
+                })
+                .max_by(|a, b| a.0.cmp(&b.0))
+                .map(|(_, ver)| ver)
+                .unwrap_or_else(|| bundle.packages[0].manifest.package.version.clone()),
+        };
+        println!(
+            "valid external releases: {} ({} version(s), latest={})",
+            id,
+            bundle.packages.len(),
+            latest
+        );
+        return Ok(());
+    }
+
+    let package_ids: Vec<&str> = bundle
+        .packages
+        .iter()
+        .map(|p| p.manifest.package.id.as_str())
+        .collect();
+    if let Some(ref meta) = bundle.meta {
+        println!(
+            "valid bundle: {} package(s) ({}), meta {} {}",
+            bundle.packages.len(),
+            package_ids.join(", "),
+            meta.package.id,
+            meta.package.version
+        );
+    } else if let Some(ref latest) = bundle.latest {
+        println!(
+            "valid bundle: {} package(s) ({}, latest={})",
+            bundle.packages.len(),
+            package_ids.join(", "),
+            latest
+        );
+    } else {
+        println!(
+            "valid bundle: {} package(s) ({})",
+            bundle.packages.len(),
+            package_ids.join(", ")
         );
     }
     Ok(())
@@ -5344,15 +5468,44 @@ fn handle_registry_publish(
                 return print_published_single(&pub_ver, json_mode);
             }
             ConfigOutputKind::Bundle(bundle) => {
+                let latest_package_id = if let Some(ref _latest_ver) = bundle.latest {
+                    let mut ids = BTreeSet::new();
+                    for entry in &bundle.packages {
+                        ids.insert(entry.manifest.package.id.as_str().to_owned());
+                    }
+                    if ids.len() != 1 {
+                        return Err(CoreError::Manifest(format!(
+                            "bundle with explicit `latest` must contain a single package id (found: {})",
+                            ids.into_iter().collect::<Vec<_>>().join(", ")
+                        )));
+                    }
+                    let id_str = ids.into_iter().next().expect("single id exists");
+                    Some(PackageId::new(&id_str)?)
+                } else {
+                    None
+                };
                 let stage = tempdir()?;
                 let mut published = Vec::with_capacity(bundle.packages.len() + 1);
                 for entry in &bundle.packages {
-                    let vpkg_path = stage.path().join(format!(
-                        "{}-{}.vpkg",
-                        entry.manifest.package.id, entry.manifest.package.version
-                    ));
-                    build_bundle_vpkg(base_dir, entry, &vpkg_path)?;
-                    published.push(publish_vpkg(reg_dir, &vpkg_path, overwrite)?);
+                    if entry.manifest.package.kind == PackageKind::Package {
+                        let vpkg_path = stage.path().join(format!(
+                            "{}-{}.vpkg",
+                            entry.manifest.package.id, entry.manifest.package.version
+                        ));
+                        build_bundle_vpkg(base_dir, entry, &vpkg_path)?;
+                        published.push(publish_vpkg(reg_dir, &vpkg_path, overwrite)?);
+                    } else {
+                        published.push(publish_manifest_value(
+                            reg_dir,
+                            &entry.manifest,
+                            overwrite,
+                        )?);
+                    }
+                }
+                if let (Some(pkg_id), Some(latest_ver)) =
+                    (latest_package_id.as_ref(), bundle.latest.as_ref())
+                {
+                    set_package_latest(reg_dir, pkg_id, latest_ver)?;
                 }
                 if let Some(ref meta) = bundle.meta {
                     published.push(publish_manifest_value(reg_dir, meta, overwrite)?);
