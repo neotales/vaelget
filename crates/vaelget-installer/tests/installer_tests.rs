@@ -5140,13 +5140,10 @@ value = "{{project_dir}}/ws"
 
 #[test]
 fn managed_env_resolution_rejects_tampered_keys_and_symlinks() {
-    use vaelget_core::InstalledVersion;
-    use vaelget_installer::{resolve_project_env_with_env, resolve_scope_env_with_env};
+    use vaelget_installer::resolve_scope_env_with_env;
 
     let tmp = tempdir().unwrap();
     let sandbox = tmp.path().join("sandbox");
-    let project = tmp.path().join("project");
-    fs::create_dir_all(&project).unwrap();
     let bases = PlatformEnvBases::default();
 
     // 1. Tampered .json with PROMPT_COMMAND or LD_PRELOAD fails closed.
@@ -5230,6 +5227,11 @@ fn managed_env_resolution_rejects_tampered_keys_and_symlinks() {
     // 3. Symlinked <version_dir>/env fails closed.
     #[cfg(unix)]
     {
+        use vaelget_core::InstalledVersion;
+        use vaelget_installer::resolve_project_env_with_env;
+
+        let project = tmp.path().join("project");
+        fs::create_dir_all(&project).unwrap();
         let outside = tmp.path().join("outside");
         fs::create_dir_all(&outside).unwrap();
         let ver_dir = sandbox
