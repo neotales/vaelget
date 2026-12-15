@@ -119,6 +119,7 @@ pub fn open_regular_nofollow(root: Option<&Path>, path: &Path) -> Outcome<Option
     }
 }
 
+/// Opens a regular file without following a final symlink, or returns `None` if absent.
 #[cfg(not(unix))]
 pub fn open_regular_nofollow(root: Option<&Path>, path: &Path) -> Outcome<Option<File>> {
     verify_no_symlinks_path(root, path)?;
