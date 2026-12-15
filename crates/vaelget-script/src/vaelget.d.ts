@@ -19,6 +19,7 @@ export interface VaelgetContext {
     readonly vars: Readonly<Record<string, string>>;
   };
   mkdir(root: SafeRoot, path: string): void;
+  /** Publish an executable into `SafeRoot::Bin` from staging, `tmp:<rel>`, or `app:<rel>` (e.g. `"app:bin/java"`). */
   installBin(src: string, name?: string): void;
   writeConfig(dest: string, content: string, opts?: { overwrite?: boolean }): void;
 }
@@ -141,9 +142,13 @@ export interface ExternalSourceConfig {
   members?: string[];
   verify_bin?: string;
   verifyBin?: string;
+  allow_relative_symlinks?: boolean;
+  /** Allow contained relative file symlinks on Unix targets (default: `false`). Rejects escaping, absolute, chained, directory, and dangling targets. */
+  allowRelativeSymlinks?: boolean;
 }
 
 export interface BinSpecConfig {
+  /** Source executable path in staging, `tmp:<rel>`, or `app:<rel>` trampoline shim (e.g. `"app:bin/java"`). */
   src: string;
   name?: string;
   os?: TargetOs[];
@@ -170,10 +175,14 @@ export interface FileCopySpecConfig {
 }
 
 export interface DirCopySpecConfig {
+  /** Source directory in staging, `tmp:<rel>`, or `"."` / `"tmp:."` for the root itself. */
   src: string;
   root: SafeRoot;
   dest: string;
   overwrite?: boolean;
+  allow_relative_symlinks?: boolean;
+  /** Allow contained relative file symlinks on Unix targets (default: `false`). Rejects escaping, absolute, chained, directory, and dangling targets. */
+  allowRelativeSymlinks?: boolean;
   os?: TargetOs[];
   arch?: TargetArch[];
 }
@@ -301,6 +310,9 @@ export interface ExtractArchiveSpecConfig {
   members?: string[];
   sha256?: string;
   overwrite?: boolean;
+  allow_relative_symlinks?: boolean;
+  /** Allow contained relative file symlinks on Unix targets (default: `false`). Rejects escaping, absolute, chained, directory, and dangling targets. */
+  allowRelativeSymlinks?: boolean;
   os?: TargetOs[];
   arch?: TargetArch[];
 }
@@ -607,7 +619,17 @@ export interface VaelInstallSdk {
     dest: string,
     opts?: { executable?: boolean; overwrite?: boolean },
   ): void;
-  copyDir(src: string, root: SafeRoot, dest: string, opts?: { overwrite?: boolean }): void;
+  /**
+   * Copy a directory from staging or `tmp:` (including `"."` or `"tmp:."` for the root) into a target root.
+   *
+   * `opts.allowRelativeSymlinks` defaults to `false` and is Unix-only; escaping, absolute, chained, directory, and dangling symlinks are rejected.
+   */
+  copyDir(
+    src: string,
+    root: SafeRoot,
+    dest: string,
+    opts?: { overwrite?: boolean; allowRelativeSymlinks?: boolean },
+  ): void;
   writeFile(
     root: SafeRoot,
     dest: string,
@@ -619,6 +641,7 @@ export interface VaelInstallSdk {
     content: string,
     opts?: { executable?: boolean; overwrite?: boolean },
   ): void;
+  /** Publish an executable into `SafeRoot::Bin` from staging, `tmp:<rel>`, or `app:<rel>` trampoline shim (e.g. `"app:bin/java"`). */
   installBin(src: string, name?: string): void;
   installFont(src: string, name?: string): void;
   installIcon(src: string, name: string, size?: string): void;
@@ -647,6 +670,11 @@ export interface VaelInstallSdk {
     icon?: string;
     description?: string;
   }): void;
+  /**
+   * Extract a bounded archive into a target root.
+   *
+   * `opts.allowRelativeSymlinks` defaults to `false` and is Unix-only; escaping, absolute, chained, directory, and dangling symlinks are rejected.
+   */
   extractArchive(opts: {
     src: string;
     format: Exclude<ArchiveFormat, "raw">;
@@ -656,6 +684,7 @@ export interface VaelInstallSdk {
     members?: string[];
     sha256?: string;
     overwrite?: boolean;
+    allowRelativeSymlinks?: boolean;
   }): void;
   setPermissions(opts: {
     root: PackagePrivateRoot;

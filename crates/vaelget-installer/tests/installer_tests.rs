@@ -2193,6 +2193,7 @@ fn external_download_verifies_sha256_before_extraction() {
         strip_components: 1,
         members: vec![],
         verify_bin: Some("bin/demo".into()),
+        allow_relative_symlinks: false,
     };
     assert!(fetch_and_extract_external(&bad_source, &staging, true).is_err());
     assert!(!staging.join("bin/demo").exists());
@@ -2264,6 +2265,7 @@ fn nested_archive_tmp_chaining_permissions_services_and_registry_reverse_cleanly
                 members: vec![],
                 sha256: Some(sha256_hex(&nested_tgz)),
                 overwrite: false,
+                allow_relative_symlinks: false,
             },
             InstallAction::InstallBin {
                 src: "tmp:bin/worker".into(),
@@ -2279,6 +2281,7 @@ fn nested_archive_tmp_chaining_permissions_services_and_registry_reverse_cleanly
                 members: vec!["assets/logo.txt".into()],
                 sha256: None,
                 overwrite: false,
+                allow_relative_symlinks: false,
             },
             InstallAction::SetPermissions {
                 root: SafeRoot::Data,
@@ -5789,4 +5792,1138 @@ value = "{{project_dir}}/.cache"
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(user_shims, vec!["user-tool"]);
+}
+
+#[test]
+fn archive_limits_support_modern_sdk_runtimes() {
+    assert_eq!(
+        vaelget_installer::archive::MAX_TOTAL_EXTRACTED_BYTES,
+        2 * 1024 * 1024 * 1024
+    );
+    assert_eq!(vaelget_installer::archive::MAX_ARCHIVE_ENTRIES, 65_536);
+}
+
+#[test]
+fn copy_dir_flattens_staging_root_into_app_root_and_uninstalls() {
+    let tmp = tempdir().unwrap();
+    let staging = tmp.path().join("staging");
+    let sandbox = tmp.path().join("sandbox");
+    fs::create_dir_all(staging.join("bin")).unwrap();
+    fs::create_dir_all(staging.join("lib")).unwrap();
+    fs::write(staging.join("README.txt"), b"readme").unwrap();
+    fs::write(staging.join("bin/demo"), b"#!/bin/sh\necho ok\n").unwrap();
+    fs::write(staging.join("lib/data.txt"), b"payload").unwrap();
+
+    let pkg_id = PackageId::new("flat-copy").unwrap();
+    let roots = PlatformRoots::resolve(
+        InstallScope::User,
+        TargetOs::Linux,
+        &PlatformEnvBases::default(),
+        &pkg_id,
+        Some(&sandbox),
+    )
+    .unwrap();
+    let mut journal = MemoryJournal::new();
+    let plan = InstallPlan {
+        package_id: pkg_id.clone(),
+        version: "1.0.0".into(),
+        target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
+        scope: InstallScope::User,
+        demands: ManifestDemands::default(),
+        actions: vec![InstallAction::CopyDir {
+            src: ".".into(),
+            root: SafeRoot::App,
+            dest: ".".into(),
+            overwrite: false,
+            allow_relative_symlinks: false,
+        }],
+    };
+    execute_plan(
+        &plan,
+        &staging,
+        &roots,
+        &mut journal,
+        &InstallOptions {
+            scope: InstallScope::User,
+            target_os: TargetOs::Linux,
+            package_kind: "package".into(),
+            source_label: "test".into(),
+            manifest_sha256: "2".repeat(64),
+            force_overwrite: false,
+            sandboxed: true,
+            demands: ManifestDemands::default(),
+            features: FeatureFlags::default(),
+            allow_identical_existing: false,
+            shared_slot_dir: None,
+            shared_slot_owner: None,
+        },
+    )
+    .unwrap();
+
+    let app_root = roots.get(SafeRoot::App);
+    assert_eq!(fs::read(app_root.join("README.txt")).unwrap(), b"readme");
+    assert_eq!(
+        fs::read(app_root.join("bin/demo")).unwrap(),
+        b"#!/bin/sh\necho ok\n"
+    );
+    assert_eq!(fs::read(app_root.join("lib/data.txt")).unwrap(), b"payload");
+    assert!(
+        verify_package(&pkg_id, InstallScope::User, &journal)
+            .unwrap()
+            .is_ok()
+    );
+
+    uninstall_package(&pkg_id, InstallScope::User, &mut journal).unwrap();
+    assert!(!app_root.join("README.txt").exists());
+    assert!(!app_root.join("bin/demo").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn install_bin_app_trampoline_works_in_user_side_by_side_and_project_scopes() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let tmp = tempdir().unwrap();
+    let pkg_dir = tmp.path().join("pkg");
+    fs::create_dir_all(pkg_dir.join("files/bin")).unwrap();
+    fs::create_dir_all(pkg_dir.join("files/share")).unwrap();
+    fs::write(
+        pkg_dir.join("files/share/greeting.txt"),
+        b"hello-from-sibling",
+    )
+    .unwrap();
+    let script_path = pkg_dir.join("files/bin/demo-rt");
+    fs::write(
+        &script_path,
+        "#!/bin/sh\ndir=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\ncat \"$dir/../share/greeting.txt\"\nprintf \":%s\" \"$1\"\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script_path, perms).unwrap();
+
+    let manifest_path = pkg_dir.join("vpkg.toml");
+    fs::write(
+        &manifest_path,
+        r#"
+schema_version = 1
+[package]
+id = "demo-rt"
+version = "1.2.3"
+kind = "package"
+
+[[install.copy_dirs]]
+src = "."
+root = "app"
+dest = "."
+
+[[install.bins]]
+src = "app:bin/demo-rt"
+"#,
+    )
+    .unwrap();
+
+    let pkg_id = PackageId::new("demo-rt").unwrap();
+    let prep_user = PrepareOptions {
+        scope: InstallScope::User,
+        target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
+        ..Default::default()
+    };
+
+    // 1. User scope direct install
+    let user_sandbox = tmp.path().join("user-sandbox");
+    let user_roots = PlatformRoots::resolve(
+        InstallScope::User,
+        TargetOs::Linux,
+        &PlatformEnvBases::default(),
+        &pkg_id,
+        Some(&user_sandbox),
+    )
+    .unwrap();
+    let mut user_journal = MemoryJournal::new();
+    install_package(
+        PackageSource::ManifestFile(&manifest_path),
+        &user_roots,
+        &mut user_journal,
+        &prep_user,
+        false,
+        true,
+    )
+    .unwrap();
+    let user_bin = user_roots.get(SafeRoot::Bin).join("demo-rt");
+    let out = Command::new(&user_bin).arg("u1").output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "hello-from-sibling:u1"
+    );
+    assert!(
+        verify_package(&pkg_id, InstallScope::User, &user_journal)
+            .unwrap()
+            .is_ok()
+    );
+    uninstall_package(&pkg_id, InstallScope::User, &mut user_journal).unwrap();
+    assert!(!user_bin.exists());
+    assert!(!user_roots.get(SafeRoot::App).join("bin/demo-rt").exists());
+
+    // 2. Side-by-side User scope
+    let sbs_sandbox = tmp.path().join("sbs-sandbox");
+    let mut sbs_journal = MemoryJournal::new();
+    let sbs_report = install_side_by_side(
+        PackageSource::ManifestFile(&manifest_path),
+        &PlatformEnvBases::default(),
+        Some(&sbs_sandbox),
+        &mut sbs_journal,
+        &prep_user,
+        true,
+        false,
+    )
+    .unwrap();
+    assert_eq!(sbs_report.version.bins, vec!["demo-rt".to_owned()]);
+    let shared_shim = PlatformRoots::shims_dir_with_project(
+        InstallScope::User,
+        TargetOs::Linux,
+        &PlatformEnvBases::default(),
+        Some(&sbs_sandbox),
+        None,
+    )
+    .unwrap()
+    .join("demo-rt");
+    let out = Command::new(&shared_shim).arg("sbs").output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "hello-from-sibling:sbs"
+    );
+    uninstall_version(
+        &pkg_id,
+        "1.2.3",
+        InstallScope::User,
+        TargetOs::Linux,
+        &PlatformEnvBases::default(),
+        Some(&sbs_sandbox),
+        &mut sbs_journal,
+    )
+    .unwrap();
+    assert!(!shared_shim.exists());
+
+    // 3. Project scope side-by-side
+    let proj_sandbox = tmp.path().join("proj-sandbox");
+    let project_root = tmp.path().join("my-project");
+    fs::create_dir_all(&project_root).unwrap();
+    let staging = tempdir().unwrap();
+    let prep_proj = PrepareOptions {
+        scope: InstallScope::Project,
+        target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
+        ..Default::default()
+    };
+    let compiled_proj = vaelget_installer::prepare_package(
+        PackageSource::ManifestFile(&manifest_path),
+        staging.path(),
+        &prep_proj,
+    )
+    .unwrap();
+    let mut proj_journal = MemoryJournal::new();
+    let proj_report = vaelget_installer::commit_compiled_side_by_side_with_project(
+        compiled_proj,
+        staging.path(),
+        &PlatformEnvBases::default(),
+        Some(&proj_sandbox),
+        Some(&project_root),
+        &mut proj_journal,
+        true,
+        false,
+    )
+    .unwrap();
+    assert_eq!(proj_report.version.bins, vec!["demo-rt".to_owned()]);
+    let env_paths = vaelget_installer::resolve_project_env_paths(
+        &proj_journal,
+        TargetOs::Linux,
+        &PlatformEnvBases::default(),
+        Some(&proj_sandbox),
+        Some(&project_root),
+    )
+    .unwrap();
+    let proj_bin = env_paths.bin_dirs[0].join("demo-rt");
+    let out = Command::new(&proj_bin).arg("prj").output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "hello-from-sibling:prj"
+    );
+    vaelget_installer::uninstall_version_with_project(
+        &pkg_id,
+        "1.2.3",
+        InstallScope::Project,
+        TargetOs::Linux,
+        &PlatformEnvBases::default(),
+        Some(&proj_sandbox),
+        Some(&project_root),
+        &mut proj_journal,
+    )
+    .unwrap();
+    assert!(!proj_bin.exists());
+}
+
+#[test]
+fn install_bin_app_windows_probes_exe_and_avoids_double_extension() {
+    let tmp = tempdir().unwrap();
+    let staging = tmp.path().join("staging");
+    let sandbox = tmp.path().join("sandbox");
+    fs::create_dir_all(staging.join("bin")).unwrap();
+    fs::write(staging.join("bin/java.exe"), b"MZ-dummy").unwrap();
+
+    let pkg_id = PackageId::new("win-jdk").unwrap();
+    let roots = PlatformRoots::resolve(
+        InstallScope::User,
+        TargetOs::Windows,
+        &PlatformEnvBases::default(),
+        &pkg_id,
+        Some(&sandbox),
+    )
+    .unwrap();
+    let mut journal = MemoryJournal::new();
+    let plan = InstallPlan {
+        package_id: pkg_id.clone(),
+        version: "21.0.0".into(),
+        target: TargetTriple::new(TargetOs::Windows, TargetArch::X86_64, None).unwrap(),
+        scope: InstallScope::User,
+        demands: ManifestDemands::default(),
+        actions: vec![
+            InstallAction::CopyDir {
+                src: ".".into(),
+                root: SafeRoot::App,
+                dest: ".".into(),
+                overwrite: false,
+                allow_relative_symlinks: false,
+            },
+            InstallAction::InstallBin {
+                src: "app:bin/java".into(),
+                name: None,
+            },
+            InstallAction::InstallBin {
+                src: "app:bin/java.exe".into(),
+                name: Some("javac.exe".into()),
+            },
+        ],
+    };
+    execute_plan(
+        &plan,
+        &staging,
+        &roots,
+        &mut journal,
+        &InstallOptions {
+            scope: InstallScope::User,
+            target_os: TargetOs::Windows,
+            package_kind: "package".into(),
+            source_label: "test".into(),
+            manifest_sha256: "3".repeat(64),
+            force_overwrite: false,
+            sandboxed: true,
+            demands: ManifestDemands::default(),
+            features: FeatureFlags::default(),
+            allow_identical_existing: false,
+            shared_slot_dir: None,
+            shared_slot_owner: None,
+        },
+    )
+    .unwrap();
+
+    let bin_root = roots.get(SafeRoot::Bin);
+    let java_cmd = fs::read_to_string(bin_root.join("java.cmd")).unwrap();
+    assert!(java_cmd.contains("java.exe\" %*"));
+    assert!(!bin_root.join("java.exe.cmd").exists());
+    let javac_cmd = fs::read_to_string(bin_root.join("javac.cmd")).unwrap();
+    assert!(javac_cmd.contains("java.exe\" %*"));
+    assert!(!bin_root.join("javac.exe.cmd").exists());
+}
+
+fn build_tar_gz_with_symlinks(files: &[(&str, &[u8], u32)], symlinks: &[(&str, &str)]) -> Vec<u8> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    {
+        let mut tar = tar::Builder::new(&mut enc);
+        for (link_path, target) in symlinks {
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Symlink);
+            hdr.set_size(0);
+            hdr.set_mode(0o777);
+            hdr.set_link_name_literal(target.as_bytes()).unwrap();
+            hdr.set_cksum();
+            tar.append_data(&mut hdr, link_path, &[][..]).unwrap();
+        }
+        for (path, data, mode) in files {
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(data.len() as u64);
+            hdr.set_mode(*mode);
+            hdr.set_cksum();
+            tar.append_data(&mut hdr, path, *data).unwrap();
+        }
+        tar.finish().unwrap();
+    }
+    enc.finish().unwrap()
+}
+
+#[test]
+fn allow_relative_symlinks_false_still_rejects_symlinks_and_unsafe_targets_fail_closed() {
+    let tmp = tempdir().unwrap();
+    let staging = tmp.path().join("staging");
+    fs::create_dir_all(&staging).unwrap();
+
+    // 1. Default allow_relative_symlinks = false rejects symlinks in tar and zip
+    let valid_tgz = build_tar_gz_with_symlinks(
+        &[(
+            "pkg/lib/node_modules/npm/bin/npm-cli.js",
+            b"#!/bin/sh\necho npm\n",
+            0o755,
+        )],
+        &[("pkg/bin/npm", "../lib/node_modules/npm/bin/npm-cli.js")],
+    );
+    let archive_path = tmp.path().join("node.tar.gz");
+    fs::write(&archive_path, &valid_tgz).unwrap();
+
+    let denied_source = ExternalSource {
+        os: TargetOs::Linux,
+        arch: TargetArch::X86_64,
+        abi: None,
+        url: Some(format!("file://{}", archive_path.display())),
+        github: None,
+        sha256: sha256_hex(&valid_tgz),
+        blake3: None,
+        format: ArchiveFormat::TarGz,
+        strip_components: 1,
+        members: vec![],
+        verify_bin: None,
+        allow_relative_symlinks: false,
+    };
+    assert!(fetch_and_extract_external(&denied_source, &staging, true).is_err());
+
+    // Zip with symlink rejected when false
+    let zip_path = tmp.path().join("node.zip");
+    {
+        use std::io::Write;
+        let f = fs::File::create(&zip_path).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.add_symlink("bin/npm", "../lib/npm-cli.js", opts)
+            .unwrap();
+        zw.start_file("lib/npm-cli.js", opts).unwrap();
+        zw.write_all(b"ok").unwrap();
+        zw.finish().unwrap();
+    }
+    let mut budget = vaelget_installer::archive::ExtractionBudget::default();
+    let mut sink = vaelget_installer::archive::EphemeralDirSink {
+        root: tmp.path().join("zip_out_denied"),
+        overwrite: true,
+    };
+    assert!(
+        vaelget_installer::archive::extract_archive_file(
+            &zip_path,
+            ArchiveFormat::Zip,
+            0,
+            &[],
+            &mut budget,
+            &mut sink,
+        )
+        .is_err()
+    );
+
+    // 2. Even with allow_relative_symlinks = true, unsafe targets are always rejected
+    let bad_cases = [
+        ("escape", ("pkg/bin/bad", "../../etc/passwd"), &[][..]),
+        ("absolute", ("pkg/bin/bad", "/etc/passwd"), &[][..]),
+        ("dangling", ("pkg/bin/bad", "../missing.js"), &[][..]),
+        (
+            "directory_target",
+            ("pkg/bin/bad", "../lib"),
+            &[("pkg/lib/real.txt", b"hi" as &[u8], 0o644)][..],
+        ),
+        (
+            "chained_symlink",
+            ("pkg/bin/chain", "./npm"),
+            &[("pkg/lib/npm-cli.js", b"hi" as &[u8], 0o644)][..],
+        ),
+        ("backslash", ("pkg/bin/bad", "..\\lib\\foo"), &[][..]),
+        ("drive_prefix", ("pkg/bin/bad", "C:foo"), &[][..]),
+    ];
+    for (label, (link_path, target), files) in bad_cases {
+        let mut syms = vec![(link_path, target)];
+        if label == "chained_symlink" {
+            syms.push(("pkg/bin/npm", "../lib/npm-cli.js"));
+        }
+        let tgz = build_tar_gz_with_symlinks(files, &syms);
+        let p = tmp.path().join(format!("{label}.tar.gz"));
+        fs::write(&p, &tgz).unwrap();
+        let src = ExternalSource {
+            os: TargetOs::Linux,
+            arch: TargetArch::X86_64,
+            abi: None,
+            url: Some(format!("file://{}", p.display())),
+            github: None,
+            sha256: sha256_hex(&tgz),
+            blake3: None,
+            format: ArchiveFormat::TarGz,
+            strip_components: 1,
+            members: vec![],
+            verify_bin: None,
+            allow_relative_symlinks: true,
+        };
+        let dst = tmp.path().join(format!("out-{label}"));
+        assert!(
+            fetch_and_extract_external(&src, &dst, true).is_err(),
+            "unsafe symlink case {label} must fail closed"
+        );
+    }
+
+    // 3. CopyDir with allow_relative_symlinks = false rejects staging symlink
+    #[cfg(unix)]
+    {
+        let sandbox = tmp.path().join("sandbox");
+        let copy_src = tmp.path().join("copy_src");
+        fs::create_dir_all(copy_src.join("bin")).unwrap();
+        fs::create_dir_all(copy_src.join("lib")).unwrap();
+        fs::write(copy_src.join("lib/tool.js"), b"hi").unwrap();
+        std::os::unix::fs::symlink("../lib/tool.js", copy_src.join("bin/tool")).unwrap();
+
+        let pkg_id = PackageId::new("copy-deny-sym").unwrap();
+        let roots = PlatformRoots::resolve(
+            InstallScope::User,
+            TargetOs::Linux,
+            &PlatformEnvBases::default(),
+            &pkg_id,
+            Some(&sandbox),
+        )
+        .unwrap();
+        let mut journal = MemoryJournal::new();
+        let plan = InstallPlan {
+            package_id: pkg_id,
+            version: "1.0.0".into(),
+            target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
+            scope: InstallScope::User,
+            demands: ManifestDemands::default(),
+            actions: vec![InstallAction::CopyDir {
+                src: ".".into(),
+                root: SafeRoot::App,
+                dest: ".".into(),
+                overwrite: false,
+                allow_relative_symlinks: false,
+            }],
+        };
+        assert!(
+            execute_plan(
+                &plan,
+                &copy_src,
+                &roots,
+                &mut journal,
+                &InstallOptions {
+                    scope: InstallScope::User,
+                    target_os: TargetOs::Linux,
+                    package_kind: "package".into(),
+                    source_label: "test".into(),
+                    manifest_sha256: "4".repeat(64),
+                    force_overwrite: false,
+                    sandboxed: true,
+                    demands: ManifestDemands::default(),
+                    features: FeatureFlags::default(),
+                    allow_identical_existing: false,
+                    shared_slot_dir: None,
+                    shared_slot_owner: None,
+                },
+            )
+            .is_err()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn allow_relative_symlinks_true_extracts_copies_verifies_trampolines_and_uninstalls() {
+    use std::process::Command;
+
+    let tmp = tempdir().unwrap();
+    let staging = tmp.path().join("staging");
+    let sandbox = tmp.path().join("sandbox");
+
+    let tgz = build_tar_gz_with_symlinks(
+        &[(
+            "node-v22/lib/node_modules/npm/bin/npm-cli.js",
+            b"#!/bin/sh\necho npm-cli-ok:$1\n",
+            0o755,
+        )],
+        &[("node-v22/bin/npm", "../lib/node_modules/npm/bin/npm-cli.js")],
+    );
+    let archive_path = tmp.path().join("node.tar.gz");
+    fs::write(&archive_path, &tgz).unwrap();
+
+    let source = ExternalSource {
+        os: TargetOs::Linux,
+        arch: TargetArch::X86_64,
+        abi: None,
+        url: Some(format!("file://{}", archive_path.display())),
+        github: None,
+        sha256: sha256_hex(&tgz),
+        blake3: None,
+        format: ArchiveFormat::TarGz,
+        strip_components: 1,
+        members: vec![],
+        verify_bin: Some("bin/npm".into()),
+        allow_relative_symlinks: true,
+    };
+    fetch_and_extract_external(&source, &staging, true).unwrap();
+    assert_eq!(
+        fs::read_link(staging.join("bin/npm")).unwrap(),
+        Path::new("../lib/node_modules/npm/bin/npm-cli.js")
+    );
+
+    let pkg_id = PackageId::new("node-sym").unwrap();
+    let roots = PlatformRoots::resolve(
+        InstallScope::User,
+        TargetOs::Linux,
+        &PlatformEnvBases::default(),
+        &pkg_id,
+        Some(&sandbox),
+    )
+    .unwrap();
+    let mut journal = MemoryJournal::new();
+    let plan = InstallPlan {
+        package_id: pkg_id.clone(),
+        version: "22.0.0".into(),
+        target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
+        scope: InstallScope::User,
+        demands: ManifestDemands::default(),
+        actions: vec![
+            InstallAction::CopyDir {
+                src: ".".into(),
+                root: SafeRoot::App,
+                dest: ".".into(),
+                overwrite: false,
+                allow_relative_symlinks: true,
+            },
+            InstallAction::InstallBin {
+                src: "app:bin/npm".into(),
+                name: None,
+            },
+        ],
+    };
+    execute_plan(
+        &plan,
+        &staging,
+        &roots,
+        &mut journal,
+        &InstallOptions {
+            scope: InstallScope::User,
+            target_os: TargetOs::Linux,
+            package_kind: "external".into(),
+            source_label: "test".into(),
+            manifest_sha256: "5".repeat(64),
+            force_overwrite: false,
+            sandboxed: true,
+            demands: ManifestDemands::default(),
+            features: FeatureFlags::default(),
+            allow_identical_existing: false,
+            shared_slot_dir: None,
+            shared_slot_owner: None,
+        },
+    )
+    .unwrap();
+
+    let installed_npm_link = roots.get(SafeRoot::App).join("bin/npm");
+    assert_eq!(
+        fs::read_link(&installed_npm_link).unwrap(),
+        Path::new("../lib/node_modules/npm/bin/npm-cli.js")
+    );
+
+    let bin_shim = roots.get(SafeRoot::Bin).join("npm");
+    let out = Command::new(&bin_shim).arg("install").output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "npm-cli-ok:install"
+    );
+
+    let verify = verify_package(&pkg_id, InstallScope::User, &journal).unwrap();
+    assert!(verify.is_ok(), "unexpected verify failure: {verify:?}");
+
+    // Tampering symlink target is caught by verify_package
+    fs::remove_file(&installed_npm_link).unwrap();
+    std::os::unix::fs::symlink("../lib/other.js", &installed_npm_link).unwrap();
+    let tampered = verify_package(&pkg_id, InstallScope::User, &journal).unwrap();
+    assert!(!tampered.is_ok());
+    assert_eq!(
+        tampered.mismatched,
+        vec![installed_npm_link.to_string_lossy().into_owned()]
+    );
+    fs::remove_file(&installed_npm_link).unwrap();
+    std::os::unix::fs::symlink(
+        "../lib/node_modules/npm/bin/npm-cli.js",
+        &installed_npm_link,
+    )
+    .unwrap();
+
+    // Clean uninstall removes trampoline, symlink, target file, and dirs
+    uninstall_package(&pkg_id, InstallScope::User, &mut journal).unwrap();
+    assert!(!bin_shim.exists());
+    assert!(fs::symlink_metadata(&installed_npm_link).is_err());
+    assert!(
+        !roots
+            .get(SafeRoot::App)
+            .join("lib/node_modules/npm/bin/npm-cli.js")
+            .exists()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_slot_rollback_preserves_first_owner_files_and_symlinks() {
+    let tmp = tempdir().unwrap();
+    let sandbox = tmp.path().join("sandbox");
+    let staging = tmp.path().join("staging");
+    fs::create_dir_all(staging.join("bin")).unwrap();
+    fs::create_dir_all(staging.join("lib")).unwrap();
+    fs::write(staging.join("lib/tool.js"), b"console.log('ok');\n").unwrap();
+    std::os::unix::fs::symlink("../lib/tool.js", staging.join("bin/tool")).unwrap();
+
+    let pkg_id = PackageId::new("shared-sym").unwrap();
+    let bases = PlatformEnvBases::default();
+    let slot_dir = PlatformRoots::version_dir_with_project(
+        InstallScope::User,
+        TargetOs::Linux,
+        &bases,
+        &pkg_id,
+        "1.0.0",
+        Some(&sandbox),
+        None,
+    )
+    .unwrap();
+    let user_roots = PlatformRoots::resolve_versioned_with_project(
+        InstallScope::User,
+        TargetOs::Linux,
+        &bases,
+        &pkg_id,
+        "1.0.0",
+        Some(&sandbox),
+        None,
+    )
+    .unwrap();
+
+    // First owner installs regular file + relative symlink into the shared slot.
+    let owner_a = vaelget_installer::slot_owner_key(InstallScope::User, None).unwrap();
+    let mut journal_a = MemoryJournal::new();
+    let plan_a = InstallPlan {
+        package_id: pkg_id.clone(),
+        version: "1.0.0".into(),
+        target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
+        scope: InstallScope::User,
+        demands: ManifestDemands::default(),
+        actions: vec![InstallAction::CopyDir {
+            src: ".".into(),
+            root: SafeRoot::App,
+            dest: ".".into(),
+            overwrite: false,
+            allow_relative_symlinks: true,
+        }],
+    };
+    execute_plan(
+        &plan_a,
+        &staging,
+        &user_roots,
+        &mut journal_a,
+        &InstallOptions {
+            scope: InstallScope::User,
+            target_os: TargetOs::Linux,
+            package_kind: "package".into(),
+            source_label: "test".into(),
+            manifest_sha256: "a".repeat(64),
+            force_overwrite: false,
+            sandboxed: true,
+            demands: ManifestDemands::default(),
+            features: FeatureFlags::default(),
+            allow_identical_existing: true,
+            shared_slot_dir: Some(slot_dir.clone()),
+            shared_slot_owner: Some(owner_a),
+        },
+    )
+    .unwrap();
+
+    // Second owner reuses the shared slot's files and symlinks, writes one private file,
+    // and then fails on a missing trailing action. Rollback must remove only the second owner's
+    // unshared write while preserving Owner A's live files and symlinks.
+    let proj_dir = tmp.path().join("project-b");
+    fs::create_dir_all(&proj_dir).unwrap();
+    let owner_b =
+        vaelget_installer::slot_owner_key(InstallScope::Project, Some(&proj_dir)).unwrap();
+    let proj_roots = PlatformRoots::resolve_versioned_with_project(
+        InstallScope::Project,
+        TargetOs::Linux,
+        &bases,
+        &pkg_id,
+        "1.0.0",
+        Some(&sandbox),
+        Some(&proj_dir),
+    )
+    .unwrap();
+    let mut journal_b = MemoryJournal::new();
+    let plan_b = InstallPlan {
+        package_id: pkg_id,
+        version: "1.0.0".into(),
+        target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
+        scope: InstallScope::Project,
+        demands: ManifestDemands::default(),
+        actions: vec![
+            InstallAction::CopyDir {
+                src: ".".into(),
+                root: SafeRoot::App,
+                dest: ".".into(),
+                overwrite: false,
+                allow_relative_symlinks: true,
+            },
+            InstallAction::WriteFile {
+                root: SafeRoot::Data,
+                dest: "extra/owned-by-b.txt".into(),
+                content: "ephemeral".into(),
+                executable: false,
+                overwrite: false,
+            },
+            InstallAction::CopyFile {
+                src: "missing-file.txt".into(),
+                root: SafeRoot::App,
+                dest: "never.txt".into(),
+                executable: false,
+                overwrite: false,
+            },
+        ],
+    };
+    let err = execute_plan(
+        &plan_b,
+        &staging,
+        &proj_roots,
+        &mut journal_b,
+        &InstallOptions {
+            scope: InstallScope::Project,
+            target_os: TargetOs::Linux,
+            package_kind: "package".into(),
+            source_label: "test".into(),
+            manifest_sha256: "b".repeat(64),
+            force_overwrite: false,
+            sandboxed: true,
+            demands: ManifestDemands::default(),
+            features: FeatureFlags::default(),
+            allow_identical_existing: true,
+            shared_slot_dir: Some(slot_dir),
+            shared_slot_owner: Some(owner_b),
+        },
+    );
+    assert!(err.is_err());
+
+    assert_eq!(
+        fs::read(user_roots.get(SafeRoot::App).join("lib/tool.js")).unwrap(),
+        b"console.log('ok');\n"
+    );
+    assert_eq!(
+        fs::read_link(user_roots.get(SafeRoot::App).join("bin/tool")).unwrap(),
+        Path::new("../lib/tool.js")
+    );
+    assert!(
+        !proj_roots
+            .get(SafeRoot::Data)
+            .join("extra/owned-by-b.txt")
+            .exists()
+    );
+}
+
+#[test]
+fn persistent_root_extract_archive_failure_rolls_back_files_and_restores_backups() {
+    let tmp = tempdir().unwrap();
+    let staging = tmp.path().join("staging");
+    let sandbox = tmp.path().join("sandbox");
+    fs::create_dir_all(&staging).unwrap();
+
+    // Archive extracts a new file, overwrites an existing file, and then fails during
+    // symlink materialization (dangling symlink target).
+    let tgz = build_tar_gz_with_symlinks(
+        &[
+            ("pkg/new-file.txt", b"new-content", 0o644),
+            ("pkg/existing.txt", b"overwritten-content", 0o644),
+        ],
+        &[("pkg/bin/broken", "../missing-target")],
+    );
+    fs::write(staging.join("bundle.tar.gz"), &tgz).unwrap();
+
+    let pkg_id = PackageId::new("extract-rb").unwrap();
+    let roots = PlatformRoots::resolve(
+        InstallScope::User,
+        TargetOs::Linux,
+        &PlatformEnvBases::default(),
+        &pkg_id,
+        Some(&sandbox),
+    )
+    .unwrap();
+    let app_root = roots.get(SafeRoot::App);
+    fs::create_dir_all(app_root).unwrap();
+    fs::write(app_root.join("existing.txt"), b"original-content").unwrap();
+
+    let mut demands = ManifestDemands::default();
+    demands.folders.push(FolderDemand {
+        root: SafeRoot::App,
+        path: ".".into(),
+        allow_chmod: false,
+        allow_acl: false,
+        allow_extract: true,
+    });
+    let plan = InstallPlan {
+        package_id: pkg_id,
+        version: "1.0.0".into(),
+        target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
+        scope: InstallScope::User,
+        demands: demands.clone(),
+        actions: vec![InstallAction::ExtractArchive {
+            src: "bundle.tar.gz".into(),
+            format: ArchiveFormat::TarGz,
+            root: SafeRoot::App,
+            dest: ".".into(),
+            strip_components: 1,
+            members: vec![],
+            sha256: None,
+            overwrite: true,
+            allow_relative_symlinks: true,
+        }],
+    };
+
+    let mut journal = MemoryJournal::new();
+    let res = execute_plan(
+        &plan,
+        &staging,
+        &roots,
+        &mut journal,
+        &InstallOptions {
+            scope: InstallScope::User,
+            target_os: TargetOs::Linux,
+            package_kind: "package".into(),
+            source_label: "test".into(),
+            manifest_sha256: "c".repeat(64),
+            force_overwrite: false,
+            sandboxed: true,
+            demands,
+            features: FeatureFlags::default(),
+            allow_identical_existing: false,
+            shared_slot_dir: None,
+            shared_slot_owner: None,
+        },
+    );
+    assert!(res.is_err());
+    assert!(!app_root.join("new-file.txt").exists());
+    assert_eq!(
+        fs::read(app_root.join("existing.txt")).unwrap(),
+        b"original-content"
+    );
+}
+
+#[test]
+fn rollback_restores_original_file_after_multiple_overwrites() {
+    let tmp = tempdir().unwrap();
+    let staging = tmp.path().join("staging");
+    let sandbox = tmp.path().join("sandbox");
+    fs::create_dir_all(&staging).unwrap();
+
+    let pkg_id = PackageId::new("multi-ow").unwrap();
+    let roots = PlatformRoots::resolve(
+        InstallScope::User,
+        TargetOs::Linux,
+        &PlatformEnvBases::default(),
+        &pkg_id,
+        Some(&sandbox),
+    )
+    .unwrap();
+    let target = roots.get(SafeRoot::Data).join("config.txt");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::write(&target, b"v0-original").unwrap();
+
+    let plan = InstallPlan {
+        package_id: pkg_id,
+        version: "1.0.0".into(),
+        target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
+        scope: InstallScope::User,
+        demands: ManifestDemands::default(),
+        actions: vec![
+            InstallAction::WriteFile {
+                root: SafeRoot::Data,
+                dest: "config.txt".into(),
+                content: "v1-intermediate".into(),
+                executable: false,
+                overwrite: true,
+            },
+            InstallAction::WriteFile {
+                root: SafeRoot::Data,
+                dest: "config.txt".into(),
+                content: "v2-final".into(),
+                executable: false,
+                overwrite: true,
+            },
+            InstallAction::CopyFile {
+                src: "missing.txt".into(),
+                root: SafeRoot::Data,
+                dest: "never.txt".into(),
+                executable: false,
+                overwrite: false,
+            },
+        ],
+    };
+
+    let mut journal = MemoryJournal::new();
+    assert!(
+        execute_plan(
+            &plan,
+            &staging,
+            &roots,
+            &mut journal,
+            &InstallOptions {
+                scope: InstallScope::User,
+                target_os: TargetOs::Linux,
+                package_kind: "package".into(),
+                source_label: "test".into(),
+                manifest_sha256: "d".repeat(64),
+                force_overwrite: false,
+                sandboxed: true,
+                demands: ManifestDemands::default(),
+                features: FeatureFlags::default(),
+                allow_identical_existing: false,
+                shared_slot_dir: None,
+                shared_slot_owner: None,
+            },
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"v0-original");
+}
+
+#[test]
+fn windows_app_trampoline_prefers_cmd_over_extensionless_posix_script() {
+    let tmp = tempdir().unwrap();
+    let staging = tmp.path().join("staging");
+    let sandbox = tmp.path().join("sandbox");
+    fs::create_dir_all(staging.join("bin")).unwrap();
+    fs::write(staging.join("bin/npm"), b"#!/bin/sh\necho posix\n").unwrap();
+    fs::write(staging.join("bin/npm.cmd"), b"@echo off\r\necho win\r\n").unwrap();
+
+    let pkg_id = PackageId::new("node-win").unwrap();
+    let roots = PlatformRoots::resolve(
+        InstallScope::User,
+        TargetOs::Windows,
+        &PlatformEnvBases::default(),
+        &pkg_id,
+        Some(&sandbox),
+    )
+    .unwrap();
+    let mut journal = MemoryJournal::new();
+    let plan = InstallPlan {
+        package_id: pkg_id,
+        version: "22.0.0".into(),
+        target: TargetTriple::new(TargetOs::Windows, TargetArch::X86_64, None).unwrap(),
+        scope: InstallScope::User,
+        demands: ManifestDemands::default(),
+        actions: vec![
+            InstallAction::CopyDir {
+                src: ".".into(),
+                root: SafeRoot::App,
+                dest: ".".into(),
+                overwrite: false,
+                allow_relative_symlinks: false,
+            },
+            InstallAction::InstallBin {
+                src: "app:bin/npm".into(),
+                name: None,
+            },
+        ],
+    };
+    execute_plan(
+        &plan,
+        &staging,
+        &roots,
+        &mut journal,
+        &InstallOptions {
+            scope: InstallScope::User,
+            target_os: TargetOs::Windows,
+            package_kind: "package".into(),
+            source_label: "test".into(),
+            manifest_sha256: "e".repeat(64),
+            force_overwrite: false,
+            sandboxed: true,
+            demands: ManifestDemands::default(),
+            features: FeatureFlags::default(),
+            allow_identical_existing: false,
+            shared_slot_dir: None,
+            shared_slot_owner: None,
+        },
+    )
+    .unwrap();
+
+    let cmd = fs::read_to_string(roots.get(SafeRoot::Bin).join("npm.cmd")).unwrap();
+    assert!(
+        cmd.contains("npm.cmd\" %*"),
+        "expected npm.cmd target, got: {cmd}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn copy_dir_rejects_non_utf8_symlink_filename() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = tempdir().unwrap();
+    let staging = tmp.path().join("staging");
+    let sandbox = tmp.path().join("sandbox");
+    fs::create_dir_all(staging.join("bin")).unwrap();
+    fs::create_dir_all(staging.join("lib")).unwrap();
+    fs::write(staging.join("lib/tool.js"), b"hi").unwrap();
+    let non_utf8 = OsStr::from_bytes(b"bad-\xff-link");
+    std::os::unix::fs::symlink("../lib/tool.js", staging.join("bin").join(non_utf8)).unwrap();
+
+    let pkg_id = PackageId::new("non-utf8-sym").unwrap();
+    let roots = PlatformRoots::resolve(
+        InstallScope::User,
+        TargetOs::Linux,
+        &PlatformEnvBases::default(),
+        &pkg_id,
+        Some(&sandbox),
+    )
+    .unwrap();
+    let mut journal = MemoryJournal::new();
+    let plan = InstallPlan {
+        package_id: pkg_id,
+        version: "1.0.0".into(),
+        target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
+        scope: InstallScope::User,
+        demands: ManifestDemands::default(),
+        actions: vec![InstallAction::CopyDir {
+            src: ".".into(),
+            root: SafeRoot::App,
+            dest: ".".into(),
+            overwrite: false,
+            allow_relative_symlinks: true,
+        }],
+    };
+    assert!(
+        execute_plan(
+            &plan,
+            &staging,
+            &roots,
+            &mut journal,
+            &InstallOptions {
+                scope: InstallScope::User,
+                target_os: TargetOs::Linux,
+                package_kind: "package".into(),
+                source_label: "test".into(),
+                manifest_sha256: "f".repeat(64),
+                force_overwrite: false,
+                sandboxed: true,
+                demands: ManifestDemands::default(),
+                features: FeatureFlags::default(),
+                allow_identical_existing: false,
+                shared_slot_dir: None,
+                shared_slot_owner: None,
+            },
+        )
+        .is_err()
+    );
 }

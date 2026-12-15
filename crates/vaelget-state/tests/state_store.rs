@@ -697,3 +697,143 @@ fn v5_database_without_profile_section_migrates_and_preserves_section() {
     let store = StateStore::open(&db).unwrap();
     assert_eq!(store.list_dsc_runs().unwrap(), vec![run]);
 }
+
+#[test]
+fn open_read_only_inspects_versions_and_never_creates_or_migrates() {
+    let dir = tempdir().unwrap();
+
+    // 1. Missing database fails without creating a file.
+    let missing = dir.path().join("does-not-exist.sqlite");
+    assert!(StateStore::open_read_only(&missing).is_err());
+    assert!(!missing.exists());
+
+    // 2. Empty file fails without writing schema tables.
+    let empty = dir.path().join("empty.sqlite");
+    std::fs::write(&empty, b"").unwrap();
+    assert!(StateStore::open_read_only(&empty).is_err());
+    assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0);
+
+    // 3. Read-only access on v5 DB returns installed packages and side-by-side versions,
+    // while refusing writes.
+    let v5_db = dir.path().join("v5.sqlite");
+    let id = PackageId::new("node").unwrap();
+    {
+        let mut store = StateStore::open(&v5_db).unwrap();
+        store
+            .record_install(
+                &InstalledPackage {
+                    id: id.as_str().into(),
+                    scope: InstallScope::Project,
+                    version: "22.0.0".into(),
+                    kind: "external".into(),
+                    source: "local".into(),
+                    manifest_sha256: "a".repeat(64),
+                    installed_at: "1".into(),
+                },
+                &[],
+            )
+            .unwrap();
+        store
+            .record_version(
+                &InstalledVersion {
+                    id: id.as_str().into(),
+                    version: "22.0.0".into(),
+                    scope: InstallScope::Project,
+                    kind: "external".into(),
+                    source: "local".into(),
+                    manifest_sha256: "a".repeat(64),
+                    install_dir: "/tmp/vael/node/22.0.0".into(),
+                    bins: vec!["node".into()],
+                    active: true,
+                    installed_at: "1".into(),
+                },
+                &[],
+            )
+            .unwrap();
+    }
+    let mut ro = StateStore::open_read_only(&v5_db).unwrap();
+    assert_eq!(
+        InstallJournal::list_installed_packages(&ro, Some(InstallScope::Project))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        ro.list_versions(Some(&id), Some(InstallScope::Project))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        ro.set_active_version(&id, "22.0.0", InstallScope::Project)
+            .is_err()
+    );
+
+    // 4. Older schemas (v1-v4) open read-only without running write migrations; v1/v2
+    // predate `installed_versions` and gracefully return an empty list.
+    for version in [1i64, 2, 3, 4] {
+        let legacy_db = dir.path().join(format!("v{version}.sqlite"));
+        {
+            let mut store = StateStore::open(&legacy_db).unwrap();
+            store
+                .record_install(
+                    &InstalledPackage {
+                        id: "legacy".into(),
+                        scope: InstallScope::User,
+                        version: "1.0.0".into(),
+                        kind: "package".into(),
+                        source: "local".into(),
+                        manifest_sha256: "b".repeat(64),
+                        installed_at: "1".into(),
+                    },
+                    &[],
+                )
+                .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&legacy_db).unwrap();
+            conn.execute_batch(
+                "DROP INDEX idx_dsc_run_steps_run; DROP TABLE dsc_run_steps; DROP TABLE dsc_runs;",
+            )
+            .unwrap();
+            if version < 4 {
+                conn.execute_batch(
+                    "DROP INDEX idx_package_dependencies_dep; DROP TABLE package_dependencies; DROP TABLE package_install_flags; DROP TABLE package_uninstall_scripts; DROP TABLE package_manifests;",
+                )
+                .unwrap();
+            }
+            if version < 3 {
+                conn.execute_batch(
+                    "DROP INDEX idx_versioned_artifacts_pkg; DROP TABLE versioned_artifacts; DROP TABLE installed_versions;",
+                )
+                .unwrap();
+            }
+            if version == 1 {
+                conn.execute_batch(
+                    "DROP INDEX idx_installed_artifacts_pkg; DROP TABLE schema_migrations; CREATE TABLE schema_migrations(version INTEGER NOT NULL PRIMARY KEY CHECK(version=1)); INSERT INTO schema_migrations VALUES(1);",
+                )
+                .unwrap();
+            } else {
+                conn.execute("DELETE FROM schema_migrations", []).unwrap();
+                conn.execute("INSERT INTO schema_migrations VALUES(?1)", [version])
+                    .unwrap();
+            }
+        }
+        let ro_legacy = StateStore::open_read_only(&legacy_db).unwrap();
+        let installed =
+            InstallJournal::list_installed_packages(&ro_legacy, Some(InstallScope::User)).unwrap();
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].id, "legacy");
+        assert!(ro_legacy.list_versions(None, None).unwrap().is_empty());
+        drop(ro_legacy);
+
+        // Confirm read-only open did not migrate the schema version on disk.
+        let verify_conn = rusqlite::Connection::open(&legacy_db).unwrap();
+        let stored_ver: i64 = verify_conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored_ver, version);
+    }
+}

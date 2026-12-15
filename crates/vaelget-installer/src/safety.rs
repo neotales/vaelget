@@ -1,5 +1,6 @@
 //! Containment, no-symlink traversal, backup snapshots, and atomic file write helpers.
 
+use std::collections::BTreeSet;
 #[cfg(not(unix))]
 use std::fs::OpenOptions;
 use std::fs::{self, File};
@@ -842,6 +843,149 @@ fn read_bounded(mut file: File, max_bytes: usize) -> Outcome<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Resolves `root / rel` for symlink creation, safely creating missing parent
+/// directories inside `root` without crossing symlinks, while allowing the caller
+/// to decide how to handle an existing leaf symlink.
+#[cfg(unix)]
+pub(crate) fn resolve_contained_symlink_dest(
+    root: &Path,
+    rel: &Path,
+    created_dirs: &mut Vec<PathBuf>,
+) -> Outcome<PathBuf> {
+    let parent = rel.parent().unwrap_or_else(|| Path::new(""));
+    let parent_abs = if parent.as_os_str().is_empty() {
+        ensure_root_dir(root, created_dirs)?;
+        root.to_path_buf()
+    } else {
+        ensure_contained_dir(root, parent, created_dirs)?
+    };
+    let file_name = rel
+        .file_name()
+        .ok_or_else(|| CoreError::Installer("missing symlink name".to_owned()))?;
+    Ok(parent_abs.join(file_name))
+}
+
+/// Validates a relative file symlink target (`link_target`) anchored at `rel_dest`
+/// inside a contained root, returning the normalized relative path of the target
+/// within that root.
+pub(crate) fn validate_and_resolve_symlink_target(
+    rel_dest: &Path,
+    link_target: &str,
+) -> Outcome<PathBuf> {
+    if link_target.is_empty() || link_target.len() > 512 {
+        return Err(CoreError::Archive(format!(
+            "invalid symlink target length: {link_target:?}"
+        )));
+    }
+    if link_target.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(CoreError::Archive(
+            "symlink target contains control character".to_owned(),
+        ));
+    }
+    if link_target.starts_with('/')
+        || link_target.starts_with('\\')
+        || link_target.ends_with('/')
+        || link_target.contains('\\')
+        || link_target.contains(':')
+    {
+        return Err(CoreError::Archive(format!(
+            "symlink target must be a relative POSIX file path: {link_target:?}"
+        )));
+    }
+
+    let dest_name = rel_dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| CoreError::Archive("non-UTF8 or missing symlink path".to_owned()))?;
+    if dest_name.is_empty() || dest_name == "." || dest_name == ".." {
+        return Err(CoreError::Archive(
+            "invalid symlink destination name".to_owned(),
+        ));
+    }
+
+    let mut stack: Vec<String> = Vec::new();
+    if let Some(parent) = rel_dest.parent() {
+        for comp in parent.components() {
+            if let Component::Normal(seg) = comp {
+                let text = seg
+                    .to_str()
+                    .ok_or_else(|| CoreError::Archive("non-UTF8 archive path".to_owned()))?;
+                stack.push(text.to_owned());
+            }
+        }
+    }
+
+    for seg in link_target.split('/') {
+        if seg.is_empty() {
+            return Err(CoreError::Archive(format!(
+                "symlink target contains empty path segment: {link_target:?}"
+            )));
+        }
+        match seg {
+            "." => {}
+            ".." => {
+                if stack.pop().is_none() {
+                    return Err(CoreError::Archive(format!(
+                        "symlink target escapes root: {link_target:?}"
+                    )));
+                }
+            }
+            _ => stack.push(seg.to_owned()),
+        }
+    }
+
+    if stack.is_empty() {
+        return Err(CoreError::Archive(format!(
+            "symlink target resolves to root directory: {link_target:?}"
+        )));
+    }
+
+    let resolved_str = stack.join("/");
+    validate_relative_path(&resolved_str)
+}
+
+/// Writes a validated relative symlink into an ephemeral directory (`staging` or `tmp`).
+pub(crate) fn write_ephemeral_symlink(
+    root: &Path,
+    rel: &Path,
+    target: &str,
+    overwrite: bool,
+) -> Outcome<()> {
+    #[cfg(not(unix))]
+    {
+        let _ = (root, rel, target, overwrite);
+        Err(CoreError::Archive(
+            "relative symlinks in archives are only supported on Unix targets".to_owned(),
+        ))
+    }
+    #[cfg(unix)]
+    {
+        let mut created = Vec::new();
+        let abs = resolve_contained_symlink_dest(root, rel, &mut created)?;
+        match fs::symlink_metadata(&abs) {
+            Ok(meta) => {
+                if !meta.file_type().is_symlink() && meta.is_dir() {
+                    return Err(CoreError::Installer(format!(
+                        "cannot replace directory with symlink: {}",
+                        abs.display()
+                    )));
+                }
+                if !overwrite {
+                    return Err(CoreError::Installer(format!(
+                        "destination already exists and overwrite=false: {}",
+                        abs.display()
+                    )));
+                }
+                fs::remove_file(&abs)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(CoreError::Io(e)),
+        }
+        std::os::unix::fs::symlink(target, &abs)?;
+        Ok(())
+    }
+}
+
 /// Resolves `root / rel`, safely creating parent directories inside `root` and
 /// verifying that an existing target is not a symlink.
 pub fn resolve_contained_file(
@@ -1060,27 +1204,92 @@ pub fn read_source_file(
     Ok(fs::read(&cur)?)
 }
 
-/// Resolves a [`SourceRef`] directory and returns `(rel_path, bytes, executable)` tuples.
+/// Collected entries from a source directory (`staging:` or `tmp:`).
+#[derive(Clone, Debug, Default)]
+pub struct CollectedSourceDir {
+    /// Regular files: `(rel_path, bytes, executable)`.
+    pub files: Vec<(PathBuf, Vec<u8>, bool)>,
+    /// Validated relative file symlinks: `(rel_path, link_target)`.
+    pub symlinks: Vec<(PathBuf, String)>,
+}
+
+/// Resolves a [`SourceRef`] directory and returns `(rel_path, bytes, executable)` tuples,
+/// rejecting any symlinks.
 pub fn collect_source_dir(
     staging_dir: &Path,
     tmp_dir: Option<&Path>,
     raw_dir: &str,
 ) -> Outcome<Vec<(PathBuf, Vec<u8>, bool)>> {
-    let (base, rel) = resolve_source_base(staging_dir, tmp_dir, raw_dir)?;
-    let root = base.join(&rel);
+    Ok(collect_source_dir_with_symlinks(staging_dir, tmp_dir, raw_dir, false)?.files)
+}
+
+/// Resolves a source directory (`<rel>`, `"."`, `tmp:<rel>`, or `"tmp:."`) and collects
+/// regular files and (when `allow_relative_symlinks` is `true`) validated relative file symlinks.
+pub fn collect_source_dir_with_symlinks(
+    staging_dir: &Path,
+    tmp_dir: Option<&Path>,
+    raw_dir: &str,
+    allow_relative_symlinks: bool,
+) -> Outcome<CollectedSourceDir> {
+    let (base, rel) = resolve_source_dir_base(staging_dir, tmp_dir, raw_dir)?;
+    let root = if rel.as_os_str().is_empty() {
+        base.to_path_buf()
+    } else {
+        base.join(&rel)
+    };
     verify_no_symlinks_path(Some(base), &root)?;
     let meta = fs::symlink_metadata(&root)
-        .map_err(|e| CoreError::Installer(format!("missing source dir {}: {e}", rel.display())))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+        .map_err(|e| CoreError::Installer(format!("missing source dir {}: {e}", raw_dir)))?;
+    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
         return Err(CoreError::Installer(format!(
             "source {} is not a real directory",
-            rel.display()
+            raw_dir
         )));
     }
-    let mut out = Vec::new();
-    walk_staging(&root, Path::new(""), &mut out)?;
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(out)
+    let mut files = Vec::new();
+    let mut regular_files = BTreeSet::new();
+    let mut pending_symlinks = Vec::new();
+    walk_staging(
+        &root,
+        Path::new(""),
+        allow_relative_symlinks,
+        &mut files,
+        &mut regular_files,
+        &mut pending_symlinks,
+    )?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut symlinks = Vec::with_capacity(pending_symlinks.len());
+    for (rel_path, link_target, resolved) in pending_symlinks {
+        if !regular_files.contains(&resolved) {
+            return Err(CoreError::Installer(format!(
+                "source symlink {} -> {} target {:?} is missing, a directory, or another symlink",
+                rel_path.display(),
+                link_target,
+                resolved.display()
+            )));
+        }
+        symlinks.push((rel_path, link_target));
+    }
+    symlinks.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(CollectedSourceDir { files, symlinks })
+}
+
+fn resolve_source_dir_base<'a>(
+    staging_dir: &'a Path,
+    tmp_dir: Option<&'a Path>,
+    raw_dir: &str,
+) -> Outcome<(&'a Path, PathBuf)> {
+    if raw_dir == "." {
+        return Ok((staging_dir, PathBuf::new()));
+    }
+    if raw_dir == "tmp:." {
+        let tmp = tmp_dir.ok_or_else(|| {
+            CoreError::Installer("`tmp:` source used without active SafeRoot::Tmp".to_owned())
+        })?;
+        return Ok((tmp, PathBuf::new()));
+    }
+    resolve_source_base(staging_dir, tmp_dir, raw_dir)
 }
 
 fn resolve_source_base<'a>(
@@ -1115,7 +1324,10 @@ pub fn resolve_source_path(
 fn walk_staging(
     abs_dir: &Path,
     rel_prefix: &Path,
-    out: &mut Vec<(PathBuf, Vec<u8>, bool)>,
+    allow_relative_symlinks: bool,
+    files: &mut Vec<(PathBuf, Vec<u8>, bool)>,
+    regular_files: &mut BTreeSet<PathBuf>,
+    pending_symlinks: &mut Vec<(PathBuf, String, PathBuf)>,
 ) -> Outcome<()> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(abs_dir)? {
@@ -1125,17 +1337,63 @@ fn walk_staging(
     for entry in entries {
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
+        let name = entry.file_name();
+        if name.to_str().is_none() {
             return Err(CoreError::Installer(format!(
-                "refusing symlink inside source directory: {}",
+                "non-UTF8 filename in source directory: {}",
                 path.display()
             )));
         }
-        let next_rel = rel_prefix.join(entry.file_name());
+        let next_rel = rel_prefix.join(name);
+        if meta.file_type().is_symlink() {
+            if !allow_relative_symlinks {
+                return Err(CoreError::Installer(format!(
+                    "refusing symlink inside source directory: {}",
+                    path.display()
+                )));
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = next_rel;
+                return Err(CoreError::Installer(
+                    "relative symlinks in copy_dir are only supported on Unix targets".to_owned(),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                let raw_target = fs::read_link(&path)?;
+                let link_target = raw_target
+                    .to_str()
+                    .ok_or_else(|| {
+                        CoreError::Installer(format!(
+                            "non-UTF8 symlink target at {}",
+                            path.display()
+                        ))
+                    })?
+                    .to_owned();
+                let resolved = validate_and_resolve_symlink_target(&next_rel, &link_target)?;
+                pending_symlinks.push((next_rel, link_target, resolved));
+                continue;
+            }
+        }
+        if is_symlink_or_reparse(&meta) {
+            return Err(CoreError::Installer(format!(
+                "refusing reparse point inside source directory: {}",
+                path.display()
+            )));
+        }
         if meta.is_dir() {
-            walk_staging(&path, &next_rel, out)?;
+            walk_staging(
+                &path,
+                &next_rel,
+                allow_relative_symlinks,
+                files,
+                regular_files,
+                pending_symlinks,
+            )?;
         } else if meta.is_file() {
-            out.push((next_rel, fs::read(&path)?, meta_is_executable(&meta)));
+            regular_files.insert(next_rel.clone());
+            files.push((next_rel, fs::read(&path)?, meta_is_executable(&meta)));
         }
     }
     Ok(())

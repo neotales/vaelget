@@ -1107,6 +1107,7 @@ fn normalize_manifest_json(root: &mut Value) -> Outcome<()> {
                     &[
                         ("stripComponents", "strip_components"),
                         ("verifyBin", "verify_bin"),
+                        ("allowRelativeSymlinks", "allow_relative_symlinks"),
                     ],
                     &format!("sources[{i}]"),
                 )?;
@@ -1134,6 +1135,18 @@ fn normalize_manifest_json(root: &mut Value) -> Outcome<()> {
             ],
             "install",
         )?;
+
+        if let Some(copy_dirs) = install.get_mut("copy_dirs").and_then(Value::as_array_mut) {
+            for (i, item) in copy_dirs.iter_mut().enumerate() {
+                if let Some(cobj) = item.as_object_mut() {
+                    rename_aliases(
+                        cobj,
+                        &[("allowRelativeSymlinks", "allow_relative_symlinks")],
+                        &format!("install.copy_dirs[{i}]"),
+                    )?;
+                }
+            }
+        }
 
         if let Some(entries) = install
             .get_mut("menu_entries")
@@ -1173,7 +1186,10 @@ fn normalize_manifest_json(root: &mut Value) -> Outcome<()> {
                 if let Some(aobj) = item.as_object_mut() {
                     rename_aliases(
                         aobj,
-                        &[("stripComponents", "strip_components")],
+                        &[
+                            ("stripComponents", "strip_components"),
+                            ("allowRelativeSymlinks", "allow_relative_symlinks"),
+                        ],
                         &format!("install.extract_archives[{i}]"),
                     )?;
                 }

@@ -420,7 +420,7 @@ impl VpkgBuilder {
         for bin in install.bin.iter().chain(&install.bins) {
             let spec = bin.to_spec();
             let src = spec.src;
-            if src.starts_with("tmp:") {
+            if src.starts_with("tmp:") || src.starts_with("app:") {
                 continue;
             }
             let name = src.strip_prefix("bin/").unwrap_or(&src);
@@ -480,8 +480,15 @@ impl VpkgBuilder {
             if dir.src.starts_with("tmp:") {
                 continue;
             }
-            let prefix = format!("files/{}/", dir.src.trim_end_matches('/'));
-            let present = self.entries.keys().any(|key| key.starts_with(&prefix));
+            let trimmed = dir.src.trim_end_matches('/');
+            let present = if trimmed == "." {
+                self.entries
+                    .keys()
+                    .any(|key| key.starts_with("files/") || key.starts_with("bin/"))
+            } else {
+                let prefix = format!("files/{trimmed}/");
+                self.entries.keys().any(|key| key.starts_with(&prefix))
+            };
             if dir.os.is_some() || dir.arch.is_some() {
                 filtered_total += 1;
                 filtered_matched += usize::from(present);

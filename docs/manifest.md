@@ -48,6 +48,8 @@ Native `.vpkg` package containing top-level binaries (`bin/`), payload assets (`
 
 Keep `.vpkg` archives single-target to avoid multi-OS binary bloat in one archive. On Windows targets, extensionless bin references (`bin = "bin/tool"`, `bins = ["mytool"]`, and `bin:mytool` in services and launchers) automatically resolve `.exe`, `.cmd`, and `.bat` without creating redundant `.cmd` wrapper shims when an entrypoint already has `.exe`, `.cmd`, or `.bat`.
 
+For runtime packages and external archives, `install.copy_dirs` accepts `src = "."` or `"tmp:."` (and `dest = "."`), and `install.bin` / `install.bins` accepts `app:<rel>` trampoline shims (on Windows, extensionless `app:<rel>` probes `.exe`, `.cmd`, and `.bat` before `<rel>`). On `[[sources]]`, `[[install.extract_archives]]`, and `[[install.copy_dirs]]`, `allow_relative_symlinks` defaults to `false`, is Unix-only, and rejects escaping, absolute, chained, directory, and dangling symlinks.
+
 ### 2. `kind = "meta"` (metapackages)
 
 Routes one logical package ID to OS, arch, and ABI-specific destinations (`[[targets]]`). Resolution ranks specificity deterministically:

@@ -32,6 +32,7 @@ use crate::safety::{
 use crate::{
     InstallReport, deregister_slot_owner_locked, execute_plan_with_commit,
     remove_empty_directory_tree, remove_package_dir_nonrecursive, revert_artifact, slot_owner_key,
+    windows_bin_stem,
 };
 
 /// Result returned by [`install_side_by_side`] and [`install_binary_side_by_side`].
@@ -644,11 +645,7 @@ pub fn uninstall_version_with_project<J: InstallJournal>(
                 continue;
             }
             let mut final_owner_artifact = art.clone();
-            if serde_json::from_str::<serde_json::Value>(&art.metadata_json)
-                .ok()
-                .and_then(|metadata| metadata.get("shared").and_then(|value| value.as_bool()))
-                .unwrap_or(false)
-            {
+            if crate::is_shared_metadata(&art.metadata_json) {
                 final_owner_artifact.metadata_json = "{}".to_owned();
             }
             if revert_artifact(&final_owner_artifact)? {
@@ -730,15 +727,6 @@ pub fn uninstall_version_with_project<J: InstallJournal>(
     }
 
     Ok(removed)
-}
-
-fn windows_bin_stem(bin_name: &str) -> &str {
-    let lower = bin_name.to_ascii_lowercase();
-    if lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat") {
-        &bin_name[..bin_name.len() - 4]
-    } else {
-        bin_name
-    }
 }
 
 fn write_version_shim(

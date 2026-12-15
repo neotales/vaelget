@@ -14,7 +14,7 @@ use tempfile::NamedTempFile;
 use vaelget_core::{Checksum, CoreError, Outcome, validate_filename, validate_relative_path};
 use vaelget_manifest::{ArchiveFormat, ExternalSource};
 
-use crate::archive::{EphemeralDirSink, ExtractionBudget, extract_archive_file};
+use crate::archive::{EphemeralDirSink, ExtractionBudget, extract_archive_file_with_options};
 
 /// Maximum compressed download size (512 MiB).
 pub const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
@@ -67,11 +67,12 @@ pub fn fetch_and_extract_external_with_hosts(
                 root: staging_dir.to_path_buf(),
                 overwrite: true,
             };
-            extract_archive_file(
+            extract_archive_file_with_options(
                 tmp_download.path(),
                 format,
                 source.strip_components,
                 &source.members,
+                source.allow_relative_symlinks,
                 &mut budget,
                 &mut sink,
             )?;

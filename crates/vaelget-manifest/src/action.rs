@@ -265,15 +265,18 @@ pub enum InstallAction {
     },
     /// Recursively copy a directory from staging or `tmp:` into a [`SafeRoot`].
     CopyDir {
-        /// Safe relative directory path (`<rel>` or `tmp:<rel>`).
+        /// Safe relative directory path (`<rel>`, `"."`, `tmp:<rel>`, or `"tmp:."`).
         src: String,
         /// Destination safe root.
         root: SafeRoot,
-        /// Safe relative destination directory path within `root`.
+        /// Safe relative destination directory path within `root` (or `"."`).
         dest: String,
         /// Whether overwriting existing unmanaged files is allowed.
         #[serde(default)]
         overwrite: bool,
+        /// Whether strictly-contained relative file symlinks are allowed (Unix only).
+        #[serde(default, skip_serializing_if = "is_false")]
+        allow_relative_symlinks: bool,
     },
     /// Write generated text content (e.g. rendered config) into a [`SafeRoot`].
     WriteFile {
@@ -292,7 +295,7 @@ pub enum InstallAction {
     },
     /// Install an executable binary into `SafeRoot::Bin` (plus `.cmd` shim on Windows).
     InstallBin {
-        /// Safe relative path (`<rel>` or `tmp:<rel>`).
+        /// Safe relative path (`<rel>`, `tmp:<rel>`, or `app:<rel>` trampoline shim).
         src: String,
         /// Optional published binary filename (defaults to source basename).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -396,6 +399,9 @@ pub enum InstallAction {
         /// Whether extracting over existing files in persistent roots is allowed.
         #[serde(default)]
         overwrite: bool,
+        /// Whether strictly-contained relative file symlinks are allowed (Unix only).
+        #[serde(default, skip_serializing_if = "is_false")]
+        allow_relative_symlinks: bool,
     },
     /// Apply bounded chmod / Windows ACL permissions ONLY to demanded, package-owned directories/files.
     SetPermissions {
@@ -526,13 +532,21 @@ pub fn validate_action(action: &InstallAction) -> Outcome<()> {
         }
         InstallAction::CopyFile {
             src, root, dest, ..
-        }
-        | InstallAction::CopyDir {
-            src, root, dest, ..
         } => {
             SourceRef::parse(src)?;
             ensure_file_root_writable(*root, "copy")?;
             validate_relative_path(dest)?;
+        }
+        InstallAction::CopyDir {
+            src, root, dest, ..
+        } => {
+            if src != "." && src != "tmp:." {
+                SourceRef::parse(src)?;
+            }
+            ensure_file_root_writable(*root, "copy")?;
+            if dest != "." {
+                validate_relative_path(dest)?;
+            }
         }
         InstallAction::WriteFile {
             root,
@@ -549,13 +563,23 @@ pub fn validate_action(action: &InstallAction) -> Outcome<()> {
             }
         }
         InstallAction::InstallBin { src, name } => {
-            SourceRef::parse(src)?;
+            let fallback_name = if let Some(app_rel) = src.strip_prefix("app:") {
+                validate_relative_path(app_rel)?;
+                app_rel.rsplit('/').next().unwrap_or(app_rel)
+            } else {
+                SourceRef::parse(src)?;
+                src.strip_prefix("tmp:")
+                    .unwrap_or(src.as_str())
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(src.as_str())
+            };
             let published_name = match name {
                 Some(n) => {
                     validate_filename(n)?;
                     n.as_str()
                 }
-                None => src.rsplit('/').next().unwrap_or(src.as_str()),
+                None => fallback_name,
             };
             if is_reserved_system_binary(published_name) {
                 return Err(CoreError::Manifest(format!(
@@ -828,9 +852,23 @@ pub fn validate_action_with_demands(
 
     // Check `tmp:` source references and `SafeRoot::Tmp` targets.
     let uses_tmp_src = match action {
+        InstallAction::CopyDir { src, .. } => {
+            if src == "." {
+                false
+            } else if src == "tmp:." {
+                true
+            } else {
+                SourceRef::parse(src)?.is_tmp()
+            }
+        }
+        InstallAction::InstallBin { src, .. } => {
+            if src.starts_with("app:") {
+                false
+            } else {
+                SourceRef::parse(src)?.is_tmp()
+            }
+        }
         InstallAction::CopyFile { src, .. }
-        | InstallAction::CopyDir { src, .. }
-        | InstallAction::InstallBin { src, .. }
         | InstallAction::InstallFont { src, .. }
         | InstallAction::InstallIcon { src, .. }
         | InstallAction::InstallCompletion { src, .. }

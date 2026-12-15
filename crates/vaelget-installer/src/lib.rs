@@ -104,8 +104,8 @@ pub fn slot_owner_key(scope: InstallScope, project_root: Option<&Path>) -> Outco
 }
 
 use crate::archive::{
-    EphemeralDirSink, ExtractedFileRecord, ExtractionBudget, PersistentRootSink,
-    extract_archive_file,
+    EphemeralDirSink, ExtractedFileRecord, ExtractedSymlinkRecord, ExtractionBudget,
+    PersistentRootSink, extract_archive_file_with_options,
 };
 use crate::desktop::{
     FileExtensionEntry, LauncherEntry, create_windows_lnk_shortcut, register_macos_launch_services,
@@ -121,10 +121,12 @@ use crate::registry::{
     RegKeyRecord, RegValueRecord, apply_registry_value, revert_registry_key, revert_registry_value,
 };
 use crate::safety::{
-    OverwrittenFileBackup, atomic_write_bytes, collect_source_dir, ensure_contained_dir,
-    ensure_removable_permissions, open_regular_nofollow, read_source_file, resolve_contained_file,
-    resolve_source_path, verify_no_symlinks_path,
+    OverwrittenFileBackup, atomic_write_bytes, collect_source_dir_with_symlinks,
+    ensure_contained_dir, ensure_removable_permissions, open_regular_nofollow, read_source_file,
+    resolve_contained_file, resolve_source_path, verify_no_symlinks_path, write_ephemeral_symlink,
 };
+#[cfg(unix)]
+use crate::safety::{meta_is_executable, resolve_contained_symlink_dest};
 use crate::service::{
     ServiceInstallRequest, ServiceMode, ServiceUnitRecord, deactivate_service, install_service,
 };
@@ -691,6 +693,125 @@ pub(crate) fn write_install_bytes(
     Ok((sha, backup, false))
 }
 
+pub(crate) struct SymlinkWriteResult {
+    pub abs_path: PathBuf,
+    pub file_backup: Option<OverwrittenFileBackup>,
+    pub symlink_backup: Option<(PathBuf, String)>,
+    pub shared: bool,
+}
+
+pub(crate) fn write_install_symlink(
+    root: &Path,
+    rel: &Path,
+    target: &str,
+    overwrite: bool,
+    allow_identical: bool,
+    protected_slot: Option<&Path>,
+    created_dirs: &mut Vec<PathBuf>,
+) -> Outcome<SymlinkWriteResult> {
+    #[cfg(not(unix))]
+    {
+        let _ = (
+            root,
+            rel,
+            target,
+            overwrite,
+            allow_identical,
+            protected_slot,
+            created_dirs,
+        );
+        Err(CoreError::Archive(
+            "relative symlinks in archives are only supported on Unix targets".to_owned(),
+        ))
+    }
+    #[cfg(unix)]
+    {
+        let abs = resolve_contained_symlink_dest(root, rel, created_dirs)?;
+        let protected = protected_slot.is_some_and(|slot| abs.starts_with(slot));
+        let mut file_backup = None;
+        let mut symlink_backup = None;
+
+        match fs::symlink_metadata(&abs) {
+            Ok(meta) => {
+                if !meta.file_type().is_symlink() && meta.is_dir() {
+                    return Err(CoreError::Installer(format!(
+                        "cannot replace directory with symlink: {}",
+                        abs.display()
+                    )));
+                }
+                if protected || (allow_identical && !overwrite) {
+                    if meta.file_type().is_symlink() {
+                        let existing = fs::read_link(&abs)?;
+                        if existing == Path::new(target) {
+                            return Ok(SymlinkWriteResult {
+                                abs_path: abs,
+                                file_backup: None,
+                                symlink_backup: None,
+                                shared: true,
+                            });
+                        }
+                        return Err(CoreError::Installer(
+                            "refusing different symlink in shared install slot".into(),
+                        ));
+                    }
+                    return Err(CoreError::Installer(
+                        "refusing symlink over regular file in shared install slot".into(),
+                    ));
+                }
+                if !overwrite {
+                    return Err(CoreError::Installer(format!(
+                        "destination already exists and overwrite=false: {}",
+                        abs.display()
+                    )));
+                }
+                if meta.file_type().is_symlink() {
+                    let prev_target = fs::read_link(&abs)?.to_string_lossy().into_owned();
+                    fs::remove_file(&abs)?;
+                    symlink_backup = Some((abs.clone(), prev_target));
+                } else if meta.is_file() {
+                    let mut file = open_regular_nofollow(Some(root), &abs)?.ok_or_else(|| {
+                        CoreError::Installer(format!(
+                            "regular file disappeared before symlink replacement: {}",
+                            abs.display()
+                        ))
+                    })?;
+                    let file_meta = file.metadata()?;
+                    let mut bytes = Vec::new();
+                    file.read_to_end(&mut bytes)?;
+                    file_backup = Some(OverwrittenFileBackup {
+                        path: abs.clone(),
+                        bytes,
+                        executable: meta_is_executable(&file_meta),
+                    });
+                    fs::remove_file(&abs)?;
+                } else {
+                    return Err(CoreError::Installer(format!(
+                        "cannot replace non-regular entry with symlink: {}",
+                        abs.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(CoreError::Io(e)),
+        }
+
+        std::os::unix::fs::symlink(target, &abs)?;
+        Ok(SymlinkWriteResult {
+            abs_path: abs,
+            file_backup,
+            symlink_backup,
+            shared: false,
+        })
+    }
+}
+
+pub(crate) fn is_shared_metadata(metadata: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(metadata)
+        .ok()
+        .and_then(|value| value.get("shared").and_then(|shared| shared.as_bool()))
+        .unwrap_or(false)
+}
+
 fn mark_shared_metadata(metadata: &str, shared: bool) -> String {
     if !shared {
         return metadata.to_owned();
@@ -1144,6 +1265,8 @@ struct PendingJournal {
     created_dirs: Vec<PathBuf>,
     owned_paths: BTreeSet<PathBuf>,
     backups: Vec<OverwrittenFileBackup>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    symlink_backups: Vec<(PathBuf, String)>,
     artifacts: Vec<InstalledArtifact>,
     seq: i64,
 }
@@ -1154,6 +1277,7 @@ impl PendingJournal {
             created_dirs: Vec::new(),
             owned_paths: BTreeSet::new(),
             backups: Vec::new(),
+            symlink_backups: Vec::new(),
             artifacts: Vec::new(),
             seq: 0,
         }
@@ -1183,10 +1307,7 @@ impl PendingJournal {
         backup: Option<OverwrittenFileBackup>,
     ) {
         self.flush_new_dirs();
-        let shared = serde_json::from_str::<serde_json::Value>(meta)
-            .ok()
-            .and_then(|metadata| metadata.get("shared").and_then(|value| value.as_bool()))
-            .unwrap_or(false);
+        let shared = is_shared_metadata(meta);
         if !shared {
             self.owned_paths.insert(path.clone());
         }
@@ -1200,6 +1321,36 @@ impl PendingJournal {
             path: path.to_string_lossy().into_owned(),
             sha256: Some(sha256),
             metadata_json: meta.to_owned(),
+        });
+    }
+
+    fn record_symlink(
+        &mut self,
+        path: PathBuf,
+        target: &str,
+        file_backup: Option<OverwrittenFileBackup>,
+        symlink_backup: Option<(PathBuf, String)>,
+        shared: bool,
+    ) {
+        self.flush_new_dirs();
+        let meta =
+            mark_shared_metadata(&serde_json::json!({ "target": target }).to_string(), shared);
+        if !shared {
+            self.owned_paths.insert(path.clone());
+        }
+        if let Some(b) = file_backup {
+            self.backups.push(b);
+        }
+        if let Some(sb) = symlink_backup {
+            self.symlink_backups.push(sb);
+        }
+        self.seq += 1;
+        self.artifacts.push(InstalledArtifact {
+            seq: self.seq,
+            kind: "symlink".to_owned(),
+            path: path.to_string_lossy().into_owned(),
+            sha256: None,
+            metadata_json: meta,
         });
     }
 
@@ -1218,11 +1369,24 @@ impl PendingJournal {
     fn rollback(&self) {
         let mut restored_backups: BTreeSet<PathBuf> = BTreeSet::new();
         for art in self.artifacts.iter().rev() {
+            if is_shared_metadata(&art.metadata_json) {
+                continue;
+            }
             let _ = revert_artifact(art);
         }
-        for backup in self.backups.iter().rev() {
+        for backup in self.backups.iter() {
             if restored_backups.insert(backup.path.clone()) {
                 let _ = atomic_write_bytes(&backup.path, &backup.bytes, backup.executable, true);
+            }
+        }
+        #[cfg(unix)]
+        {
+            let mut restored_symlinks: BTreeSet<PathBuf> = BTreeSet::new();
+            for (path, target) in self.symlink_backups.iter() {
+                if !restored_backups.contains(path) && restored_symlinks.insert(path.clone()) {
+                    let _ = fs::remove_file(path);
+                    let _ = std::os::unix::fs::symlink(target, path);
+                }
             }
         }
         for d in self.created_dirs.iter().rev() {
@@ -1491,11 +1655,28 @@ fn apply_actions(
                 root,
                 dest,
                 overwrite,
+                allow_relative_symlinks,
             } => {
-                let files = collect_source_dir(staging_dir, tmp_dir, src)?;
-                let rel_dest_root = validate_relative_path(dest)?;
-                for (sub_rel, bytes, executable) in files {
-                    let combined = rel_dest_root.join(&sub_rel);
+                let collected = collect_source_dir_with_symlinks(
+                    staging_dir,
+                    tmp_dir,
+                    src,
+                    *allow_relative_symlinks,
+                )?;
+                let rel_dest_root = if dest == "." {
+                    PathBuf::new()
+                } else {
+                    validate_relative_path(dest)?
+                };
+                let combine = |sub_rel: &Path| {
+                    if rel_dest_root.as_os_str().is_empty() {
+                        sub_rel.to_path_buf()
+                    } else {
+                        rel_dest_root.join(sub_rel)
+                    }
+                };
+                for (sub_rel, bytes, executable) in collected.files {
+                    let combined = combine(&sub_rel);
                     if *root == SafeRoot::Tmp {
                         let mut tmp_dirs = Vec::new();
                         let abs = resolve_contained_file(
@@ -1530,6 +1711,34 @@ fn apply_actions(
                             sha,
                             if reused { r#"{"shared":true}"# } else { "{}" },
                             backup,
+                        );
+                    }
+                }
+                for (sub_rel, target) in collected.symlinks {
+                    let combined = combine(&sub_rel);
+                    if *root == SafeRoot::Tmp {
+                        write_ephemeral_symlink(
+                            roots.get(SafeRoot::Tmp),
+                            &combined,
+                            &target,
+                            *overwrite || opts.force_overwrite,
+                        )?;
+                    } else {
+                        let res = write_install_symlink(
+                            roots.get(*root),
+                            &combined,
+                            &target,
+                            *overwrite || opts.force_overwrite,
+                            opts.allow_identical_existing,
+                            protected_slot,
+                            &mut journal.created_dirs,
+                        )?;
+                        journal.record_symlink(
+                            res.abs_path,
+                            &target,
+                            res.file_backup,
+                            res.symlink_backup,
+                            res.shared,
                         );
                     }
                 }
@@ -1577,6 +1786,17 @@ fn apply_actions(
                 }
             }
             InstallAction::InstallBin { src, name } => {
+                if let Some(app_rel) = src.strip_prefix("app:") {
+                    install_app_trampoline_bin(
+                        app_rel,
+                        name.as_deref(),
+                        roots,
+                        opts,
+                        protected_slot,
+                        journal,
+                    )?;
+                    continue;
+                }
                 let (effective_src, bytes) =
                     resolve_bin_source(staging_dir, tmp_dir, src, opts.target_os)?;
                 let parsed = SourceRef::parse(&effective_src)?;
@@ -2115,6 +2335,7 @@ fn apply_actions(
                 members,
                 sha256,
                 overwrite,
+                allow_relative_symlinks,
             } => {
                 let archive_path = resolve_source_path(staging_dir, tmp_dir, src)?;
                 if let Some(expected) = sha256 {
@@ -2132,11 +2353,12 @@ fn apply_actions(
                         root: target_dir,
                         overwrite: *overwrite || opts.force_overwrite,
                     };
-                    extract_archive_file(
+                    extract_archive_file_with_options(
                         &archive_path,
                         *format,
                         *strip_components,
                         members,
+                        *allow_relative_symlinks,
                         &mut extract_budget,
                         &mut sink,
                     )?;
@@ -2147,7 +2369,8 @@ fn apply_actions(
                         validate_relative_path(dest)?
                     };
                     let mut extracted: Vec<ExtractedFileRecord> = Vec::new();
-                    {
+                    let mut extracted_symlinks: Vec<ExtractedSymlinkRecord> = Vec::new();
+                    let extract_res = {
                         let mut sink = PersistentRootSink {
                             root: roots.get(*root),
                             dest_prefix: &dest_prefix,
@@ -2156,16 +2379,18 @@ fn apply_actions(
                             protected_slot,
                             created_dirs: &mut journal.created_dirs,
                             extracted_files: &mut extracted,
+                            extracted_symlinks: &mut extracted_symlinks,
                         };
-                        extract_archive_file(
+                        extract_archive_file_with_options(
                             &archive_path,
                             *format,
                             *strip_components,
                             members,
+                            *allow_relative_symlinks,
                             &mut extract_budget,
                             &mut sink,
-                        )?;
-                    }
+                        )
+                    };
                     journal.flush_new_dirs();
                     for rec in extracted {
                         journal.record_file(
@@ -2176,6 +2401,16 @@ fn apply_actions(
                             rec.backup,
                         );
                     }
+                    for rec in extracted_symlinks {
+                        journal.record_symlink(
+                            rec.abs_path,
+                            &rec.target,
+                            rec.file_backup,
+                            rec.symlink_backup,
+                            rec.shared,
+                        );
+                    }
+                    extract_res?;
                 }
             }
             InstallAction::SetPermissions {
@@ -2714,6 +2949,15 @@ fn escape_ps_single(s: &str) -> String {
     out
 }
 
+pub(crate) fn windows_bin_stem(bin_name: &str) -> &str {
+    let lower = bin_name.to_ascii_lowercase();
+    if lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat") {
+        &bin_name[..bin_name.len() - 4]
+    } else {
+        bin_name
+    }
+}
+
 fn windows_exec_ext(s: &str) -> Option<&'static str> {
     let lower = s.to_ascii_lowercase();
     if lower.ends_with(".exe") {
@@ -2725,6 +2969,172 @@ fn windows_exec_ext(s: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+fn install_app_trampoline_bin(
+    app_rel: &str,
+    name: Option<&str>,
+    roots: &PlatformRoots,
+    opts: &InstallOptions,
+    protected_slot: Option<&Path>,
+    journal: &mut PendingJournal,
+) -> Outcome<()> {
+    let rel_path = validate_relative_path(app_rel)?;
+    let app_root = roots.get(SafeRoot::App);
+    let app_meta = fs::symlink_metadata(app_root).map_err(|e| {
+        CoreError::Installer(format!(
+            "missing app root {} for app:{app_rel}: {e}",
+            app_root.display()
+        ))
+    })?;
+    if safety::is_symlink_or_reparse(&app_meta) || !app_meta.is_dir() {
+        return Err(CoreError::Installer(format!(
+            "app root {} is not a real directory",
+            app_root.display()
+        )));
+    }
+    let canon_app_root = fs::canonicalize(app_root).map_err(|e| {
+        CoreError::Installer(format!(
+            "failed to canonicalize app root {}: {e}",
+            app_root.display()
+        ))
+    })?;
+
+    let mut probes = Vec::new();
+    if opts.target_os == TargetOs::Windows && windows_exec_ext(app_rel).is_none() {
+        for ext in [".exe", ".cmd", ".bat"] {
+            probes.push(validate_relative_path(&format!("{app_rel}{ext}"))?);
+        }
+    }
+    probes.push(rel_path.clone());
+
+    let mut target_exe: Option<PathBuf> = None;
+    for probe_rel in probes {
+        let candidate = app_root.join(&probe_rel);
+        if let Some(parent) = candidate.parent()
+            && parent != app_root
+        {
+            verify_no_symlinks_path(Some(app_root), parent)?;
+        }
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let link_target = fs::read_link(&candidate)?;
+                    if !link_target.is_relative() {
+                        return Err(CoreError::Installer(format!(
+                            "refusing non-relative app binary symlink {}",
+                            candidate.display()
+                        )));
+                    }
+                    let canon_target = fs::canonicalize(&candidate).map_err(|e| {
+                        CoreError::Installer(format!(
+                            "broken app binary symlink {}: {e}",
+                            candidate.display()
+                        ))
+                    })?;
+                    if !canon_target.starts_with(&canon_app_root) || canon_target == canon_app_root
+                    {
+                        return Err(CoreError::Installer(format!(
+                            "refusing escaping app binary symlink {}",
+                            candidate.display()
+                        )));
+                    }
+                    let target_meta = fs::symlink_metadata(&canon_target)?;
+                    if !target_meta.is_file() {
+                        return Err(CoreError::Installer(format!(
+                            "app binary symlink {} does not resolve to a regular file",
+                            candidate.display()
+                        )));
+                    }
+                    target_exe = Some(candidate);
+                    break;
+                }
+                if safety::is_symlink_or_reparse(&meta) {
+                    return Err(CoreError::Installer(format!(
+                        "refusing reparse point at app binary {}",
+                        candidate.display()
+                    )));
+                }
+                if !meta.is_file() {
+                    return Err(CoreError::Installer(format!(
+                        "app binary {} is not a regular file",
+                        candidate.display()
+                    )));
+                }
+                let canon_target = fs::canonicalize(&candidate)?;
+                if !canon_target.starts_with(&canon_app_root) {
+                    return Err(CoreError::Installer(format!(
+                        "app binary {} escapes app root",
+                        candidate.display()
+                    )));
+                }
+                target_exe = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(CoreError::Io(e)),
+        }
+    }
+
+    let target_exe = target_exe
+        .ok_or_else(|| CoreError::Installer(format!("missing app binary target app:{app_rel}")))?;
+    let target_str = target_exe.to_string_lossy();
+    if target_str.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(CoreError::Installer(
+            "app binary path contains control characters".to_owned(),
+        ));
+    }
+    if opts.target_os == TargetOs::Windows && target_str.contains('"') {
+        return Err(CoreError::Installer(
+            "app binary path contains quotes".to_owned(),
+        ));
+    }
+
+    let bin_name = match name {
+        Some(n) => validate_filename(n)?,
+        None => {
+            let base = rel_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| CoreError::Installer("invalid app binary basename".into()))?;
+            validate_filename(base)?
+        }
+    };
+
+    let (launcher_name, launcher_body, executable) = if opts.target_os == TargetOs::Windows {
+        let stem = windows_bin_stem(&bin_name);
+        let fname = validate_filename(&format!("{stem}.cmd"))?;
+        let escaped = target_str.replace('%', "%%");
+        let body = format!("@echo off\r\n\"{escaped}\" %*\r\n");
+        (fname, body, false)
+    } else {
+        let escaped = escape_posix_single(&target_str);
+        let body = format!("#!/bin/sh\nexec '{escaped}' \"$@\"\n");
+        (bin_name, body, true)
+    };
+
+    let abs_dest = resolve_contained_file(
+        roots.get(SafeRoot::Bin),
+        Path::new(&launcher_name),
+        &mut journal.created_dirs,
+    )?;
+    let (sha, backup, reused) = write_install_bytes(
+        &abs_dest,
+        roots.get(SafeRoot::Bin),
+        launcher_body.as_bytes(),
+        executable,
+        opts.force_overwrite,
+        opts.allow_identical_existing,
+        protected_slot,
+    )?;
+    journal.record_file(
+        "bin",
+        abs_dest,
+        sha,
+        if reused { r#"{"shared":true}"# } else { "{}" },
+        backup,
+    );
+    Ok(())
 }
 
 fn resolve_bin_source(
@@ -2795,6 +3205,25 @@ pub fn verify_package<J: InstallJournal>(
         }
         report.checked_files += 1;
         let path = Path::new(&art.path);
+        if art.kind == "symlink" {
+            match fs::symlink_metadata(path) {
+                Ok(meta) if meta.file_type().is_symlink() => {}
+                _ => {
+                    report.missing.push(art.path);
+                    continue;
+                }
+            }
+            let expected_target = serde_json::from_str::<serde_json::Value>(&art.metadata_json)
+                .ok()
+                .and_then(|v| v.get("target").and_then(|t| t.as_str()).map(str::to_owned));
+            let matches_target = expected_target
+                .as_deref()
+                .is_some_and(|exp| fs::read_link(path).is_ok_and(|got| got == Path::new(exp)));
+            if !matches_target {
+                report.mismatched.push(art.path);
+            }
+            continue;
+        }
         match fs::symlink_metadata(path) {
             Ok(meta) if meta.is_file() => {}
             _ => {
@@ -2982,11 +3411,7 @@ pub fn uninstall_package_with_options<J: InstallJournal>(
                 continue;
             }
             let mut final_owner_artifact = art.clone();
-            if serde_json::from_str::<serde_json::Value>(&art.metadata_json)
-                .ok()
-                .and_then(|metadata| metadata.get("shared").and_then(|value| value.as_bool()))
-                .unwrap_or(false)
-            {
+            if is_shared_metadata(&art.metadata_json) {
                 final_owner_artifact.metadata_json = "{}".to_owned();
             }
             if revert_artifact(&final_owner_artifact)? {
@@ -3206,6 +3631,26 @@ pub(crate) fn revert_artifact(art: &InstalledArtifact) -> Outcome<bool> {
                 }
             }
             Ok(false)
+        }
+        "symlink" => {
+            let path = Path::new(&art.path);
+            if let Some(parent) = path.parent() {
+                verify_no_symlinks_path(None, parent)?;
+                let _ = ensure_removable_permissions(parent);
+            }
+            let meta = match fs::symlink_metadata(path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(CoreError::Io(e)),
+            };
+            if !meta.file_type().is_symlink() {
+                return Err(CoreError::Installer(format!(
+                    "refusing non-symlink removal for symlink artifact at {}",
+                    path.display()
+                )));
+            }
+            fs::remove_file(path)?;
+            Ok(true)
         }
         _ => {
             let path = Path::new(&art.path);

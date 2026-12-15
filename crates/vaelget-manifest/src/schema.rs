@@ -349,6 +349,9 @@ pub struct ExternalSource {
     /// Optional relative path within staging verified to exist after extraction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_bin: Option<String>,
+    /// Allow strictly-contained relative file symlinks during archive extraction (Unix only).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_relative_symlinks: bool,
     /// GitHub release asset coordinates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<GithubReleaseRef>,
@@ -520,6 +523,9 @@ pub struct ExtractArchiveSpec {
     /// Allow overwriting existing files.
     #[serde(default, skip_serializing_if = "is_false")]
     pub overwrite: bool,
+    /// Allow strictly-contained relative file symlinks during extraction (Unix only).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_relative_symlinks: bool,
     /// Optional OS filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<Vec<TargetOs>>,
@@ -632,6 +638,9 @@ pub struct DirCopySpec {
     /// Overwrite unmanaged files if present.
     #[serde(default, skip_serializing_if = "is_false")]
     pub overwrite: bool,
+    /// Allow strictly-contained relative file symlinks when copying (Unix only).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_relative_symlinks: bool,
     /// Optional OS filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<Vec<TargetOs>>,

@@ -555,7 +555,12 @@ impl VaelManifest {
                 let spec = entry.to_spec();
                 if matches_target(spec.os.as_deref(), spec.arch.as_deref(), target) {
                     let bin_name = spec.name.as_deref().unwrap_or_else(|| {
-                        spec.src.rsplit('/').next().unwrap_or(spec.src.as_str())
+                        let stripped = spec
+                            .src
+                            .strip_prefix("app:")
+                            .or_else(|| spec.src.strip_prefix("tmp:"))
+                            .unwrap_or(spec.src.as_str());
+                        stripped.rsplit('/').next().unwrap_or(stripped)
                     });
                     let lower = bin_name.to_ascii_lowercase();
                     let stem = strip_win_ext(&lower);
