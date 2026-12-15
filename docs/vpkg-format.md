@@ -1,37 +1,43 @@
-# `.vpkg` Package Format
+# `.vpkg` package format
 
-A `.vpkg` file is a deterministic Zstandard-compressed tar archive (`tar.zst`) with fixed metadata (`uid=0`, `gid=0`, `mtime=0`) and sorted entries for reproducible builds.
+A `.vpkg` file is a deterministic Zstandard-compressed GNU `tar` archive (`tar.zst`) with normalized metadata (`uid=0`, `gid=0`, `mtime=0`) and sorted entries for reproducible builds.
 
-## Layout
+> Keep `.vpkg` archives single-target and thin. For multi-OS/arch distribution, publish separate per-target `.vpkg` archives routed through a `kind = "meta"` manifest, use `kind = "external"` per-target URLs, or generate the full matrix with `vpkg.ts`/`vpkg.vts` (`defineTargetMatrix` / `defineBundle`).
+
+## Container layout
 
 ```text
 my-pkg-0.1.0.vpkg
 ├── CHECKSUMS.sha256     # Sorted "<sha256>  <relpath>" for every entry
-├── vpkg.toml            # Validated VaelManifest (kind = "package")
-├── files/               # Payload files staged during installation
-│   ├── bin/hello-vpkg
+├── vpkg.json            # Canonical consolidated VaelManifest (or legacy vpkg.toml, never both)
+├── bin/                 # Executable binaries installed into SafeRoot::Bin
+│   └── my-pkg
+├── files/               # Payload files installed via install.files / copy_dirs / fonts / icons
 │   ├── fonts/VaelMono.ttf
-│   └── icons/hello-vpkg.svg
-└── scripts/             # Optional constrained vaeljs-lite scripts
-    └── install.js
+│   └── icons/my-pkg.svg
+└── scripts/             # Optional constrained vaeljs-lite scripts (.vts/.ts/.mts/.vjs/.js/.mjs)
+    └── install.vjs
 ```
 
-## Verification Guarantees
+`vget pack` and `vget registry index` consolidate declarative (`vpkg.json`, `vpkg.yaml`/`vpkg.yml`) and scripted (`vpkg.vts`, `vpkg.ts`/`vpkg.mts`, `vpkg.vjs`, `vpkg.js`/`vpkg.mjs`) sources into canonical `vpkg.json` inside `.vpkg` (preserving exact bytes only when packing explicit `vpkg.toml` inputs). Only `kind = "package"` archives may contain `bin/` or `files/`.
 
-- Every `.vpkg` entry must be a regular file with a safe relative path (no `..`, no absolute paths, no symlinks, no hardlinks, no Windows reserved device names).
-- `verify_and_extract` checks the archive-level SHA-256 (when supplied by a registry or metapackage) AND verifies every single entry against `CHECKSUMS.sha256` before staging payload files.
-- Unchecksummed extra files or missing checksummed files are rejected.
-- Packing cross-validates payloads both before and after target filtering; Windows `.exe` fallback payloads are accounted for when selecting target files.
+## Verification guarantees
 
-## Signatures and trust
+- Every `.vpkg` entry must be a regular file with a safe relative path (no `..`, no absolute paths, no symlinks, no hardlinks, no case-insensitive collisions, no Windows reserved device names).
+- Archives containing both `vpkg.json` and `vpkg.toml` fail closed.
+- Streaming inspection and extraction enforce cumulative byte (`1 GiB`), entry-count (`8,192`), single-file (`256 MiB`), and decompression-ratio (`100:1`) bounds.
+- `verify_and_extract` checks archive-level SHA-256 (when supplied) **and** verifies every entry against `CHECKSUMS.sha256` before writing to disk. Unchecksummed extra files or missing checksummed files are rejected.
+- Packing cross-validates payloads both before and after OS/arch target filtering; on Windows targets, extensionless binary declarations (`bin/tool`) match `.exe`, `.cmd`, or `.bat` payloads.
 
-Detached Ed25519 signatures are stored in `.sig.toml` sidecars. The signed message is domain-separated as `vaelget-ed25519-v1\n<sha256>`. Create keys and sign/verify artifacts with:
+## Detached package signatures
+
+Detached Ed25519 signatures are stored as JSON envelopes in `<artifact>.sig` sidecars using the `vaelget-ed25519-v1\n<sha256>` domain:
 
 ```sh
-vget keygen --out signing.key
+vget keygen --out signing.key --pub-out signing.pub
 vget sign package.vpkg --key signing.key
-vget verify-sig package.vpkg --pubkey signing.key.pub
+vget verify-sig package.vpkg --pubkey signing.pub
 vget pack ./package --sign-key signing.key
 ```
 
-The `keygen --out`, `sign ARTIFACT --key`, `verify-sig ARTIFACT --pubkey`, and `pack SOURCE --sign-key` forms are CLI options. Verification checks the exact bytes that are subsequently used, avoiding a time-of-check/time-of-use substitution. `[trust]` policy can require signatures and restrict trusted keys to selected package IDs; missing or invalid trust is a failure, not a bypass.
+Verification authenticates the exact archive bytes that are unpacked, eliminating time-of-check/time-of-use swaps. `[trust]` in `config.toml` can require package signatures (`require_signatures = true`) and restrict `trusted_keys` by package ID prefix.

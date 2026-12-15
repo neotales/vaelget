@@ -1,31 +1,77 @@
-# Cross-Platform Manifests, `[demands]`, & Metapackages
+# Cross-platform manifests, demands, and metapackages
 
-`VaelManifest` (`schema_version = 1`) supports TOML (`.toml`), YAML (`.yaml`/`.yml`), and JSON (`.json`). Unknown fields are rejected across both manifests and `InstallAction` IR.
+`VaelManifest` (`schema_version = 1`) supports scripted configs (`.vts`, `.ts`, `.mts`, `.vjs`, `.js`, `.mjs`) and declarative manifests (`.json`, `.toml`, `.yaml`, `.yml`). Unknown fields are rejected across manifests, the `InstallAction` IR, and policy configs.
 
-## Package Kinds
+## Authoring precedence and canonical JSON
+
+When discovering a package inside a directory (`vget pack`, `vget registry publish`, `vget registry index`), Vaelget evaluates entrypoints in deterministic precedence:
+
+1. `vpkg.vts`, then `vpkg.ts`, then `vpkg.mts`
+2. `vpkg.vjs`, then `vpkg.js`, then `vpkg.mjs`
+3. `vpkg.json`, then `vpkg.toml`, then `vpkg.yaml`, then `vpkg.yml`
+
+All formats compile down to validated `VaelManifest` structures and are consolidated into **canonical JSON** (`vpkg.json` inside `.vpkg` archives and `packages/<id>/<version>/manifest.json` in v2 flat feeds).
+
+## Two root shapes: strict package manifest and embedded desired state
+
+A document has one root shape, and the parser rejects the other shape instead of guessing.
+
+**Strict package manifest root.** `VaelManifest` uses `deny_unknown_fields` at the root and in nested structs. The root holds only `schema_version`, `package`, `demands`, `dependencies`, `targets`, `sources`, and `install`. A top-level `machine`, `packages`, `tools`, or `vaelget` key is an unknown field here and fails validation. Use this shape for one installable package.
+
+**Embeddable desired state section.** Desired state is the separate `MachineProfile` type in the same crate. It is not a field of `VaelManifest`. A host document may carry it in a section, and the section is bounded before it is read as a profile:
+
+- No section: the root may be a full envelope (`machine`, `defaults`, `registries`, `packages`), a `vaelget` object holding that envelope, or a packages-only object holding `packages` or `tools` with no envelope keys. In the packages-only form, sibling host keys are ignored. A root with `package` and no `vaelget` is rejected as a package manifest, not a profile.
+- `--section <path>`: a dot-separated path such as `packages`, `vaelget`, or `deploy.packages` is traversed segment by segment. An array, or a `packages` or `tools` object without envelope keys, becomes a packages-only profile. An object with envelope keys is parsed as a full envelope. Empty segments and missing sections fail.
+- The full envelope is strict. Unknown envelope keys fail, and `packages` and `tools` must not both be set.
+
+`vget validate`, `vget render`, and `vget apply` accept `--section`. Without `--section`, `vget validate` tries the profile parser first and falls back to the strict manifest parser. With `--section`, only the named section is validated as a profile. A scripted host config may export the section by name, hold it under `packages`, `tools`, or `vaelget` in the default export, or use `definePackages`. Other top-level host keys stay unread. See [desired-state.md](desired-state.md) for applying a profile, reboot checkpoints, and resume.
+
+### Concise package entries and scope resolution
+
+Inside `packages` (or its alias `tools`), entries may be strings, a map, or detailed objects:
+
+- String list: `"ripgrep"`, `"cargo:rg@0.1.0"`, `"fd@latest"` (which sets `ensure = "latest"`), `"vpkg:bat@0.24.0"`, or a local path such as `"./tools/my-tool.vpkg"`. A provider prefix selects that provider. A bare name becomes a `vpkg` entry keyed by that id, with package, path, and registry all unset. The package id derives from the name, the provider package name, or the path stem.
+- Map: keys are package ids or provider-qualified names. Values `""`, `"*"`, `"latest"`, and `"absent"` set presence or `ensure`. Any other string is a version requirement, or a provider shorthand when it carries a prefix.
+- Detailed objects: use a nested `source`, or flat `provider`, `package`, `path`, and `registry` fields. Setting both forms fails. `id` must agree with a map key when both are present.
+
+CamelCase aliases are accepted for `schemaVersion`, `rebootPolicy`, `allowMajorUpgrades`, `dependsOn`, `rebootReason`, `acceptDemands`, and `sideBySide`. Setting both the snake_case and camelCase spellings of one field fails instead of discarding one value.
+
+Parsing is bounded. A profile document is limited to 1 MiB, nesting depth 64, and 65,536 nodes. `MachineParseOptions` carries the caller default scope, the section path, and a fallback machine id. A packages-only profile gets `schema_version = 1`, no registries, the caller default scope (user when the caller sets none), and the fallback id sanitized to a valid package id (`profile` when no usable fallback is given).
+
+Scopes resolve per provider through `ospm_provider_scopes`. Providers such as `cargo`, `go`, `pnpm`, and `vpkg` support project, user, and global scopes. System managers such as `apt`, `dnf`, `pacman`, and `choco` support global only. `scoop` supports user only. `winget`, `brew`, and `flatpak`, plus any unrecognized provider, support user and global, and a project default falls back to user. An explicit scope outside the supported set fails closed. `DesiredPackageSpec::effective_scope` applies the same rule for one entry.
+
+## Package kinds
 
 ### 1. `kind = "package"`
-Native `.vpkg` package containing payload files (`files/`) and declarative `[install]` entries and/or an optional constrained `install.script` (`scripts/install.js` or `.ts`).
 
-### 2. `kind = "meta"` (Metapackages)
-Routes a single logical package ID to OS/arch/ABI-specific destinations (`[[targets]]`). Resolution ranks specificity deterministically:
+Native `.vpkg` package containing top-level binaries (`bin/`), payload assets (`files/`), and declarative `[install]` entries. A package may also carry an optional constrained lifecycle script (`scripts/install.{vts,ts,mts,vjs,js,mjs}`).
 
-1. Exact `os` + exact `arch` + exact `abi`
-2. Exact `os` + exact `arch`
-3. Exact `os` + `arch = "any"`
-4. `os = "any"` + `arch = "any"`
+Keep `.vpkg` archives single-target to avoid multi-OS binary bloat in one archive. On Windows targets, extensionless bin references (`bin = "bin/tool"`, `bins = ["mytool"]`, and `bin:mytool` in services and launchers) automatically resolve `.exe`, `.cmd`, and `.bat` without creating redundant `.cmd` wrapper shims when an entrypoint already has `.exe`, `.cmd`, or `.bat`.
+
+### 2. `kind = "meta"` (metapackages)
+
+Routes one logical package ID to OS, arch, and ABI-specific destinations (`[[targets]]`). Resolution ranks specificity deterministically:
+
+1. Exact `os`, exact `arch`, exact `abi`
+2. Exact `os`, exact `arch`
+3. Exact `os`, `arch = "any"`
+4. `os = "any"`, `arch = "any"`
 
 Each `[[targets]]` entry selects exactly one of:
+
 - `package = "<pkg-id>"` (with optional SemVer `version` requirement)
-- `url = "https://..."` + mandatory `sha256 = "..."`
+- `url = "https://..."` plus mandatory `sha256 = "..."`
 - `[targets.ospm]` (`provider`, `package`, optional `version`)
 
-### 3. `kind = "external"` (Upstream Software Manifests)
-Downloads existing upstream software (`raw`, `tar`, `tar.gz`, `tar.zst`, `tar.xz`, `zip`) over HTTPS (or `file://` when `--allow-file-urls` is set), verifies **mandatory `sha256`** (and optional `blake3`) **before** extraction, enforces archive safety limits, and runs `[install]` actions.
+### 3. `kind = "external"` (upstream software manifests)
 
-## `[demands]` Capability Gate
+Downloads existing upstream software (`raw`, `tar`, `tar.gz`, `tar.zst`, `tar.xz`, `zip`) over HTTPS, or `file://` when `--allow-file-urls` is set. It verifies **mandatory `sha256`** (and optional `blake3`) **before** extraction, enforces archive safety limits and `[network].allowed_external_hosts`, and executes `[install]` actions.
 
-Dependencies are declared as `[[dependencies]]` with package IDs and optional SemVer constraints; registry installs resolve the transitive dependency DAG. An upgrade recalculates the demands report and requires approval when `DemandsDiff` detects new capabilities. Shared project and multi-version data resolves as `$VAEL_DATA_HOME`, then `$XDG_DATA_HOME/vael`, then `~/.local/share/vael` on Linux/macOS; Windows uses `%USERPROFILE%\.local\share\vael` with `%LOCALAPPDATA%\vael` fallback. Versioned packages are stored at `installs/vpkg/<id>/<version>/`, with project state at `projects/<key>/state.sqlite`. User binaries and active user-version shims go to `~/.local/bin` (Windows `%LOCALAPPDATA%\Vaelget\bin`). Project scope creates no binaries, shims, or state in the project, never writes user shims, and does not touch vaelhearth's `shims`; activate with vaelhearth, project setup, or `vget --project <dir> which|exec|env`.
+## `[demands]` capability gate
+
+Dependencies are declared as `[[dependencies]]` with package IDs and optional SemVer constraints. Registry installs resolve the transitive DAG before writing files. Upgrades compare the persisted SQLite baseline against the new `DemandsReport` via `DemandsDiff` and require renewed approval if privileged demands increase.
+
+Shared project and multi-version installs live under `$VAEL_DATA_HOME`, `$XDG_DATA_HOME/vael`, or `~/.local/share/vael` (Windows: `%USERPROFILE%\.local\share\vael` with `%LOCALAPPDATA%\vael` fallback) in `installs/vpkg/<id>/<version>/`, with project state at `projects/<key>/state.sqlite`. User binaries and active user shims go to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Vaelget\bin`). Project scope writes no project-local binaries, shims, or user shims. Use `vget --project <dir> which`, `exec`, or `env`, or use Vaelhearth.
 
 Privileged operations must be declared upfront in `[demands]`:
 
@@ -35,7 +81,7 @@ tmp = true
 services = true
 win_registry = ["Software\\NeoTales\\MyApp"]
 scheduled_tasks = true
-kill_processes = true
+kill_processes = ["my-daemon"]
 file_extensions = true
 desktop_shortcuts = true
 menu_entries = true
@@ -52,9 +98,7 @@ allow_acl = true
 allow_extract = true
 ```
 
-The full demand categories are `scheduled_tasks`, `kill_processes`, `file_extensions`, `desktop_shortcuts`, `menu_entries`, `script_modules`, `reboot`, `machine`, `env`, `tmp`, `folders`, and `win_registry` (as well as service demands). Signature trust is configured in `config.toml` under `[trust]`, including `require_signatures` and trusted keys optionally restricted to package IDs.
-
-Package installation may declare reboot metadata:
+Optional reboot metadata lives under `[install]`:
 
 ```toml
 [install]
@@ -62,9 +106,9 @@ reboot_required = true
 reboot_reason = "System component update"
 ```
 
-See the [machine desired-state guide](desired-state.md) for profile-level reboot behavior and resumable application.
+Trust and network policy in `config.toml` support `[trust]` (`require_signatures`, `require_signed_feeds`, `trusted_keys`, `trusted_feed_keys`) and `[network]` (`allowed_external_hosts`). See [desired-state.md](desired-state.md) for machine convergence and reboot checkpoints.
 
-## Safe Root Categories
+## Safe root categories
 
 Files and OS integrations target managed [`SafeRoot`](../crates/vaelget-core/src/lib.rs) categories:
-`bin`, `app`, `data`, `config`, `cache`, `fonts`, `icons`, `desktop`, `menu`, `mime`, `tmp` (ephemeral), `services` (`InstallService` only), `registry` (`SetRegistryValue` only).
+`bin`, `app`, `data`, `config`, `cache`, `fonts`, `icons`, `desktop`, `menu`, `mime`, `tmp` (ephemeral), `services` (`InstallService` and `InstallScheduledTask` only), and `registry` (`SetRegistryValue` only).

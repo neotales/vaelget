@@ -1,47 +1,75 @@
-# Constrained `vaeljs-lite` Scripting
+# Script and config authoring
 
-Vaelget embeds `vaeljs-lite-core` 0.0.0-alpha.11 (QuickJS) instead of allowing arbitrary `bash` or `pwsh` installer scripts.
+Vaelget embeds `vaeljs-lite-core` version `=0.0.0-alpha.18`, which runs package configs and lifecycle scripts in QuickJS. The runtime does not provide shell access. See [the architecture review](architecture-review.md) for its resource limits and security boundary.
 
-## Security Boundary
+## Supported file types
 
-`vaeljs-lite-core` is compiled with `default-features = false` and **excludes**:
-- `vael-exec` (no shell or child processes)
-- `vael-fs` real host filesystem (replaced by `virtual-fs` in-memory filesystem)
-- `vael-archive` (nested archive extraction runs in Rust via `vg.extractArchive` against `SafeRoot::Tmp` or demanded `allow_extract` folders)
-- `vael-fetch`, `vael-ssh`, `remote`, `npm` (no network access)
-- `vael-os`, `node-compat`
+Package and machine configs and install or uninstall scripts accept these extensions:
 
-Enabled safe modules:
-- `vael:template` (Go `text/template` + Sprig helpers)
-- `vael:strings`, `vael:path`, `vael:fmt`, `vael:console`, `vael:error`, `vael:results`
-- Erasable TypeScript stripping (`.ts` / `.mts`)
-- `virtual-fs` (bounded 4 MiB in-memory store holding `/vaelget/context.json`, `/vaelget/sdk.js`, `/pkg/...`, and `/vaelget/actions.json`)
+| Language | Extensions |
+| --- | --- |
+| TypeScript with erasable type syntax | `.vts`, `.ts`, `.mts` |
+| JavaScript ESM | `.vjs`, `.js`, `.mjs` |
 
-## SDK Surface (`/vaelget/sdk.js`)
+Package discovery checks `vpkg.vts`, `vpkg.ts`, `vpkg.mts`, `vpkg.vjs`, `vpkg.js`, and `vpkg.mjs`, in that order. The runtime maps `.vts` imports to TypeScript files and `.vjs` imports to JavaScript files. Config files and lifecycle scripts can import sibling `.vts` and `.vjs` helpers.
 
-Install scripts export `install(vg)` (sync or `async` Promise-chain) and emit declarative [`InstallAction`](../crates/vaelget-manifest/src/action.rs) records via:
+## Write package and machine configs
 
-- `vg.mkdir(root, path)`
-- `vg.copyFile(src, root, dest, opts?)` (supports `tmp:<rel>` sources when `[demands] tmp = true`)
-- `vg.copyDir(src, root, dest, opts?)`
-- `vg.writeConfig(dest, content, opts?)` / `vg.writeFile(root, dest, content, opts?)`
-- `vg.installBin(src, name?)`
-- `vg.installFont(src, name?)`
-- `vg.installIcon(src, name, size?)`
-- `vg.installDesktopIcon({ name, exec, icon?, comment?, categories?, terminal? })`
-- `vg.installMenuEntry({ name, exec, icon?, comment?, categories?, terminal?, mimeTypes? })`
-- `vg.registerFileExtension({ extension, mimeType, appName, exec, icon?, description? })`
-- `vg.extractArchive({ src, format, root, dest, stripComponents?, members?, sha256?, overwrite? })`
-- `vg.setPermissions({ root, path, preset?, unixMode?, windowsAcl?, recursive? })`
-- `vg.installService({ name, description, exec, args?, workingDir?, env?, trigger, enable?, startNow? })`
-- `vg.setRegistryValue({ hive, subkey, name, value, overwrite? })`
+Package configs can use `defineConfig`, `defineBundle`, or `defineTargetMatrix`. Machine configs can use `defineMachineConfig`. `definePackages` creates a machine package section for an embedded host config:
 
-Every emitted action is validated against `[demands]` and `InstallScope` by `vaelget-manifest::validate_action_with_demands` before `vaelget-installer` touches disk.
+```ts
+import { definePackages } from "vaelget:config";
 
-## Privileged script modules and lifecycle
+export default definePackages([
+  "ripgrep",
+  { id: "jq", provider: "brew", os: "macos" },
+]);
+```
 
-Privileged `vael:*` `script_modules` are demand-gated. The default is a `VirtualFs`; host modules must be explicitly accepted with `--accept-script-module MODULE` (or approved by policy). Modules requiring host access are denied inside the `--root` sandbox. An optional `uninstall(vg)` lifecycle script is persisted and its complete bundle SHA-256 is verified at uninstall time.
+Pure host-config files support a default object, a default `definePackages(...)` or `defineMachineConfig(...)` call, and named exports such as `packages`, `vaelget`, or `tools`. `vget apply`, `vget validate`, and `vget render` can extract a section with `--section`. The parser ignores unrelated host keys outside the selected section and rejects unknown fields inside it. See [desired-state section extraction](desired-state.md#extract-a-section-from-a-host-config).
 
-## Config authoring
+Use `vget init --format vts|ts|vjs|js|toml|yaml` to create a package config. Use `vget types` to print TypeScript declarations. Use `vget render` to emit JSON, TOML, or YAML.
 
-Package config scripts may use `defineConfig`, `defineBundle`, and `defineTargetMatrix`; machine profiles use `defineMachineConfig`. TypeScript declaration output is available through `vget types`, while `vget render` evaluates `vpkg.ts`/`vpkg.vts` into TOML, YAML, or JSON. `vget init --format ts|vts` scaffolds the package config and types.
+## Pass host-evaluated config to Rust
+
+Vaelhearth, Vaelflow, and Vaelimago can evaluate host-only modules such as `vael:hearth`, then pass the resulting JSON value into `MachineProfile::from_json_value(&value, &options)`. Set the default scope to project for project tools:
+
+```rust
+let options = MachineParseOptions::default()
+    .with_default_scope(InstallScope::Project);
+let profile = MachineProfile::from_json_value(&value, &options)?;
+```
+
+For raw section text, call `MachineProfile::parse_section(raw, format, &options)`. Both APIs use the same validation and scope resolution as `vget`.
+
+## Run lifecycle scripts
+
+Install scripts export `install(vg)` and return validated install actions through the SDK at `/vaelget/sdk.js`:
+
+| Method | Effect |
+| --- | --- |
+| `vg.mkdir(root, path)` | Create a directory |
+| `vg.copyFile(src, root, dest, opts?)` | Copy a file |
+| `vg.copyDir(src, root, dest, opts?)` | Copy a directory |
+| `vg.writeConfig(dest, content, opts?)` | Write config data |
+| `vg.writeFile(root, dest, content, opts?)` | Write a file |
+| `vg.installBin(src, name?)` | Install a binary |
+| `vg.installFont(src, name?)` | Install a font |
+| `vg.installIcon(src, name, size?)` | Install an icon |
+| `vg.installDesktopIcon(options)` | Create a desktop entry |
+| `vg.installMenuEntry(options)` | Create a menu entry |
+| `vg.registerFileExtension(options)` | Register a file extension |
+| `vg.extractArchive(options)` | Extract a bounded archive |
+| `vg.setPermissions(options)` | Set permitted file permissions |
+| `vg.installService(options)` | Install a service |
+| `vg.installScheduledTask(options)` | Install a scheduled task |
+| `vg.killProcess(options)` | Stop a process |
+| `vg.setRegistryValue(options)` | Set a Windows registry value |
+
+The installer checks every action against the manifest's `[demands]` and package scope before it writes to disk. A declared uninstall script is stored with the package bundle SHA-256. Vaelget checks that digest before running the script.
+
+## Understand the script boundary
+
+By default, scripts use an in-memory virtual filesystem capped at 4 MiB. The runtime caps the heap at 16 MiB, the stack at 1 MiB, and execution at 500,000 interrupt ticks. Scripts cannot access host files, the network, processes, or environment variables by default.
+
+Privileged `vael:*` modules require declarations under `[demands].script_modules` and approval through `--accept-script-module MODULE` or policy. `--root` blocks host-access modules.
