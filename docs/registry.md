@@ -17,13 +17,15 @@ feed-root/
 ├── feed.json.sig                 # Optional detached signature bundle (domain: vaelget-feed-ed25519-v1)
 ├── catalog.ndjson.zst            # Tier 1: zstd NDJSON search catalog (1 line/package, with index_sha256)
 ├── index/<shard>/<id>.ndjson     # Tier 2: Cargo 2-level sharded per-package version index (manifest_sha256)
-└── packages/<id>/<ver>/
-    ├── manifest.json             # Tier 3: consolidated canonical VaelManifest JSON
+└── packages/<shard>/<id>/
+    ├── vpkg.<ver>.json           # Tier 3: consolidated canonical VaelManifest JSON
     ├── <id>-<ver>.vpkg           # Concrete package archive (when kind = "package")
-    └── <id>-<ver>.vpkg.sig       # Optional detached package signature
+    └── <id>-<ver>.vpkg.sig       # Optional detached package signature (when signed)
 ```
 
-- **Cargo two-level sharding (`cargo-2level`):** `1/a.ndjson`, `2/rg.ndjson`, `3/b/bat.ndjson`, and `va/el/vael-cli.ndjson` for IDs with four or more characters.
+- **Cargo two-level sharding (`cargo-2level`):** Tier-2 index files use `1/a.ndjson`, `2/rg.ndjson`, `3/b/bat.ndjson`, and `va/el/vael-cli.ndjson` for IDs with four or more characters.
+- **Tier-3 27-bucket sharding:** Tier-3 payload paths are `packages/<shard>/<id>/vpkg.<ver>.json` (plus `<id>-<ver>.vpkg` and optional `.vpkg.sig` for `kind = "package"`). `<shard>` is the package ID's leading ASCII lowercase letter `a`..`z`, or `0` when the ID starts with a digit or any non-letter (`7zip`, `0x`, `_tool` all map to `0`). Multiple versions of one package sit side by side as `vpkg.<ver>.json` without collision.
+- **Legacy Tier-3 compatibility:** Clients read Tier-3 paths from each `FlatIndexVersion` record's `manifest`, `artifact`, and `sig` fields, so feeds using the older `packages/<id>/<ver>/manifest.json` layout remain readable and verifiable.
 - **`O(deps)` resolution:** Install and upgrade resolve only transitive dependency shards (`index/<shard>/<id>.ndjson`) and third-tier payloads. They do not download `catalog.ndjson.zst`.
 
 ## Index package sources
@@ -46,7 +48,7 @@ Bundles produced by `defineExternalReleases` (or `defineBundle` with `latest`) p
 
 ## Sign and verify feeds
 
-Feed signing binds `feed.json.sig` (`vaelget-feed-ed25519-v1`) -> `feed.json` (`snapshot_version`, `expires_at`, `catalog_sha256`) -> `catalog.ndjson.zst` (`index_sha256`) -> `index/<shard>/<id>.ndjson` (`manifest_sha256`) -> `packages/<id>/<ver>/manifest.json` + `.vpkg`.
+Feed signing binds `feed.json.sig` (`vaelget-feed-ed25519-v1`) -> `feed.json` (`snapshot_version`, `expires_at`, `catalog_sha256`) -> `catalog.ndjson.zst` (`index_sha256`) -> `index/<shard>/<id>.ndjson` (`manifest_sha256`) -> `packages/<shard>/<id>/vpkg.<ver>.json` + `<id>-<ver>.vpkg`.
 
 ```sh
 vget keygen --out feed.key --pub-out feed.pub

@@ -10,7 +10,7 @@ When discovering a package inside a directory (`vget pack`, `vget registry publi
 2. `vpkg.vjs`, then `vpkg.js`, then `vpkg.mjs`
 3. `vpkg.json`, then `vpkg.toml`, then `vpkg.yaml`, then `vpkg.yml`
 
-All formats compile down to validated `VaelManifest` structures and are consolidated into **canonical JSON** (`vpkg.json` inside `.vpkg` archives and `packages/<id>/<version>/manifest.json` in v2 flat feeds).
+All formats compile down to validated `VaelManifest` structures and are consolidated into **canonical JSON** (`vpkg.json` inside `.vpkg` archives and `packages/<shard>/<id>/vpkg.<version>.json` in v2 flat feeds, where `<shard>` is the leading lowercase letter `a`..`z` or `0` for digits and other non-letters).
 
 ## Two root shapes: strict package manifest and embedded desired state
 

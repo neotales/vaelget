@@ -5,7 +5,9 @@
 //! - `feed.json` (+ optional `feed.json.sig`) — root discovery descriptor & snapshot metadata
 //! - `catalog.ndjson.zst` — Tier-1 zstd-compressed NDJSON search catalog with `index_sha256`
 //! - `index/<shard>/<pkg-id>.ndjson` — Tier-2 Cargo-sharded per-package version index
-//! - `packages/<pkg-id>/<version>/manifest.json` (+ `<artifact>` & optional `.sig`) — Tier-3 payloads
+//! - `packages/<shard>/<pkg-id>/vpkg.<version>.json` (+ `<pkg-id>-<version>.vpkg` & optional
+//!   `.vpkg.sig`) — Tier-3 payloads, sharded into 27 buckets (`a`..`z` by leading lowercase ASCII
+//!   letter, else `0`)
 //!
 //! HTTPS registry fetches are behind the off-by-default `network` feature
 //! (which pulls in `ureq`); local and `file://` registries, feed indexing,
@@ -38,7 +40,8 @@ use vaelget_vpkg::inspect;
 
 pub use feed::{
     ApiProtocolSpec, CatalogEntry, FeedDescriptor, FeedVerifyReport, FlatIndexVersion,
-    FlatProtocolSpec, PublishStatus, index_shard_rel_path, parse_duration_spec, sign_feed,
+    FlatProtocolSpec, PublishStatus, index_shard_rel_path, package_manifest_rel_path,
+    package_shard, package_sig_rel_path, package_vpkg_rel_path, parse_duration_spec, sign_feed,
     update_feed_expiry,
 };
 
@@ -116,7 +119,8 @@ pub struct PublishedVersion {
     pub kind: PackageKind,
     /// Mandatory SHA-256 hex digest of the stored artifact.
     pub sha256: String,
-    /// Relative path inside the registry (`packages/<id>/<version>/...`).
+    /// Relative path inside the registry (v2 sharded `packages/<shard>/<id>/...`; legacy v1
+    /// `packages/<id>/<version>/...`).
     pub artifact: String,
     /// Raw `vpkg.toml` manifest text (allows instant metapackage/external resolution).
     pub manifest_toml: String,
@@ -558,7 +562,7 @@ pub fn publish_vpkg(root: &Path, vpkg_path: &Path, force: bool) -> Outcome<Publi
 
 /// Idempotently publishes a `.vpkg` archive for cron/crawler indexing.
 ///
-/// Skips rewriting existing `(id, version)` entries whose SHA-256 and canonical `manifest.json`
+/// Skips rewriting existing `(id, version)` entries whose SHA-256 and canonical manifest JSON
 /// digest already match, and fails closed if content changed without `force`.
 pub fn publish_vpkg_idempotent(
     root: &Path,
@@ -1313,13 +1317,14 @@ fn upsert_v2_feed(
         Vec::new()
     };
 
-    let rel_manifest = format!("packages/{id}/{ver}/manifest.json");
+    let rel_manifest = package_manifest_rel_path(id, ver)?;
     let (rel_artifact, rel_sig) = if prepared.vpkg_bytes.is_some() {
-        let vpkg_rel = format!("packages/{id}/{ver}/{id}-{ver}.vpkg");
-        let sig_rel = prepared
-            .sig_bytes
-            .as_ref()
-            .map(|_| format!("packages/{id}/{ver}/{id}-{ver}.vpkg.sig"));
+        let vpkg_rel = package_vpkg_rel_path(id, ver)?;
+        let sig_rel = if prepared.sig_bytes.is_some() {
+            Some(package_sig_rel_path(id, ver)?)
+        } else {
+            None
+        };
         (vpkg_rel, sig_rel)
     } else {
         (rel_manifest.clone(), None)
@@ -1337,14 +1342,30 @@ fn upsert_v2_feed(
 
     if let Some(pos) = versions.iter().position(|v| v.version == *ver) {
         let existing = &versions[pos];
+        let sig_matches = match prepared.sig_bytes.as_ref() {
+            None => true,
+            Some(new_sig_bytes) => match existing.sig.as_deref() {
+                None => false,
+                Some(existing_sig_rel) => {
+                    validate_relative_path(existing_sig_rel)?;
+                    let fs_root = RegistryFs::open(root)?;
+                    match fs_root.read_optional(Path::new(existing_sig_rel), "signature")? {
+                        Some(bytes) => bytes == *new_sig_bytes,
+                        None => false,
+                    }
+                }
+            },
+        };
         let same_content = existing.sha256 == prepared.artifact_sha256
             && existing.manifest_sha256 == prepared.manifest_sha256
-            && rel_sig
-                .as_ref()
-                .is_none_or(|sig| existing.sig.as_ref() == Some(sig));
+            && sig_matches;
         if !force {
             if idempotent && same_content {
-                return Ok(PublishStatus::Unchanged(published_entry));
+                return Ok(PublishStatus::Unchanged(PublishedVersion {
+                    artifact: existing.artifact.clone(),
+                    yanked: existing.yanked,
+                    ..published_entry
+                }));
             }
             if idempotent {
                 return Err(CoreError::Registry(format!(
