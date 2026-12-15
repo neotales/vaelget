@@ -3642,8 +3642,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "vaelget"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "clap",
+ "flate2",
+ "semver",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "vaelget-config",
+ "vaelget-core",
+ "vaelget-installer",
+ "vaelget-manifest",
+ "vaelget-ospm",
+ "vaelget-registry",
+ "vaelget-script",
+ "vaelget-state",
+ "vaelget-vpkg",
+]
+
+[[package]]
 name = "vaelget-config"
-version = "0.1.0"
+version = "0.0.0-alpha.0"
 dependencies = [
  "serde",
  "serde_yaml_ng",
@@ -3654,7 +3676,7 @@ dependencies = [
 
 [[package]]
 name = "vaelget-core"
-version = "0.1.0"
+version = "0.0.0-alpha.0"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -3668,7 +3690,7 @@ dependencies = [
 
 [[package]]
 name = "vaelget-env"
-version = "0.1.0"
+version = "0.0.0-alpha.0"
 dependencies = [
  "rustix",
  "serde",
@@ -3680,11 +3702,12 @@ dependencies = [
 
 [[package]]
 name = "vaelget-installer"
-version = "0.1.0"
+version = "0.0.0-alpha.0"
 dependencies = [
  "flate2",
  "neotales-exec",
  "rustix",
+ "rustls",
  "semver",
  "serde",
  "serde_json",
@@ -3708,7 +3731,7 @@ dependencies = [
 
 [[package]]
 name = "vaelget-manifest"
-version = "0.1.0"
+version = "0.0.0-alpha.0"
 dependencies = [
  "semver",
  "serde",
@@ -3720,11 +3743,12 @@ dependencies = [
 
 [[package]]
 name = "vaelget-ospm"
-version = "0.1.0"
+version = "0.0.0-alpha.0"
 dependencies = [
  "neotales-exec",
  "neotales-ospm",
  "neotales-ospm-core",
+ "rustls",
  "serde",
  "serde_json",
  "ureq 3.6.0",
@@ -3732,9 +3756,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "vaelget-registry"
-version = "0.1.0"
+name = "vaelget-pm"
+version = "0.0.0-alpha.0"
 dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "vaelget-config",
+ "vaelget-core",
+ "vaelget-ospm",
+ "vaelget-state",
+]
+
+[[package]]
+name = "vaelget-registry"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "rustls",
  "semver",
  "serde",
  "serde_json",
@@ -3749,7 +3788,7 @@ dependencies = [
 
 [[package]]
 name = "vaelget-script"
-version = "0.1.0"
+version = "0.0.0-alpha.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3761,7 +3800,7 @@ dependencies = [
 
 [[package]]
 name = "vaelget-state"
-version = "0.1.0"
+version = "0.0.0-alpha.0"
 dependencies = [
  "rusqlite",
  "serde",
@@ -3772,7 +3811,7 @@ dependencies = [
 
 [[package]]
 name = "vaelget-vpkg"
-version = "0.1.0"
+version = "0.0.0-alpha.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3895,42 +3934,6 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
-
-[[package]]
-name = "vget"
-version = "0.1.0"
-dependencies = [
- "clap",
- "flate2",
- "semver",
- "serde",
- "serde_json",
- "tar",
- "tempfile",
- "vaelget-config",
- "vaelget-core",
- "vaelget-installer",
- "vaelget-manifest",
- "vaelget-ospm",
- "vaelget-registry",
- "vaelget-script",
- "vaelget-state",
- "vaelget-vpkg",
-]
-
-[[package]]
-name = "vpm"
-version = "0.1.0"
-dependencies = [
- "clap",
- "serde",
- "serde_json",
- "tempfile",
- "vaelget-config",
- "vaelget-core",
- "vaelget-ospm",
- "vaelget-state",
-]
 
 [[package]]
 name = "vsimd"

@@ -98,6 +98,19 @@ pub fn download_to_path(url: &str, dest_path: &Path, allow_file_urls: bool) -> O
     download_to_path_with_hosts(url, dest_path, allow_file_urls, &[])
 }
 
+/// Returns the `ring` crypto provider for `rustls`.
+///
+/// Intentionally uses the deprecated `rustls::crypto::ring::default_provider()`:
+/// this keeps `vaelget-installer` (and `vaelget-registry`) free of
+/// `aws-lc-sys`/CMake/NASM build dependencies for lightweight embedders,
+/// accepting the lack of PQ TLS key exchange until a non-`aws-lc-sys` PQ
+/// provider is available.
+#[cfg(feature = "network")]
+#[allow(deprecated)]
+fn ring_crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    std::sync::Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// Downloads an `https://` or `file://` URL to `dest_path`, enforcing credential-free HTTPS URLs
 /// and an optional hostname allowlist (`allowed_hosts`) across initial and redirected hops.
 pub fn download_to_path_with_hosts(
@@ -152,7 +165,11 @@ pub fn download_to_path_with_hosts(
         // per-hop budget (10 minutes) for up to 512 MiB artifacts (e.g.
         // large SDKs) on slower links. A total body budget would be
         // redundant with `timeout_global` and would not detect stalls.
+        let tls = ureq::tls::TlsConfig::builder()
+            .unversioned_rustls_crypto_provider(ring_crypto_provider())
+            .build();
         let config = ureq::Agent::config_builder()
+            .tls_config(tls)
             .timeout_connect(Some(Duration::from_secs(30)))
             .timeout_recv_response(Some(Duration::from_secs(60)))
             .timeout_per_read(Some(Duration::from_secs(60)))

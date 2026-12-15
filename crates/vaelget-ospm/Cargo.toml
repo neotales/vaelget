@@ -6,16 +6,21 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+homepage.workspace = true
 authors.workspace = true
+readme = "README.md"
+keywords = ["package-manager", "os", "adapters", "providers"]
+categories = ["command-line-utilities", "os"]
 
 [dependencies]
 neotales-exec = "0.1.2"
-neotales-ospm = { path = "../../vendor/rs-ospm/ospm", features = ["all"] }
-neotales-ospm-core = { path = "../../vendor/rs-ospm/core" }
+neotales-ospm = { version = "0.1.0", path = "../../vendor/rs-ospm/ospm", features = ["all"] }
+neotales-ospm-core = { version = "0.1.0", path = "../../vendor/rs-ospm/core" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-ureq = { version = "3.5", default-features = false, features = ["rustls"] }
-vaelget-core = { path = "../vaelget-core" }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+vaelget-core = { path = "../vaelget-core", version = "0.0.0-alpha.0", default-features = false }
 
 [lints]
 workspace = true

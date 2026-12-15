@@ -1,12 +1,16 @@
 [package]
-name = "vget"
+name = "vaelget"
 description = "Native .vpkg package manager, cross-platform manifest installer, and registry CLI"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+homepage.workspace = true
 authors.workspace = true
+readme = "README.md"
+keywords = ["package-manager", "installer", "cli", "vpkg"]
+categories = ["command-line-utilities"]
 
 [[bin]]
 name = "vget"
@@ -18,15 +22,15 @@ semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
-vaelget-config = { path = "../vaelget-config" }
-vaelget-core = { path = "../vaelget-core" }
-vaelget-installer = { path = "../vaelget-installer" }
-vaelget-manifest = { path = "../vaelget-manifest" }
-vaelget-ospm = { path = "../vaelget-ospm" }
-vaelget-registry = { path = "../vaelget-registry", features = ["network"] }
-vaelget-script = { path = "../vaelget-script" }
-vaelget-state = { path = "../vaelget-state" }
-vaelget-vpkg = { path = "../vaelget-vpkg" }
+vaelget-config = { workspace = true }
+vaelget-core = { workspace = true }
+vaelget-installer = { workspace = true }
+vaelget-manifest = { workspace = true }
+vaelget-ospm = { workspace = true }
+vaelget-registry = { workspace = true, features = ["network"] }
+vaelget-script = { workspace = true }
+vaelget-state = { workspace = true }
+vaelget-vpkg = { workspace = true }
 
 [dev-dependencies]
 flate2 = "1"

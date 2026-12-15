@@ -15,14 +15,15 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tar::{Archive, Builder, Header};
 use vaelget_core::{
-    Checksum, CoreError, Outcome, PackageId, Sha256Hasher, SignatureEnvelope, SigningKeyPair,
-    VerifyingKey, sha256_hex, validate_filename, validate_relative_path,
-    verify_envelope_against_keys,
+    Checksum, CoreError, Outcome, PackageId, Sha256Hasher, sha256_hex, validate_filename,
+    validate_relative_path, verify_envelope_against_keys,
 };
 use vaelget_manifest::{
     BinEntry, InstallSpec, ManifestDemands, ManifestFormat, PackageKind, PackageMetadata,
     VaelManifest,
 };
+
+pub use vaelget_core::{SignatureEnvelope, SigningKeyPair, VerifyingKey};
 
 const MAX_VPKG_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_VPKG_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;

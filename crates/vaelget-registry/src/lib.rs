@@ -1563,6 +1563,19 @@ fn fetch_https_bytes_optional(_url: &str) -> Outcome<Option<Vec<u8>>> {
     ))
 }
 
+/// Returns the `ring` crypto provider for `rustls`.
+///
+/// Intentionally uses the deprecated `rustls::crypto::ring::default_provider()`:
+/// this keeps `vaelget-registry` (and `vaelget-installer`) free of
+/// `aws-lc-sys`/CMake/NASM build dependencies for lightweight embedders,
+/// accepting the lack of PQ TLS key exchange until a non-`aws-lc-sys` PQ
+/// provider is available.
+#[cfg(feature = "network")]
+#[allow(deprecated)]
+fn ring_crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    std::sync::Arc::new(rustls::crypto::ring::default_provider())
+}
+
 #[cfg(feature = "network")]
 fn fetch_https_bytes_optional(url: &str) -> Outcome<Option<Vec<u8>>> {
     let mut current = url.to_owned();
@@ -1572,7 +1585,11 @@ fn fetch_https_bytes_optional(url: &str) -> Outcome<Option<Vec<u8>>> {
     // within 30s mid-body. `timeout_global` is the tighter total per-hop
     // budget for metadata fetches (capped at 16 MiB). A total body budget
     // would be redundant with `timeout_global` and would not detect stalls.
+    let tls = ureq::tls::TlsConfig::builder()
+        .unversioned_rustls_crypto_provider(ring_crypto_provider())
+        .build();
     let config = ureq::Agent::config_builder()
+        .tls_config(tls)
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(30)))
         .timeout_per_read(Some(Duration::from_secs(30)))

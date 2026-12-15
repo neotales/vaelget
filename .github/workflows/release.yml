@@ -265,7 +265,7 @@ jobs:
               export "CARGO_TARGET_${target_env}_LINKER=arm-linux-gnueabihf-gcc"
               ;;
           esac
-          cargo build --locked --release --target "${MATRIX_TARGET}" -p vget -p vpm
+          cargo build --locked --release --target "${MATRIX_TARGET}" -p vaelget -p vaelget-pm
 
       - name: Package release archive (Unix)
         if: runner.os != 'Windows'

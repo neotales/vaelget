@@ -13,6 +13,7 @@ use vaelget_core::{
     InstallJournal, InstallScope, MemoryJournal, PackageId, SafeRoot, TargetArch, TargetOs,
     TargetTriple, sha256_hex,
 };
+#[cfg(feature = "archive-gzip")]
 use vaelget_installer::download::fetch_and_extract_external;
 #[cfg(target_os = "linux")]
 use vaelget_installer::process_kill::kill_matching_processes;
@@ -28,10 +29,11 @@ use vaelget_installer::{
 };
 use vaelget_installer::{deregister_slot_owner, register_slot_owner};
 use vaelget_manifest::{
-    ArchiveFormat, CompletionShell, ExternalSource, FolderDemand, InstallAction, InstallPlan,
-    ManifestDemands, PermissionPreset, RegistryHive, RegistryValueData, ServiceSpec,
-    ServiceTrigger,
+    ArchiveFormat, CompletionShell, FolderDemand, InstallAction, InstallPlan, ManifestDemands,
+    ServiceSpec, ServiceTrigger,
 };
+#[cfg(feature = "archive-gzip")]
+use vaelget_manifest::{ExternalSource, PermissionPreset, RegistryHive, RegistryValueData};
 
 #[test]
 fn shared_slot_owner_registration_is_idempotent_and_reference_counted() {
@@ -2171,6 +2173,7 @@ fn installs_verifies_and_cleanly_uninstalls_all_artifact_types() {
     assert!(!roots.get(SafeRoot::Fonts).join("Vael.ttf").exists());
 }
 
+#[cfg(feature = "archive-gzip")]
 #[test]
 fn external_download_verifies_sha256_before_extraction() {
     let tmp = tempdir().unwrap();
@@ -2208,6 +2211,7 @@ fn external_download_verifies_sha256_before_extraction() {
     );
 }
 
+#[cfg(feature = "archive-gzip")]
 #[test]
 fn nested_archive_tmp_chaining_permissions_services_and_registry_reverse_cleanly() {
     let tmp = tempdir().unwrap();
@@ -2558,6 +2562,7 @@ fn rollback_restores_overwritten_files_instead_of_deleting_them() {
     assert_eq!(fs::read(&user_cfg).unwrap(), b"precious-user-config");
 }
 
+#[cfg(feature = "archive-gzip")]
 fn build_tar_gz(files: &[(&str, &[u8], u32)]) -> Vec<u8> {
     let mut enc = GzEncoder::new(Vec::new(), Compression::default());
     {
@@ -2648,7 +2653,7 @@ src = "bin/hi"
     assert!(!roots.get(SafeRoot::Bin).join("hi").exists());
 }
 
-#[cfg(feature = "vpkg")]
+#[cfg(all(feature = "vpkg", feature = "archive-gzip"))]
 #[test]
 fn installs_embedded_and_manifest_only_vpkg_bytes_with_memory_journal() {
     use vaelget_vpkg::VpkgBuilder;
@@ -6171,53 +6176,61 @@ fn allow_relative_symlinks_false_still_rejects_symlinks_and_unsafe_targets_fail_
     fs::create_dir_all(&staging).unwrap();
 
     // 1. Default allow_relative_symlinks = false rejects symlinks in tar and zip
-    let valid_tgz = build_tar_gz_with_symlinks(
-        &[(
-            "pkg/lib/node_modules/npm/bin/npm-cli.js",
-            b"#!/bin/sh\necho npm\n",
-            0o755,
-        )],
-        &[("pkg/bin/npm", "../lib/node_modules/npm/bin/npm-cli.js")],
-    );
-    let archive_path = tmp.path().join("node.tar.gz");
-    fs::write(&archive_path, &valid_tgz).unwrap();
+    #[cfg(feature = "archive-gzip")]
+    {
+        let valid_tgz = build_tar_gz_with_symlinks(
+            &[(
+                "pkg/lib/node_modules/npm/bin/npm-cli.js",
+                b"#!/bin/sh\necho npm\n",
+                0o755,
+            )],
+            &[("pkg/bin/npm", "../lib/node_modules/npm/bin/npm-cli.js")],
+        );
+        let archive_path = tmp.path().join("node.tar.gz");
+        fs::write(&archive_path, &valid_tgz).unwrap();
 
-    let denied_source = ExternalSource {
-        os: TargetOs::Linux,
-        arch: TargetArch::X86_64,
-        abi: None,
-        url: Some(format!("file://{}", archive_path.display())),
-        github: None,
-        sha256: sha256_hex(&valid_tgz),
-        blake3: None,
-        format: ArchiveFormat::TarGz,
-        strip_components: 1,
-        members: vec![],
-        verify_bin: None,
-        allow_relative_symlinks: false,
-    };
-    assert!(fetch_and_extract_external(&denied_source, &staging, true).is_err());
+        let denied_source = ExternalSource {
+            os: TargetOs::Linux,
+            arch: TargetArch::X86_64,
+            abi: None,
+            url: Some(format!("file://{}", archive_path.display())),
+            github: None,
+            sha256: sha256_hex(&valid_tgz),
+            blake3: None,
+            format: ArchiveFormat::TarGz,
+            strip_components: 1,
+            members: vec![],
+            verify_bin: None,
+            allow_relative_symlinks: false,
+        };
+        let err = fetch_and_extract_external(&denied_source, &staging, true).unwrap_err();
+        assert!(
+            !matches!(err, vaelget_core::CoreError::Unsupported(_)),
+            "tar.gz symlink rejection must fail for a symlink-safety reason, not Unsupported"
+        );
+    }
 
     // Zip with symlink rejected when false
-    let zip_path = tmp.path().join("node.zip");
+    #[cfg(feature = "archive-zip")]
     {
-        use std::io::Write;
-        let f = fs::File::create(&zip_path).unwrap();
-        let mut zw = zip::ZipWriter::new(f);
-        let opts = zip::write::SimpleFileOptions::default();
-        zw.add_symlink("bin/npm", "../lib/npm-cli.js", opts)
-            .unwrap();
-        zw.start_file("lib/npm-cli.js", opts).unwrap();
-        zw.write_all(b"ok").unwrap();
-        zw.finish().unwrap();
-    }
-    let mut budget = vaelget_installer::archive::ExtractionBudget::default();
-    let mut sink = vaelget_installer::archive::EphemeralDirSink {
-        root: tmp.path().join("zip_out_denied"),
-        overwrite: true,
-    };
-    assert!(
-        vaelget_installer::archive::extract_archive_file(
+        let zip_path = tmp.path().join("node.zip");
+        {
+            use std::io::Write;
+            let f = fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.add_symlink("bin/npm", "../lib/npm-cli.js", opts)
+                .unwrap();
+            zw.start_file("lib/npm-cli.js", opts).unwrap();
+            zw.write_all(b"ok").unwrap();
+            zw.finish().unwrap();
+        }
+        let mut budget = vaelget_installer::archive::ExtractionBudget::default();
+        let mut sink = vaelget_installer::archive::EphemeralDirSink {
+            root: tmp.path().join("zip_out_denied"),
+            overwrite: true,
+        };
+        let err = vaelget_installer::archive::extract_archive_file(
             &zip_path,
             ArchiveFormat::Zip,
             0,
@@ -6225,54 +6238,62 @@ fn allow_relative_symlinks_false_still_rejects_symlinks_and_unsafe_targets_fail_
             &mut budget,
             &mut sink,
         )
-        .is_err()
-    );
+        .unwrap_err();
+        assert!(
+            !matches!(err, vaelget_core::CoreError::Unsupported(_)),
+            "zip symlink rejection must fail for a symlink-safety reason, not Unsupported"
+        );
+    }
 
     // 2. Even with allow_relative_symlinks = true, unsafe targets are always rejected
-    let bad_cases = [
-        ("escape", ("pkg/bin/bad", "../../etc/passwd"), &[][..]),
-        ("absolute", ("pkg/bin/bad", "/etc/passwd"), &[][..]),
-        ("dangling", ("pkg/bin/bad", "../missing.js"), &[][..]),
-        (
-            "directory_target",
-            ("pkg/bin/bad", "../lib"),
-            &[("pkg/lib/real.txt", b"hi" as &[u8], 0o644)][..],
-        ),
-        (
-            "chained_symlink",
-            ("pkg/bin/chain", "./npm"),
-            &[("pkg/lib/npm-cli.js", b"hi" as &[u8], 0o644)][..],
-        ),
-        ("backslash", ("pkg/bin/bad", "..\\lib\\foo"), &[][..]),
-        ("drive_prefix", ("pkg/bin/bad", "C:foo"), &[][..]),
-    ];
-    for (label, (link_path, target), files) in bad_cases {
-        let mut syms = vec![(link_path, target)];
-        if label == "chained_symlink" {
-            syms.push(("pkg/bin/npm", "../lib/npm-cli.js"));
+    #[cfg(feature = "archive-gzip")]
+    {
+        let bad_cases = [
+            ("escape", ("pkg/bin/bad", "../../etc/passwd"), &[][..]),
+            ("absolute", ("pkg/bin/bad", "/etc/passwd"), &[][..]),
+            ("dangling", ("pkg/bin/bad", "../missing.js"), &[][..]),
+            (
+                "directory_target",
+                ("pkg/bin/bad", "../lib"),
+                &[("pkg/lib/real.txt", b"hi" as &[u8], 0o644)][..],
+            ),
+            (
+                "chained_symlink",
+                ("pkg/bin/chain", "./npm"),
+                &[("pkg/lib/npm-cli.js", b"hi" as &[u8], 0o644)][..],
+            ),
+            ("backslash", ("pkg/bin/bad", "..\\lib\\foo"), &[][..]),
+            ("drive_prefix", ("pkg/bin/bad", "C:foo"), &[][..]),
+        ];
+        for (label, (link_path, target), files) in bad_cases {
+            let mut syms = vec![(link_path, target)];
+            if label == "chained_symlink" {
+                syms.push(("pkg/bin/npm", "../lib/npm-cli.js"));
+            }
+            let tgz = build_tar_gz_with_symlinks(files, &syms);
+            let p = tmp.path().join(format!("{label}.tar.gz"));
+            fs::write(&p, &tgz).unwrap();
+            let src = ExternalSource {
+                os: TargetOs::Linux,
+                arch: TargetArch::X86_64,
+                abi: None,
+                url: Some(format!("file://{}", p.display())),
+                github: None,
+                sha256: sha256_hex(&tgz),
+                blake3: None,
+                format: ArchiveFormat::TarGz,
+                strip_components: 1,
+                members: vec![],
+                verify_bin: None,
+                allow_relative_symlinks: true,
+            };
+            let dst = tmp.path().join(format!("out-{label}"));
+            let err = fetch_and_extract_external(&src, &dst, true).unwrap_err();
+            assert!(
+                !matches!(err, vaelget_core::CoreError::Unsupported(_)),
+                "unsafe symlink case {label} must fail closed for a symlink-safety reason, not Unsupported"
+            );
         }
-        let tgz = build_tar_gz_with_symlinks(files, &syms);
-        let p = tmp.path().join(format!("{label}.tar.gz"));
-        fs::write(&p, &tgz).unwrap();
-        let src = ExternalSource {
-            os: TargetOs::Linux,
-            arch: TargetArch::X86_64,
-            abi: None,
-            url: Some(format!("file://{}", p.display())),
-            github: None,
-            sha256: sha256_hex(&tgz),
-            blake3: None,
-            format: ArchiveFormat::TarGz,
-            strip_components: 1,
-            members: vec![],
-            verify_bin: None,
-            allow_relative_symlinks: true,
-        };
-        let dst = tmp.path().join(format!("out-{label}"));
-        assert!(
-            fetch_and_extract_external(&src, &dst, true).is_err(),
-            "unsafe symlink case {label} must fail closed"
-        );
     }
 
     // 3. CopyDir with allow_relative_symlinks = false rejects staging symlink
@@ -6309,33 +6330,36 @@ fn allow_relative_symlinks_false_still_rejects_symlinks_and_unsafe_targets_fail_
                 allow_relative_symlinks: false,
             }],
         };
+        let err = execute_plan(
+            &plan,
+            &copy_src,
+            &roots,
+            &mut journal,
+            &InstallOptions {
+                scope: InstallScope::User,
+                target_os: TargetOs::Linux,
+                package_kind: "package".into(),
+                source_label: "test".into(),
+                manifest_sha256: "4".repeat(64),
+                force_overwrite: false,
+                sandboxed: true,
+                demands: ManifestDemands::default(),
+                features: FeatureFlags::default(),
+                allow_identical_existing: false,
+                shared_slot_dir: None,
+                shared_slot_owner: None,
+            },
+        )
+        .unwrap_err();
         assert!(
-            execute_plan(
-                &plan,
-                &copy_src,
-                &roots,
-                &mut journal,
-                &InstallOptions {
-                    scope: InstallScope::User,
-                    target_os: TargetOs::Linux,
-                    package_kind: "package".into(),
-                    source_label: "test".into(),
-                    manifest_sha256: "4".repeat(64),
-                    force_overwrite: false,
-                    sandboxed: true,
-                    demands: ManifestDemands::default(),
-                    features: FeatureFlags::default(),
-                    allow_identical_existing: false,
-                    shared_slot_dir: None,
-                    shared_slot_owner: None,
-                },
-            )
-            .is_err()
+            !matches!(err, vaelget_core::CoreError::Unsupported(_)),
+            "CopyDir symlink rejection must fail for a symlink-safety reason, not Unsupported"
         );
     }
 }
 
 #[cfg(unix)]
+#[cfg(feature = "archive-gzip")]
 #[test]
 fn allow_relative_symlinks_true_extracts_copies_verifies_trampolines_and_uninstalls() {
     use std::process::Command;
@@ -6943,6 +6967,7 @@ fn validate_and_resolve_symlink_target_rejects_non_utf8_filename() {
     );
 }
 
+#[cfg(feature = "archive-gzip")]
 #[test]
 fn extract_archive_allows_nested_dash_segment_but_rejects_top_level_flag() {
     fn attempt(

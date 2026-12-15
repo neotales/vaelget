@@ -5,7 +5,11 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use vaelget_core::{Outcome, PackageId, VerifyingKey, validate_safe_label};
+#[cfg(not(feature = "signing"))]
+use vaelget_core::CoreError;
+#[cfg(feature = "signing")]
+use vaelget_core::VerifyingKey;
+use vaelget_core::{Outcome, PackageId, validate_safe_label};
 
 use super::invalid;
 
@@ -69,6 +73,13 @@ impl Default for VaelgetConfig {
 }
 
 /// Package and feed signature trust policy.
+///
+/// When `signing` is disabled (`default-features = false`),
+/// `TrustPolicy::keys_for_package` and `TrustPolicy::keys_for_feed` are
+/// omitted, and any config with non-empty `trusted_keys` or
+/// `trusted_feed_keys` fails closed with `CoreError::Unsupported`
+/// (`code() == "UNSUPPORTED"`) during validation (see
+/// [`VaelgetConfig::validate`] and [`parse_vaelget_config`]).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrustPolicy {
@@ -114,6 +125,7 @@ pub struct TrustedFeedKeyEntry {
 
 impl TrustPolicy {
     /// Returns keys whose scopes match a valid package ID.
+    #[cfg(feature = "signing")]
     pub fn keys_for_package(&self, package_id: &str) -> Outcome<Vec<VerifyingKey>> {
         PackageId::new(package_id)?;
         let mut keys = Vec::new();
@@ -135,6 +147,7 @@ impl TrustPolicy {
     }
 
     /// Returns feed verification keys whose scopes match `feed_location` or optional `feed_name`.
+    #[cfg(feature = "signing")]
     pub fn keys_for_feed(
         &self,
         feed_location: &str,
@@ -158,6 +171,7 @@ impl TrustPolicy {
     }
 }
 
+#[cfg(feature = "signing")]
 fn matches_scope_pattern(pattern: &str, candidate: &str) -> bool {
     match pattern.strip_suffix('*') {
         Some(prefix) => candidate.starts_with(prefix),
@@ -167,7 +181,6 @@ fn matches_scope_pattern(pattern: &str, candidate: &str) -> bool {
 
 fn validate_trusted_key(entry: &TrustedKeyEntry) -> Outcome<()> {
     validate_safe_label(&entry.name, "trusted key name", 128)?;
-    VerifyingKey::parse(&entry.public_key)?;
     for pattern in &entry.packages {
         if let Some(prefix) = pattern.strip_suffix('*') {
             if !prefix.is_empty() {
@@ -177,12 +190,19 @@ fn validate_trusted_key(entry: &TrustedKeyEntry) -> Outcome<()> {
             PackageId::new(pattern)?;
         }
     }
-    Ok(())
+    #[cfg(feature = "signing")]
+    {
+        VerifyingKey::parse(&entry.public_key)?;
+        Ok(())
+    }
+    #[cfg(not(feature = "signing"))]
+    Err(CoreError::Unsupported(
+        "trusted key validation requires the `signing` feature on `vaelget-config`",
+    ))
 }
 
 fn validate_trusted_feed_key(entry: &TrustedFeedKeyEntry) -> Outcome<()> {
     validate_safe_label(&entry.name, "trusted feed key name", 128)?;
-    VerifyingKey::parse(&entry.public_key)?;
     for pattern in &entry.feeds {
         let trimmed = pattern.trim();
         if trimmed.is_empty()
@@ -192,7 +212,15 @@ fn validate_trusted_feed_key(entry: &TrustedFeedKeyEntry) -> Outcome<()> {
             return Err(invalid("invalid trusted feed scope pattern"));
         }
     }
-    Ok(())
+    #[cfg(feature = "signing")]
+    {
+        VerifyingKey::parse(&entry.public_key)?;
+        Ok(())
+    }
+    #[cfg(not(feature = "signing"))]
+    Err(CoreError::Unsupported(
+        "trusted key validation requires the `signing` feature on `vaelget-config`",
+    ))
 }
 
 /// Network security policies governing external software downloads.
@@ -291,6 +319,13 @@ impl Default for FeatureFlags {
 
 impl VaelgetConfig {
     /// Validates configuration version, category names, and script module entries.
+    ///
+    /// Fails closed when `signing` is disabled (`default-features = false`):
+    /// if `trust.trusted_keys` or `trust.trusted_feed_keys` is non-empty, this
+    /// returns `CoreError::Unsupported` (`code() == "UNSUPPORTED"`) rather
+    /// than silently ignoring trusted keys that cannot be validated without
+    /// the `signing` feature (which also omits `TrustPolicy::keys_for_package`
+    /// and `TrustPolicy::keys_for_feed`).
     pub fn validate(&self) -> Outcome<()> {
         for entry in &self.trust.trusted_keys {
             validate_trusted_key(entry)?;
@@ -391,6 +426,12 @@ fn is_valid_host_pattern(raw: &str) -> bool {
 }
 
 /// Parses and validates a [`VaelgetConfig`] from TOML text.
+///
+/// When `signing` is disabled (`default-features = false`), parsing a config
+/// with non-empty `trusted_keys` or `trusted_feed_keys` fails closed with
+/// `CoreError::Unsupported` (`code() == "UNSUPPORTED"`), via
+/// [`VaelgetConfig::validate`]; `TrustPolicy::keys_for_package` and
+/// `TrustPolicy::keys_for_feed` are omitted in that configuration.
 pub fn parse_vaelget_config(input: &str) -> Outcome<VaelgetConfig> {
     let cfg: VaelgetConfig = super::parse(input, super::Format::Toml)?;
     cfg.validate()?;
@@ -406,7 +447,7 @@ pub fn load_vaelget_config(path: &Path) -> Outcome<VaelgetConfig> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "signing"))]
 mod tests {
     use super::*;
     use vaelget_core::SigningKeyPair;

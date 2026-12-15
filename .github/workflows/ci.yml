@@ -71,7 +71,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked --release -p vget -p vpm
+          cargo build --locked --release -p vaelget -p vaelget-pm
 
       - name: Smoke-test release binaries (Unix)
         if: runner.os != 'Windows'
@@ -103,7 +103,7 @@ jobs:
           if command -v shellcheck >/dev/null 2>&1; then
             shellcheck install.sh
           fi
-          VAELGET_VERSION=0.1.0 bash install.sh --check
+          VAELGET_VERSION=0.0.0-alpha.0 bash install.sh --check
           bash install.sh --self-test
 
       - name: Check installers (Windows)
@@ -113,7 +113,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $scriptPath = (Resolve-Path 'install.ps1').Path
           $env:INSTALL_PS1_PATH = $scriptPath
-          $env:VAELGET_VERSION = '0.1.0'
+          $env:VAELGET_VERSION = '0.0.0-alpha.0'
           $parseCmd = '$errors = $null; $tokens = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($env:INSTALL_PS1_PATH, [ref]$tokens, [ref]$errors); if ($errors.Count -gt 0) { foreach ($e in $errors) { Write-Error ($e.Extent.StartLineNumber.ToString() + ":" + $e.Extent.StartColumnNumber.ToString() + " " + $e.Message) }; exit 1 }'
           foreach ($shell in @('powershell.exe', 'pwsh')) {
             Write-Host "Checking install.ps1 with $shell"

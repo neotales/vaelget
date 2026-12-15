@@ -4,6 +4,13 @@ Vaelget installs native `.vpkg` applications and applies desired package state a
 
 ## Quick start
 
+Install the two binaries from their separate crates:
+
+```sh
+cargo install vaelget      # installs the native package manager: vget
+cargo install vaelget-pm   # installs the OS/language package wrapper: vpm
+```
+
 Apply packages from a concise YAML profile:
 
 ```yaml
@@ -56,20 +63,20 @@ Versioned packages live in `installs/vpkg/<id>/<version>/`. Project state lives 
 
 ## Workspace crates
 
-| Crate | Purpose |
+| Package | Role and key features |
 | --- | --- |
-| [`vaelget-core`](crates/vaelget-core) | Package identities, target matching, checksums, and safe paths |
-| [`vaelget-config`](crates/vaelget-config) | Bundle and environment config validation |
-| [`vaelget-state`](crates/vaelget-state) | SQLite state for installs, registries, and desired-state runs |
-| [`vaelget-manifest`](crates/vaelget-manifest) | Package manifests, machine profiles, and install actions |
-| [`vaelget-script`](crates/vaelget-script) | Sandboxed config and lifecycle script runner |
-| [`vaelget-installer`](crates/vaelget-installer) | Package installation, rollback, and desired-state execution |
-| [`vaelget-env`](crates/vaelget-env) | Managed environment resolution and diff-only activation for embedders |
-| [`vaelget-vpkg`](crates/vaelget-vpkg) | Deterministic package archive tools |
-| [`vaelget-registry`](crates/vaelget-registry) | Package registry and signed flat-feed support (optional `network` feature) |
-| [`vaelget-ospm`](crates/vaelget-ospm) | Operating-system and language package manager providers |
-| [`vget`](crates/vget) | Native package and desired-state CLI |
-| [`vpm`](crates/vpm) | Universal OS package manager CLI |
+| [`vaelget-core`](crates/vaelget-core) | Shared library; default `signing` feature is optional. |
+| [`vaelget-config`](crates/vaelget-config) | Config/root-resolution library; default `signing` feature is optional. |
+| [`vaelget-manifest`](crates/vaelget-manifest) | Manifest, profile, and install-action library. |
+| [`vaelget-env`](crates/vaelget-env) | Lightweight environment embedder library. |
+| [`vaelget-state`](crates/vaelget-state) | SQLite state-journal library; bundled SQLite. |
+| [`vaelget-vpkg`](crates/vaelget-vpkg) | `.vpkg` builder, inspector, and extractor library. |
+| [`vaelget-registry`](crates/vaelget-registry) | Feed library; `default = []`, opt-in `network`. |
+| [`vaelget-script`](crates/vaelget-script) | Constrained QuickJS config and lifecycle-script library. |
+| [`vaelget-ospm`](crates/vaelget-ospm) | OS and language package-manager adapter library. |
+| [`vaelget-installer`](crates/vaelget-installer) | Transactional installer library; `vpkg`, `script`, `network`, and per-format `archive-*` features. |
+| [`vaelget`](crates/vget) | Binary package: `cargo install vaelget` installs `vget`, the native `.vpkg`/manifest/registry/desired-state CLI. |
+| [`vaelget-pm`](crates/vpm) | Binary package: `cargo install vaelget-pm` installs `vpm`, the universal OS/language package-manager wrapper. |
 
 ## Documentation
 
