@@ -6,11 +6,11 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use vaelget_core::checksum::normalize_hex_64;
 use vaelget_core::{
-    CoreError, InstallScope, Outcome, PackageId, SafeRoot, SourceRef, TargetArch, TargetOs,
-    TargetTriple, is_dangerous_file_extension, is_reserved_system_binary, validate_env_key,
-    validate_exec_ref, validate_extension, validate_filename, validate_mime_type,
-    validate_process_name, validate_registry_subkey, validate_relative_path, validate_safe_label,
-    validate_service_name,
+    CoreError, EnvPathRoot, EnvVarOp, InstallScope, Outcome, PackageId, SafeRoot, SourceRef,
+    TargetArch, TargetOs, TargetTriple, is_dangerous_file_extension, is_reserved_system_binary,
+    is_safe_env_root, validate_env_key, validate_env_root_var_name, validate_exec_ref,
+    validate_extension, validate_filename, validate_mime_type, validate_process_name,
+    validate_registry_subkey, validate_relative_path, validate_safe_label, validate_service_name,
 };
 
 use crate::schema::{ArchiveFormat, ManifestDemands};
@@ -469,8 +469,18 @@ pub enum InstallAction {
     SetEnv {
         /// Validated environment variable name (`validate_env_key`).
         key: String,
-        /// Safe single-line environment variable value.
-        value: String,
+        /// Safe single-line environment variable value (mutually exclusive with `root`/`rel_path`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+        /// Base path root (`app`, `bin`, `data`, `config`, `cache`, `system`, or `${ENV_VAR}`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root: Option<EnvPathRoot>,
+        /// Optional relative path under `root`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rel_path: Option<String>,
+        /// How this variable is applied to the shell environment (defaults to `set`).
+        #[serde(default, skip_serializing_if = "is_default_env_op")]
+        op: EnvVarOp,
     },
     /// Prepend `SafeRoot::Bin`, `SafeRoot::App/<rel>`, or `SafeRoot::Data/<rel>` to PATH via `SafeRoot::Env` (`demands.env = true`).
     AddToPath {
@@ -729,12 +739,57 @@ pub fn validate_action(action: &InstallAction) -> Outcome<()> {
                 validate_filename(name)?;
             }
         }
-        InstallAction::SetEnv { key, value } => {
+        InstallAction::SetEnv {
+            key,
+            value,
+            root,
+            rel_path,
+            op,
+        } => {
             validate_env_key(key)?;
-            if value.len() > 1024 || value.chars().any(|c| c == '\0' || c.is_control()) {
-                return Err(CoreError::Manifest(format!(
-                    "invalid environment value for {key}"
-                )));
+            match (value, root, rel_path) {
+                (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+                    return Err(CoreError::Manifest(format!(
+                        "env entry for {key} cannot combine `value` with `root` or `path`"
+                    )));
+                }
+                (None, None, None) => {
+                    return Err(CoreError::Manifest(format!(
+                        "env entry for {key} must specify either `value` or `root`/`path`"
+                    )));
+                }
+                (Some(v), None, None) => {
+                    if v.len() > 1024 || v.chars().any(|c| c == '\0' || c.is_control()) {
+                        return Err(CoreError::Manifest(format!(
+                            "invalid environment value for {key}"
+                        )));
+                    }
+                    if matches!(op, EnvVarOp::PrependPath | EnvVarOp::AppendPath)
+                        && v.trim().is_empty()
+                    {
+                        return Err(CoreError::Manifest(format!(
+                            "env entry for {key} with {op:?} must not have an empty value"
+                        )));
+                    }
+                }
+                (None, root_opt, rel_opt) => {
+                    match root_opt {
+                        Some(EnvPathRoot::Safe(sr)) => {
+                            if !is_safe_env_root(*sr) {
+                                return Err(CoreError::Manifest(format!(
+                                    "env entry for {key} only supports app, bin, data, config, or cache roots (not {sr})"
+                                )));
+                            }
+                        }
+                        Some(EnvPathRoot::EnvVar(var_name)) => {
+                            validate_env_root_var_name(var_name)?;
+                        }
+                        Some(EnvPathRoot::SystemRoot) | None => {}
+                    }
+                    if let Some(rel) = rel_opt {
+                        validate_relative_path(rel)?;
+                    }
+                }
             }
         }
         InstallAction::AddToPath { root, rel_path } => {
@@ -977,6 +1032,10 @@ pub fn validate_action_with_demands(
     }
 
     Ok(())
+}
+
+fn is_default_env_op(op: &EnvVarOp) -> bool {
+    matches!(op, EnvVarOp::Set)
 }
 
 fn ensure_file_root_writable(root: SafeRoot, op: &str) -> Outcome<()> {

@@ -478,7 +478,55 @@ fn resolves_versioned_side_by_side_and_extended_roots() {
         sbs_v1.get(SafeRoot::Data),
         Path::new("/tmp/sbs/vael/installs/vpkg/ripgrep/14.1.0/data")
     );
-    assert_eq!(sbs_v1.get(SafeRoot::Env), Path::new("/tmp/sbs/user/env.d"));
+    assert_eq!(
+        sbs_v1.get(SafeRoot::Env),
+        Path::new("/tmp/sbs/vael/installs/vpkg/ripgrep/14.1.0/env")
+    );
+    assert_eq!(
+        sbs_v1.install_dir(),
+        Path::new("/tmp/sbs/vael/installs/vpkg/ripgrep/14.1.0")
+    );
+    assert_eq!(
+        linux_machine.install_dir(),
+        linux_machine.get(SafeRoot::App)
+    );
+
+    let sbs_global = PlatformRoots::resolve_versioned(
+        InstallScope::Global,
+        TargetOs::Linux,
+        &bases,
+        &pkg,
+        "14.1.0",
+        Some(Path::new("/tmp/sbs")),
+    )
+    .unwrap();
+    assert_eq!(
+        sbs_global.install_dir(),
+        Path::new("/tmp/sbs/global/installs/ripgrep/14.1.0")
+    );
+    assert_eq!(
+        sbs_global.get(SafeRoot::Env),
+        Path::new("/tmp/sbs/global/installs/ripgrep/14.1.0/env")
+    );
+
+    let sbs_project = PlatformRoots::resolve_versioned_with_project(
+        InstallScope::Project,
+        TargetOs::Linux,
+        &bases,
+        &pkg,
+        "14.1.0",
+        Some(Path::new("/tmp/sbs")),
+        Some(Path::new("/tmp/proj")),
+    )
+    .unwrap();
+    assert_eq!(
+        sbs_project.install_dir(),
+        Path::new("/tmp/sbs/vael/installs/vpkg/ripgrep/14.1.0")
+    );
+    assert_eq!(
+        sbs_project.get(SafeRoot::Env),
+        Path::new("/tmp/sbs/vael/installs/vpkg/ripgrep/14.1.0/env")
+    );
 
     let win_ver = PlatformRoots::version_dir(
         InstallScope::Global,

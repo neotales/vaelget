@@ -4090,3 +4090,411 @@ fn dsc_resume_command_preserves_feed_pubkey_and_tampered_feed_fails() {
     );
     assert_eq!(resumed["status"], "converged");
 }
+
+#[test]
+fn cli_env_json_and_shells_render_runtime_env_ops_and_exec_receives_env() {
+    let tmp = tempdir().unwrap();
+    let project = tmp.path().join("project");
+    let sandbox = tmp.path().join("sandbox");
+    fs::create_dir_all(&project).unwrap();
+
+    let pkg_dir = tmp.path().join("env-runtime-pkg");
+    fs::create_dir_all(pkg_dir.join("bin")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let tool = pkg_dir.join("bin").join("print-env");
+        fs::write(
+            &tool,
+            "#!/bin/sh\nprintf 'JAVA_HOME=%s\\nSYS_OPT=%s\\nSDK_DIR=%s\\nPRE_PATH=%s\\nAPP_PATH=%s\\n' \"$JAVA_HOME\" \"$SYS_OPT\" \"$SDK_DIR\" \"$PRE_PATH\" \"$APP_PATH\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let tool = pkg_dir.join("bin").join("print-env.cmd");
+        fs::write(
+            &tool,
+            "@echo off\r\necho JAVA_HOME=%JAVA_HOME%\r\necho SYS_OPT=%SYS_OPT%\r\necho SDK_DIR=%SDK_DIR%\r\necho PRE_PATH=%PRE_PATH%\r\necho APP_PATH=%APP_PATH%\r\n",
+        )
+        .unwrap();
+    }
+
+    let bin_src = if cfg!(windows) {
+        "bin/print-env.cmd"
+    } else {
+        "bin/print-env"
+    };
+    let bin_name = if cfg!(windows) {
+        "print-env.cmd"
+    } else {
+        "print-env"
+    };
+    fs::write(
+        pkg_dir.join("vpkg.toml"),
+        format!(
+            r#"schema_version = 1
+[package]
+id = "env-runtime"
+name = "Env Runtime"
+version = "1.0.0"
+kind = "package"
+
+[demands]
+env = true
+
+[install]
+bins = [{{ src = "{bin_src}", name = "{bin_name}" }}]
+
+[[install.env]]
+key = "JAVA_HOME"
+root = "app"
+
+[[install.env]]
+key = "SYS_OPT"
+path = "opt/tool"
+
+[[install.env]]
+key = "SDK_DIR"
+root = "${{MY_SDK_ROOT}}"
+path = "sub"
+op = "default"
+
+[[install.env]]
+key = "PRE_PATH"
+value = "first"
+op = "prepend_path"
+
+[[install.env]]
+key = "APP_PATH"
+value = "last"
+op = "append_path"
+"#
+        ),
+    )
+    .unwrap();
+
+    let archive = tmp.path().join("env-runtime.vpkg");
+    let pack = Command::new(vget_bin())
+        .arg("pack")
+        .arg(&pkg_dir)
+        .arg("-o")
+        .arg(&archive)
+        .output()
+        .unwrap();
+    assert!(
+        pack.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pack.stderr)
+    );
+
+    scope_run(&project, &sandbox, &["install", archive.to_str().unwrap()]);
+
+    let sdk_base = if cfg!(windows) {
+        r"C:\SdkBase"
+    } else {
+        "/sdk/base"
+    };
+
+    // 1. env --json with MY_SDK_ROOT set emits env and env_ops with op + source_package.
+    let json_out = Command::new(vget_bin())
+        .arg("--project")
+        .arg(&project)
+        .arg("--root")
+        .arg(&sandbox)
+        .args(["env", "--json"])
+        .env("MY_SDK_ROOT", sdk_base)
+        .output()
+        .unwrap();
+    assert!(
+        json_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    let expected_app = sandbox
+        .join("vael")
+        .join("installs")
+        .join("vpkg")
+        .join("env-runtime")
+        .join("1.0.0")
+        .join("app")
+        .to_string_lossy()
+        .replace('\\', "/");
+    assert_eq!(
+        parsed["env"]["JAVA_HOME"]
+            .as_str()
+            .unwrap()
+            .replace('\\', "/"),
+        expected_app
+    );
+    assert_eq!(parsed["env"]["PRE_PATH"], "first");
+    assert_eq!(parsed["env"]["APP_PATH"], "last");
+    assert!(parsed["env"]["SDK_DIR"].as_str().is_some());
+
+    let ops = parsed["env_ops"].as_array().unwrap();
+    assert_eq!(ops.len(), 5, "{ops:?}");
+    assert_eq!(ops[0]["key"], "JAVA_HOME");
+    assert_eq!(ops[0]["op"], "set");
+    assert_eq!(ops[0]["source_package"], "env-runtime");
+    assert_eq!(ops[2]["key"], "SDK_DIR");
+    assert_eq!(ops[2]["op"], "default");
+    assert_eq!(ops[3]["key"], "PRE_PATH");
+    assert_eq!(ops[3]["op"], "prepend_path");
+    assert_eq!(ops[4]["key"], "APP_PATH");
+    assert_eq!(ops[4]["op"], "append_path");
+
+    // 2. When MY_SDK_ROOT is unset, SDK_DIR is cleanly omitted.
+    let unset_out = Command::new(vget_bin())
+        .arg("--project")
+        .arg(&project)
+        .arg("--root")
+        .arg(&sandbox)
+        .args(["env", "--json"])
+        .env_remove("MY_SDK_ROOT")
+        .output()
+        .unwrap();
+    assert!(unset_out.status.success());
+    let unset_json: serde_json::Value = serde_json::from_slice(&unset_out.stdout).unwrap();
+    assert!(unset_json["env"].get("SDK_DIR").is_none());
+
+    // 3. All 5 shells render set, default, prepend_path, and append_path cleanly.
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    for shell in ["bash", "zsh", "fish", "powershell", "nushell"] {
+        let shell_out = Command::new(vget_bin())
+            .arg("--project")
+            .arg(&project)
+            .arg("--root")
+            .arg(&sandbox)
+            .args(["env", "--shell", shell])
+            .env("MY_SDK_ROOT", sdk_base)
+            .output()
+            .unwrap();
+        assert!(
+            shell_out.status.success(),
+            "{shell}: {}",
+            String::from_utf8_lossy(&shell_out.stderr)
+        );
+        let text = String::from_utf8(shell_out.stdout).unwrap();
+        assert!(text.contains("JAVA_HOME"), "{shell}: {text}");
+        assert!(text.contains("SYS_OPT"), "{shell}: {text}");
+        assert!(text.contains("SDK_DIR"), "{shell}: {text}");
+        assert!(text.contains("PRE_PATH"), "{shell}: {text}");
+        assert!(text.contains("APP_PATH"), "{shell}: {text}");
+        match shell {
+            "bash" | "zsh" => {
+                assert!(text.contains("export JAVA_HOME="), "{text}");
+                assert!(text.contains("if [ -z \"${SDK_DIR:-}\" ]"), "{text}");
+                assert!(
+                    text.contains(&format!(
+                        "export PRE_PATH='first'\"${{PRE_PATH:+{sep}${{PRE_PATH}}}}\""
+                    )),
+                    "{text}"
+                );
+                assert!(
+                    text.contains(&format!(
+                        "export APP_PATH=\"${{APP_PATH:+${{APP_PATH}}{sep}}}\"'last'"
+                    )),
+                    "{text}"
+                );
+            }
+            "fish" => {
+                assert!(text.contains("set -gx JAVA_HOME "), "{text}");
+                assert!(text.contains("if not set -q SDK_DIR;"), "{text}");
+                assert!(
+                    text.contains(&format!(
+                        "if set -q PRE_PATH; and test -n \"$PRE_PATH\"; set -gx PRE_PATH 'first''{sep}'\"$PRE_PATH\"; else; set -gx PRE_PATH 'first'; end"
+                    )),
+                    "{text}"
+                );
+                assert!(
+                    text.contains(&format!(
+                        "if set -q APP_PATH; and test -n \"$APP_PATH\"; set -gx APP_PATH \"$APP_PATH\"'{sep}''last'; else; set -gx APP_PATH 'last'; end"
+                    )),
+                    "{text}"
+                );
+            }
+            "powershell" => {
+                assert!(text.contains("$env:JAVA_HOME = "), "{text}");
+                assert!(
+                    text.contains("[string]::IsNullOrEmpty($env:SDK_DIR)"),
+                    "{text}"
+                );
+                assert!(
+                    text.contains("[string]::IsNullOrEmpty($env:PRE_PATH)"),
+                    "{text}"
+                );
+                assert!(
+                    text.contains("[string]::IsNullOrEmpty($env:APP_PATH)"),
+                    "{text}"
+                );
+            }
+            "nushell" => {
+                assert!(text.contains("$env.JAVA_HOME = "), "{text}");
+                assert!(
+                    text.contains("$env.SDK_DIR? | default '' | is-empty"),
+                    "{text}"
+                );
+                assert!(
+                    text.contains("$env.PRE_PATH? | default '' | is-empty"),
+                    "{text}"
+                );
+                assert!(
+                    text.contains("$env.APP_PATH? | default '' | is-empty"),
+                    "{text}"
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // 3b. Cross-OS Fish output for Windows quotes ';' so Fish never splits the command.
+    let win_fish_out = Command::new(vget_bin())
+        .arg("--project")
+        .arg(&project)
+        .arg("--root")
+        .arg(&sandbox)
+        .args(["--os", "windows", "env", "--shell", "fish"])
+        .env("MY_SDK_ROOT", sdk_base)
+        .output()
+        .unwrap();
+    assert!(win_fish_out.status.success());
+    let win_fish = String::from_utf8(win_fish_out.stdout).unwrap();
+    assert!(
+        win_fish.contains("set -gx PRE_PATH 'first'';'\"$PRE_PATH\""),
+        "{win_fish}"
+    );
+    assert!(
+        win_fish.contains("set -gx APP_PATH \"$APP_PATH\"';''last'"),
+        "{win_fish}"
+    );
+
+    // 3c. PowerShell PATH prepend guards against empty/unset $env:PATH.
+    let win_ps_out = Command::new(vget_bin())
+        .arg("--project")
+        .arg(&project)
+        .arg("--root")
+        .arg(&sandbox)
+        .args(["--os", "windows", "env", "--shell", "powershell"])
+        .env("MY_SDK_ROOT", sdk_base)
+        .output()
+        .unwrap();
+    assert!(win_ps_out.status.success());
+    let win_ps = String::from_utf8(win_ps_out.stdout).unwrap();
+    assert!(
+        win_ps.contains("$env:PATH = if ([string]::IsNullOrEmpty($env:PATH))"),
+        "{win_ps}"
+    );
+
+    // 3d. Execute real sh/bash on rendered `vget env --shell bash` output for both populated and unset vars.
+    #[cfg(unix)]
+    {
+        let bash_out = Command::new(vget_bin())
+            .arg("--project")
+            .arg(&project)
+            .arg("--root")
+            .arg(&sandbox)
+            .args(["env", "--shell", "bash"])
+            .env("MY_SDK_ROOT", sdk_base)
+            .output()
+            .unwrap();
+        assert!(bash_out.status.success());
+        let rendered = String::from_utf8(bash_out.stdout).unwrap();
+        let script =
+            format!("{rendered}\nprintf '%s|%s\\n' \"${{PRE_PATH:-}}\" \"${{APP_PATH:-}}\"");
+        for shell_bin in ["sh", "bash"] {
+            let pop = Command::new(shell_bin)
+                .args(["-c", &script])
+                .env("PRE_PATH", "existing pre")
+                .env("APP_PATH", "existing app")
+                .output()
+                .unwrap();
+            assert!(
+                pop.status.success(),
+                "{shell_bin}: {}",
+                String::from_utf8_lossy(&pop.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&pop.stdout).trim(),
+                "first:existing pre|existing app:last"
+            );
+
+            let unset = Command::new(shell_bin)
+                .args(["-c", &script])
+                .env_remove("PRE_PATH")
+                .env_remove("APP_PATH")
+                .output()
+                .unwrap();
+            assert!(
+                unset.status.success(),
+                "{shell_bin}: {}",
+                String::from_utf8_lossy(&unset.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&unset.stdout).trim(), "first|last");
+        }
+    }
+
+    // 3e. PowerShell quotes Unicode curly single quotes (U+2018-U+201B) in `vget env --shell powershell`.
+    let curly_dir = sandbox
+        .join("vael")
+        .join("installs")
+        .join("vpkg")
+        .join("env-runtime")
+        .join("1.0.0")
+        .join("env");
+    fs::write(
+        curly_dir.join("vaelget-curly.json"),
+        r#"[{"key":"CURLY_PS","value":"it’s; evil"}]"#,
+    )
+    .unwrap();
+    let curly_ps_out = Command::new(vget_bin())
+        .arg("--project")
+        .arg(&project)
+        .arg("--root")
+        .arg(&sandbox)
+        .args(["env", "--shell", "powershell"])
+        .output()
+        .unwrap();
+    assert!(curly_ps_out.status.success());
+    let curly_ps = String::from_utf8(curly_ps_out.stdout).unwrap();
+    assert!(
+        curly_ps.contains("$env:CURLY_PS = 'it\u{2019}\u{2019}s; evil'"),
+        "{curly_ps}"
+    );
+    fs::remove_file(curly_dir.join("vaelget-curly.json")).unwrap();
+
+    // 4. `vget exec` injects managed env vars (including PrependPath / AppendPath / Default).
+    let exec_out = Command::new(vget_bin())
+        .arg("--project")
+        .arg(&project)
+        .arg("--root")
+        .arg(&sandbox)
+        .args(["exec", "--", "print-env"])
+        .env("MY_SDK_ROOT", sdk_base)
+        .env("PRE_PATH", "existing_pre")
+        .env("APP_PATH", "existing_app")
+        .env_remove("SDK_DIR")
+        .output()
+        .unwrap();
+    assert!(
+        exec_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exec_out.stderr)
+    );
+    let stdout = String::from_utf8(exec_out.stdout).unwrap();
+    let norm = stdout.replace('\\', "/");
+    assert!(
+        norm.contains(&format!("JAVA_HOME={expected_app}")),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("PRE_PATH=first{sep}existing_pre")),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("APP_PATH=existing_app{sep}last")),
+        "{stdout}"
+    );
+    assert!(stdout.contains("SDK_DIR="), "{stdout}");
+}

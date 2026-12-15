@@ -583,6 +583,88 @@ pub fn read_regular_file_confined_from_anchor(
     read_regular_file_confined(dir, filename, max_bytes)
 }
 
+/// Removes a regular file `filename` directly inside `dir` (confined at or beneath
+/// `anchor`) without traversing symlinks or Windows reparse points, returning `Ok(())`
+/// if `dir` or the file does not exist.
+pub(crate) fn remove_regular_file_confined_from_anchor(
+    anchor: &Path,
+    dir: &Path,
+    filename: &str,
+) -> Outcome<()> {
+    check_confined_dir(anchor, dir)?;
+    verify_no_symlinks_from_anchor(anchor, dir)?;
+    #[cfg(any(unix, windows))]
+    validate_single_filename(filename)?;
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, Mode, OFlags, openat, unlinkat};
+
+        let dir_path = normalize_unix_system_root(dir);
+        let Some(dir_fd) = open_directory_nofollow(&dir_path, false)? else {
+            return Ok(());
+        };
+        let file = match openat(
+            &dir_fd,
+            filename,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => File::from(fd),
+            Err(rustix::io::Errno::NOENT) => return Ok(()),
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                return Err(CoreError::Installer(format!(
+                    "refusing symlink env file removal at {}",
+                    dir.join(filename).display()
+                )));
+            }
+            Err(error) => return Err(std::io::Error::from(error).into()),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(CoreError::Installer(format!(
+                "refusing non-regular file removal at {}",
+                dir.join(filename).display()
+            )));
+        }
+        drop(file);
+        match unlinkat(&dir_fd, filename, AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(error) => Err(std::io::Error::from(error).into()),
+        }
+    }
+    #[cfg(windows)]
+    {
+        let dir_win = windows_confined_dir(dir)?;
+        let Some(_pinned) = pin_directory_chain_from_root_windows(&dir_win)? else {
+            return Ok(());
+        };
+        let path = dir_win.join(filename);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if is_symlink_or_reparse(&meta) => Err(CoreError::Installer(format!(
+                "refusing symlink env file removal at {}",
+                path.display()
+            ))),
+            Ok(meta) if !meta.is_file() => Err(CoreError::Installer(format!(
+                "refusing non-regular file removal at {}",
+                path.display()
+            ))),
+            Ok(_) => {
+                ensure_removable_permissions(&path)?;
+                fs::remove_file(&path)?;
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(CoreError::Io(e)),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (dir, filename);
+        Err(CoreError::Installer(
+            "confined no-follow file removals are unsupported on this platform".into(),
+        ))
+    }
+}
+
 /// Reads at most `max_bytes` from the regular file `filename` directly inside
 /// `dir`, without following symlinks, or returns `None` if `dir` or the file
 /// does not exist.
@@ -892,7 +974,7 @@ pub fn ensure_removable_permissions(path: &Path) -> Outcome<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(CoreError::Io(e)),
     };
-    if meta.file_type().is_symlink() {
+    if is_symlink_or_reparse(&meta) {
         return Err(CoreError::Installer(format!(
             "refusing permission change on symlink {}",
             path.display()

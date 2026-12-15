@@ -361,6 +361,7 @@ impl PlatformEnvBases {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PlatformRoots {
     roots: BTreeMap<SafeRoot, PathBuf>,
+    install_dir: Option<PathBuf>,
 }
 
 impl PlatformRoots {
@@ -420,7 +421,10 @@ impl PlatformRoots {
             ] {
                 roots.insert(key, path);
             }
-            return Ok(Self { roots });
+            return Ok(Self {
+                roots,
+                install_dir: None,
+            });
         }
         if let Some(root) = sandbox_root {
             if root.as_os_str().is_empty() || root.to_string_lossy().chars().any(char::is_control) {
@@ -443,7 +447,10 @@ impl PlatformRoots {
             roots.insert(SafeRoot::Tmp, scope_dir.join("tmp"));
             roots.insert(SafeRoot::Services, scope_dir.join("services"));
             roots.insert(SafeRoot::Registry, scope_dir.join("registry"));
-            return Ok(Self { roots });
+            return Ok(Self {
+                roots,
+                install_dir: None,
+            });
         }
 
         match (os, scope) {
@@ -647,12 +654,23 @@ impl PlatformRoots {
             }
         }
 
-        Ok(Self { roots })
+        Ok(Self {
+            roots,
+            install_dir: None,
+        })
     }
 
     /// Returns the resolved directory for `root`.
     pub fn get(&self, root: SafeRoot) -> &Path {
         &self.roots[&root]
+    }
+
+    /// Returns the versioned installation root (`<installs>/<id>/<version>`) when resolved
+    /// for a versioned install, or falls back to `SafeRoot::App` for unversioned roots.
+    pub fn install_dir(&self) -> &Path {
+        self.install_dir
+            .as_deref()
+            .unwrap_or_else(|| self.get(SafeRoot::App))
     }
 
     /// Returns a cloned [`PlatformRoots`] with a specific `root` overridden (e.g., ephemeral `SafeRoot::Tmp`).
@@ -844,6 +862,7 @@ impl PlatformRoots {
             (SafeRoot::Data, "data"),
             (SafeRoot::Config, "config"),
             (SafeRoot::Cache, "cache"),
+            (SafeRoot::Env, "env"),
         ] {
             roots.roots.insert(root, dir.join(child));
         }
@@ -853,11 +872,11 @@ impl PlatformRoots {
                 (SafeRoot::Icons, "icons"),
                 (SafeRoot::Completions, "completions"),
                 (SafeRoot::Man, "man"),
-                (SafeRoot::Env, "env"),
             ] {
                 roots.roots.insert(root, dir.join(child));
             }
         }
+        roots.install_dir = Some(dir);
         Ok(roots)
     }
 

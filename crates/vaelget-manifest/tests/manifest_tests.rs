@@ -783,7 +783,10 @@ fn project_scope_rejects_host_mutations_and_allows_local_actions() {
         },
         InstallAction::SetEnv {
             key: "APP_MODE".into(),
-            value: "test".into(),
+            value: Some("test".into()),
+            root: None,
+            rel_path: None,
+            op: vaelget_manifest::EnvVarOp::Set,
         },
         InstallAction::AddToPath {
             root: SafeRoot::Bin,
@@ -1291,4 +1294,190 @@ fn script_paths_accept_vts_ts_mts_vjs_js_and_mjs() {
             Some(format!("scripts/install.{install_ext}").as_str())
         );
     }
+}
+
+#[test]
+fn env_var_spec_supports_value_and_root_path_ops_across_formats_and_rejects_invalid() {
+    use vaelget_manifest::{
+        EnvPathRoot, EnvVarOp, InstallAction, ManifestFormat, VaelManifest,
+        compile_declarative_actions_for_target,
+    };
+
+    // 1. Legacy value-only TOML/YAML/JSON deserialization.
+    let legacy_toml = r#"
+[package]
+id = "env-legacy"
+version = "1.0.0"
+[demands]
+env = true
+[[install.env]]
+key = "APP_HOME"
+value = "{{install_dir}}"
+"#;
+    let legacy_yaml = r#"
+package:
+  id: env-legacy
+  version: "1.0.0"
+demands:
+  env: true
+install:
+  env:
+    - key: APP_HOME
+      value: "{{install_dir}}"
+"#;
+    let legacy_json = r#"{
+  "package": { "id": "env-legacy", "version": "1.0.0" },
+  "demands": { "env": true },
+  "install": {
+    "env": [{ "key": "APP_HOME", "value": "{{install_dir}}" }]
+  }
+}"#;
+    for (raw, fmt) in [
+        (legacy_toml, ManifestFormat::Toml),
+        (legacy_yaml, ManifestFormat::Yaml),
+        (legacy_json, ManifestFormat::Json),
+    ] {
+        let m = VaelManifest::parse(raw, fmt).unwrap();
+        assert_eq!(m.install.env.len(), 1);
+        assert_eq!(m.install.env[0].value.as_deref(), Some("{{install_dir}}"));
+        assert_eq!(m.install.env[0].root, None);
+        assert_eq!(m.install.env[0].path, None);
+        assert_eq!(m.install.env[0].op, EnvVarOp::Set);
+    }
+
+    // 2. Path-based roots and operators compile to expected SetEnv IR.
+    let rich_toml = r#"
+[package]
+id = "env-rich"
+version = "1.0.0"
+[demands]
+env = true
+[[install.env]]
+key = "APP_DIR"
+root = "app"
+[[install.env]]
+key = "PKG_CONFIG_PATH"
+root = "app"
+path = "lib/pkgconfig"
+op = "prepend_path"
+[[install.env]]
+key = "CUDA_HOME"
+path = "opt/cuda"
+[[install.env]]
+key = "JAVA_HOME"
+root = "${Program Files}"
+path = "Java/jdk-21"
+op = "default"
+[[install.env]]
+key = "ROOT_DATA"
+root = "/"
+op = "append_path"
+"#;
+    let rich = VaelManifest::parse(rich_toml, ManifestFormat::Toml).unwrap();
+    let linux = TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap();
+    let actions =
+        compile_declarative_actions_for_target(&rich.install, &linux, &BTreeMap::new()).unwrap();
+    assert_eq!(
+        actions,
+        vec![
+            InstallAction::SetEnv {
+                key: "APP_DIR".into(),
+                value: None,
+                root: Some(EnvPathRoot::Safe(SafeRoot::App)),
+                rel_path: None,
+                op: EnvVarOp::Set,
+            },
+            InstallAction::SetEnv {
+                key: "PKG_CONFIG_PATH".into(),
+                value: None,
+                root: Some(EnvPathRoot::Safe(SafeRoot::App)),
+                rel_path: Some("lib/pkgconfig".into()),
+                op: EnvVarOp::PrependPath,
+            },
+            InstallAction::SetEnv {
+                key: "CUDA_HOME".into(),
+                value: None,
+                root: Some(EnvPathRoot::SystemRoot),
+                rel_path: Some("opt/cuda".into()),
+                op: EnvVarOp::Set,
+            },
+            InstallAction::SetEnv {
+                key: "JAVA_HOME".into(),
+                value: None,
+                root: Some(EnvPathRoot::EnvVar("Program Files".into())),
+                rel_path: Some("Java/jdk-21".into()),
+                op: EnvVarOp::Default,
+            },
+            InstallAction::SetEnv {
+                key: "ROOT_DATA".into(),
+                value: None,
+                root: Some(EnvPathRoot::SystemRoot),
+                rel_path: None,
+                op: EnvVarOp::AppendPath,
+            },
+        ]
+    );
+
+    // 3. Invalid declarations are rejected.
+    let invalid_cases = [
+        // Both value and root
+        r#"key = "FOO"
+value = "bar"
+root = "app""#,
+        // Both value and path
+        r#"key = "FOO"
+value = "bar"
+path = "sub""#,
+        // Neither value nor root/path
+        r#"key = "FOO""#,
+        // Path traversal
+        r#"key = "FOO"
+path = "../escape""#,
+        // Disallowed SafeRoot
+        r#"key = "FOO"
+root = "env""#,
+        // Invalid env var root name
+        r#"key = "FOO"
+root = "${bad/name}""#,
+        // Blocked keys
+        r#"key = "PROMPT_COMMAND"
+value = "evil""#,
+        r#"key = "NODE_OPTIONS"
+value = "--require evil""#,
+        r#"key = "LD_PRELOAD"
+value = "/tmp/evil.so""#,
+        // Empty/whitespace value with path-list operators
+        r#"key = "FOO"
+value = ""
+op = "prepend_path""#,
+        r#"key = "FOO"
+value = "   "
+op = "append_path""#,
+    ];
+    for entry in invalid_cases {
+        let toml = format!(
+            "[package]\nid = \"env-invalid\"\nversion = \"1.0.0\"\n[demands]\nenv = true\n[[install.env]]\n{entry}\n"
+        );
+        assert!(
+            VaelManifest::parse(&toml, ManifestFormat::Toml).is_err(),
+            "expected failure for env entry:\n{entry}"
+        );
+    }
+
+    // Empty value remains allowed for set/default.
+    let empty_set_toml = r#"
+[package]
+id = "env-empty-set"
+version = "1.0.0"
+[demands]
+env = true
+[[install.env]]
+key = "EMPTY_SET"
+value = ""
+[[install.env]]
+key = "EMPTY_DEFAULT"
+value = ""
+op = "default"
+"#;
+    assert!(VaelManifest::parse(empty_set_toml, ManifestFormat::Toml).is_ok());
 }

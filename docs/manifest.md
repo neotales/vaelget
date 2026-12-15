@@ -108,6 +108,40 @@ reboot_reason = "System component update"
 
 Trust and network policy in `config.toml` support `[trust]` (`require_signatures`, `require_signed_feeds`, `trusted_keys`, `trusted_feed_keys`) and `[network]` (`allowed_external_hosts`). See [desired-state.md](desired-state.md) for machine convergence and reboot checkpoints.
 
+## Managed environment variables (`[[install.env]]`)
+
+Packages declare managed environment variables under `[[install.env]]`, gated by `[demands] env = true`. Side-by-side installs across `project`, `user`, and `global` scopes isolate `SafeRoot::Env` inside `installs/vpkg/<id>/<version>/env/`. In `user` and `global` scopes, `vget use` switches the projected environment files alongside shims.
+
+- **`key`.** Validated by `validate_env_key`. It rejects linker and runtime injection keys: `LD_*`, `DYLD_*`, `PATH`, `IFS`, `BASH_ENV`, `ENV`, `COMSPEC`, `PATHEXT`, `PROMPT_COMMAND`, `ZDOTDIR`, `SHELLOPTS`, `PS4`, `NODE_OPTIONS`, `PYTHONSTARTUP`, `PERL5OPT`, `RUBYOPT`, `GIT_SSH_COMMAND`, and `GIT_EXEC_PATH`.
+- **Literal or template `value`.** Cannot be combined with `root` or `path`. Supports compile-time placeholders (`{{package_id}}`, `{{version}}`, `{{os}}`, `{{arch}}`, `{{scope}}`), install-time placeholders (`{{install_dir}}`, `{{bin_dir}}`, `{{app_dir}}`, `{{data_dir}}`, `{{config_dir}}`, `{{cache_dir}}`), and activation-time `{{project_dir}}`. `{{project_dir}}` expands only in `project` scope and is skipped outside it so shared version slots stay project-agnostic.
+- **Path-based `root` and optional `path` (`EnvPathRoot`).** Cannot be combined with `value`. Accepts package roots (`app`, `bin`, `data`, `config`, `cache`), the OS primary root (`system` or `/`), or a host environment variable (`${ENV_VAR}`). When `path` is supplied without `root`, `root` defaults to the OS primary root, which resolves to `/` on Unix and `%SystemDrive%\` with `C:\` fallback on Windows. Host variable roots such as `${ProgramFiles}`, `${Program Files}`, or `${HOME}` resolve at activation time and are skipped when unset or whitespace-only.
+- **`op` (`EnvVarOp`).** Controls how the value applies: `set` overwrites unconditionally and is the default, `default` sets only if unset or empty, and `prepend_path` and `append_path` join entries with `:` on Unix or `;` on Windows. Path-list operators reject empty or whitespace-only values.
+
+```toml
+[demands]
+env = true
+
+[[install.env]]
+key = "JAVA_HOME"
+root = "app"
+
+[[install.env]]
+key = "PKG_CONFIG_PATH"
+root = "app"
+path = "lib/pkgconfig"
+op = "prepend_path"
+
+[[install.env]]
+key = "SSL_CERT_FILE"
+path = "etc/ssl/certs/ca-certificates.crt"
+
+[[install.env]]
+key = "SDK_BIN"
+root = "${Program Files}"
+path = "Vendor/SDK/bin"
+op = "append_path"
+```
+
 ## Safe root categories
 
 Files and OS integrations target managed [`SafeRoot`](../crates/vaelget-core/src/lib.rs) categories:

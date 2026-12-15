@@ -246,9 +246,31 @@ export interface ManPageSpecConfig {
   arch?: TargetArch[];
 }
 
+/** Operation applied when setting or updating a managed environment variable. */
+export type EnvVarOp = "set" | "default" | "prepend_path" | "append_path";
+
+/** Base filesystem or host-environment anchor for path-based `[[install.env]]` entries. */
+export type EnvPathRoot =
+  | "app"
+  | "bin"
+  | "data"
+  | "config"
+  | "cache"
+  | "system"
+  | "/"
+  | `\${${string}}`;
+
+/** Declarative `[[install.env]]` entry specifying either `value` or `root`/`path`. */
 export interface EnvVarSpecConfig {
   key: string;
-  value: string;
+  /** Literal or token-expanded value; mutually exclusive with `root` and `path`. */
+  value?: string;
+  /** Base path anchor (defaults to `"system"` when `path` is provided without `root`). */
+  root?: EnvPathRoot;
+  /** Relative path joined onto `root` (or `"system"` if `root` is omitted); mutually exclusive with `value`. */
+  path?: string;
+  /** How to apply the value to the target environment (defaults to `"set"`). */
+  op?: EnvVarOp;
   os?: TargetOs[];
   arch?: TargetArch[];
 }

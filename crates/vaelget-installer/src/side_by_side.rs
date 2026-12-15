@@ -20,11 +20,13 @@ use vaelget_core::{
     TargetOs, now_epoch_string, validate_filename,
 };
 
+use crate::env::MAX_MANAGED_ENV_FILE_BYTES;
 use crate::pipeline::{
     BinaryInstall, CompiledPackage, PackageSource, PrepareOptions, prepare_binary, prepare_package,
 };
 use crate::safety::{
     atomic_write_bytes, ensure_removable_permissions, is_symlink_or_reparse,
+    read_regular_file_confined_from_anchor, remove_regular_file_confined_from_anchor,
     resolve_contained_file, verify_no_symlinks_from_anchor, verify_no_symlinks_path,
 };
 use crate::{
@@ -88,7 +90,7 @@ fn reject_symlink_component(path: &Path) -> Outcome<()> {
 /// Returned paths are validated at resolution time, but directories are not
 /// pinned for later PATH activation or subsequent shell process lifetimes.
 pub fn resolve_project_env_paths(
-    journal: &impl InstallJournal,
+    journal: &(impl InstallJournal + ?Sized),
     os: TargetOs,
     bases: &PlatformEnvBases,
     sandbox_root: Option<&Path>,
@@ -466,6 +468,45 @@ pub fn activate_version_with_project<J: InstallJournal>(
             .ok_or_else(|| CoreError::Installer("activated version record vanished".to_owned()));
     }
 
+    let expected_install_dir = PlatformRoots::version_dir_with_project(
+        scope,
+        target_os,
+        bases,
+        id,
+        version,
+        sandbox_root,
+        project_root,
+    )?;
+    if normalize_lexical(Path::new(&target.install_dir)) != normalize_lexical(&expected_install_dir)
+    {
+        return Err(CoreError::Installer(format!(
+            "journal install_dir for {}@{} does not match canonical slot",
+            id, version
+        )));
+    }
+    let anchor = match sandbox_root {
+        Some(root) => {
+            reject_symlink_component(root)?;
+            root.to_path_buf()
+        }
+        None if scope == InstallScope::User => {
+            let data_home = PlatformRoots::vael_data_home(target_os, bases, None)?;
+            reject_symlink_component(&data_home)?;
+            data_home
+        }
+        None => {
+            let installs = PlatformRoots::installs_root_with_project(
+                scope,
+                target_os,
+                bases,
+                None,
+                project_root,
+            )?;
+            reject_symlink_component(&installs)?;
+            installs
+        }
+    };
+
     let all_versions = journal.list_versions(Some(id), Some(scope))?;
     let shim_dir =
         PlatformRoots::shims_dir_with_project(scope, target_os, bases, sandbox_root, project_root)?;
@@ -484,6 +525,7 @@ pub fn activate_version_with_project<J: InstallJournal>(
 
     let mut created_dirs = Vec::new();
     let version_bin_dir = Path::new(&target.install_dir).join("bin");
+    verify_no_symlinks_from_anchor(&anchor, &version_bin_dir)?;
     for bin_name in &target.bins {
         let safe_bin = validate_filename(bin_name)?;
         let target_exe = version_bin_dir.join(&safe_bin);
@@ -494,6 +536,34 @@ pub fn activate_version_with_project<J: InstallJournal>(
             target_os,
             &mut created_dirs,
         )?;
+    }
+
+    let shared_env_dir = PlatformRoots::resolve_with_project(
+        scope,
+        target_os,
+        bases,
+        id,
+        sandbox_root,
+        project_root,
+    )?
+    .get(SafeRoot::Env)
+    .to_path_buf();
+    let shared_env_anchor = sandbox_root.unwrap_or(&shared_env_dir);
+    let version_env_dir = Path::new(&target.install_dir).join("env");
+    verify_no_symlinks_from_anchor(shared_env_anchor, &shared_env_dir)?;
+    for fname in managed_env_filenames(id) {
+        if let Some(bytes) = read_regular_file_confined_from_anchor(
+            &anchor,
+            &version_env_dir,
+            &fname,
+            MAX_MANAGED_ENV_FILE_BYTES,
+        )? {
+            let dest =
+                resolve_contained_file(&shared_env_dir, Path::new(&fname), &mut created_dirs)?;
+            let _ = atomic_write_bytes(&dest, &bytes, false, true)?;
+        } else {
+            remove_env_file(shared_env_anchor, &shared_env_dir, &fname)?;
+        }
     }
 
     journal.set_active_version(id, version, scope)?;
@@ -590,10 +660,8 @@ pub fn uninstall_version_with_project<J: InstallJournal>(
         if let Some(lock) = &_lock {
             lock.verify_anchored()?;
         }
-        if last_owner && scope == InstallScope::Project {
+        if last_owner {
             remove_empty_directory_tree(ver_dir, 0)?;
-        } else if last_owner && ver_dir.exists() {
-            let _ = fs::remove_dir(ver_dir);
         }
         if last_owner
             && matches!(scope, InstallScope::Project | InstallScope::User)
@@ -643,6 +711,21 @@ pub fn uninstall_version_with_project<J: InstallJournal>(
                 project_root,
                 journal,
             )?;
+        } else if scope != InstallScope::Project {
+            let shared_env_dir = PlatformRoots::resolve_with_project(
+                scope,
+                target_os,
+                bases,
+                id,
+                sandbox_root,
+                project_root,
+            )?
+            .get(SafeRoot::Env)
+            .to_path_buf();
+            let shared_env_anchor = sandbox_root.unwrap_or(&shared_env_dir);
+            for fname in managed_env_filenames(id) {
+                remove_env_file(shared_env_anchor, &shared_env_dir, &fname)?;
+            }
         }
     }
 
@@ -703,7 +786,7 @@ fn remove_shim_file(shim_dir: &Path, bin_name: &str, target_os: TargetOs) -> Out
     let path = shim_dir.join(filename);
     verify_no_symlinks_path(Some(shim_dir), shim_dir)?;
     match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
+        Ok(meta) if is_symlink_or_reparse(&meta) => {
             return Err(CoreError::Installer(format!(
                 "refusing symlink shim removal at {}",
                 path.display()
@@ -717,6 +800,19 @@ fn remove_shim_file(shim_dir: &Path, bin_name: &str, target_os: TargetOs) -> Out
         Err(e) => return Err(CoreError::Io(e)),
     }
     Ok(())
+}
+
+fn managed_env_filenames(id: &PackageId) -> [String; 3] {
+    [
+        format!("vaelget-{}.json", id.as_str()),
+        format!("vaelget-{}.sh", id.as_str()),
+        format!("vaelget-{}.ps1", id.as_str()),
+    ]
+}
+
+fn remove_env_file(anchor: &Path, env_dir: &Path, filename: &str) -> Outcome<()> {
+    let valid = validate_filename(filename)?;
+    remove_regular_file_confined_from_anchor(anchor, env_dir, &valid)
 }
 
 fn compare_versions(a: &str, b: &str) -> Ordering {

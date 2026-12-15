@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::{Path, PathBuf};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -2983,7 +2984,10 @@ fn installs_completions_man_env_extended_schedulers_and_machine_scope() {
             },
             InstallAction::SetEnv {
                 key: "CROSS_SVC_MODE".into(),
-                value: "machine'quoted".into(),
+                value: Some("machine'quoted".into()),
+                root: None,
+                rel_path: None,
+                op: vaelget_core::EnvVarOp::Set,
             },
             InstallAction::AddToPath {
                 root: SafeRoot::Bin,
@@ -4465,6 +4469,809 @@ fn confined_list_and_read_reject_symlinks_from_anchor() {
     );
 }
 
+#[test]
+fn set_env_runtime_manifest_roots_tokens_and_project_dir_resolution() {
+    use vaelget_core::EnvVarOp;
+    use vaelget_installer::{
+        ResolvedEnvOp, prepare_package, resolve_project_env_with_env, resolve_scope_env_with_env,
+    };
+
+    let tmp = tempdir().unwrap();
+    let sandbox = tmp.path().join("sandbox");
+    let project = tmp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let pkg_dir = tmp.path().join("pkg");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    let manifest_path = pkg_dir.join("vpkg.toml");
+    fs::write(
+        &manifest_path,
+        r#"schema_version = 1
+[package]
+id = "env-test"
+name = "Env Test"
+version = "1.0.0"
+kind = "package"
+
+[demands]
+env = true
+
+[[install.env]]
+key = "JAVA_HOME"
+root = "app"
+
+[[install.env]]
+key = "CLASSPATH"
+root = "app"
+path = "lib/ext"
+op = "prepend_path"
+
+[[install.env]]
+key = "SYS_TOOL_DIR"
+path = "opt/tool"
+
+[[install.env]]
+key = "PROGRAM_SDK"
+root = "${Program Files}"
+path = "Contoso/SDK"
+op = "default"
+
+[[install.env]]
+key = "APP_TOKEN_VAL"
+value = "{{app_dir}}/conf"
+
+[[install.env]]
+key = "PROJECT_CACHE"
+value = "{{project_dir}}/.cache/env-test"
+"#,
+    )
+    .unwrap();
+
+    let staging = tempdir().unwrap();
+    let prep_opts = PrepareOptions {
+        scope: InstallScope::Project,
+        target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
+        ..Default::default()
+    };
+    let compiled = prepare_package(
+        PackageSource::ManifestFile(&manifest_path),
+        staging.path(),
+        &prep_opts,
+    )
+    .unwrap();
+    let bases = PlatformEnvBases::default();
+    let mut journal = MemoryJournal::default();
+    let sbs = vaelget_installer::commit_compiled_side_by_side_with_project(
+        compiled,
+        staging.path(),
+        &bases,
+        Some(&sandbox),
+        Some(&project),
+        &mut journal,
+        true,
+        false,
+    )
+    .unwrap();
+
+    let app_dir = PathBuf::from(&sbs.version.install_dir).join("app");
+    let env_dir = PathBuf::from(&sbs.version.install_dir).join("env");
+    let sh_body = fs::read_to_string(env_dir.join("vaelget-env-test.sh")).unwrap();
+    assert!(!sh_body.contains("PROGRAM_SDK"));
+    assert!(!sh_body.contains("PROJECT_CACHE"));
+    assert!(!sh_body.contains("{{project_dir}}"));
+    assert!(sh_body.contains("JAVA_HOME="));
+
+    let mut base_env = BTreeMap::new();
+    base_env.insert("Program Files".to_owned(), "/opt/Program Files".to_owned());
+    let resolved = resolve_project_env_with_env(
+        &journal,
+        TargetOs::Linux,
+        &bases,
+        Some(&sandbox),
+        Some(&project),
+        &base_env,
+    )
+    .unwrap();
+
+    let expected_ops = vec![
+        ResolvedEnvOp {
+            key: "JAVA_HOME".to_owned(),
+            op: EnvVarOp::Set,
+            value: app_dir.to_string_lossy().into_owned(),
+            source_package: Some("env-test".to_owned()),
+        },
+        ResolvedEnvOp {
+            key: "CLASSPATH".to_owned(),
+            op: EnvVarOp::PrependPath,
+            value: app_dir
+                .join("lib")
+                .join("ext")
+                .to_string_lossy()
+                .into_owned(),
+            source_package: Some("env-test".to_owned()),
+        },
+        ResolvedEnvOp {
+            key: "SYS_TOOL_DIR".to_owned(),
+            op: EnvVarOp::Set,
+            value: "/opt/tool".to_owned(),
+            source_package: Some("env-test".to_owned()),
+        },
+        ResolvedEnvOp {
+            key: "PROGRAM_SDK".to_owned(),
+            op: EnvVarOp::Default,
+            value: "/opt/Program Files/Contoso/SDK".to_owned(),
+            source_package: Some("env-test".to_owned()),
+        },
+        ResolvedEnvOp {
+            key: "APP_TOKEN_VAL".to_owned(),
+            op: EnvVarOp::Set,
+            value: format!("{}/conf", app_dir.to_string_lossy()),
+            source_package: Some("env-test".to_owned()),
+        },
+        ResolvedEnvOp {
+            key: "PROJECT_CACHE".to_owned(),
+            op: EnvVarOp::Set,
+            value: format!("{}/.cache/env-test", project.to_string_lossy()),
+            source_package: Some("env-test".to_owned()),
+        },
+    ];
+    assert_eq!(resolved.env_ops, expected_ops);
+
+    // When ${Program Files} is unset or whitespace-only, PROGRAM_SDK is cleanly skipped.
+    let empty_env = BTreeMap::new();
+    let resolved_unset = resolve_project_env_with_env(
+        &journal,
+        TargetOs::Linux,
+        &bases,
+        Some(&sandbox),
+        Some(&project),
+        &empty_env,
+    )
+    .unwrap();
+    assert!(!resolved_unset.env.contains_key("PROGRAM_SDK"));
+    assert!(resolved_unset.env.contains_key("PROJECT_CACHE"));
+
+    let mut whitespace_env = BTreeMap::new();
+    whitespace_env.insert("Program Files".to_owned(), "   ".to_owned());
+    let resolved_whitespace = resolve_project_env_with_env(
+        &journal,
+        TargetOs::Linux,
+        &bases,
+        Some(&sandbox),
+        Some(&project),
+        &whitespace_env,
+    )
+    .unwrap();
+    assert!(!resolved_whitespace.env.contains_key("PROGRAM_SDK"));
+
+    // Simulated Windows target uses %SystemDrive%\ (e.g. D:\) and semicolon separators.
+    let mut win_env = BTreeMap::new();
+    win_env.insert("SystemDrive".to_owned(), "d:".to_owned());
+    win_env.insert("PROGRAM FILES".to_owned(), r"D:\Program Files\".to_owned());
+    let resolved_win = resolve_project_env_with_env(
+        &journal,
+        TargetOs::Windows,
+        &bases,
+        Some(&sandbox),
+        Some(&project),
+        &win_env,
+    )
+    .unwrap();
+    assert_eq!(
+        resolved_win.env.get("SYS_TOOL_DIR").map(String::as_str),
+        Some(r"D:\opt\tool")
+    );
+    assert_eq!(
+        resolved_win.env.get("PROGRAM_SDK").map(String::as_str),
+        Some(r"D:\Program Files\Contoso\SDK")
+    );
+
+    // Package with ONLY dynamic entries (${ENV_VAR} + {{project_dir}}) still writes .json!
+    let dyn_dir = tmp.path().join("dyn-pkg");
+    fs::create_dir_all(&dyn_dir).unwrap();
+    let dyn_manifest = dyn_dir.join("vpkg.toml");
+    fs::write(
+        &dyn_manifest,
+        r#"schema_version = 1
+[package]
+id = "dyn-only"
+name = "Dynamic Only"
+version = "1.0.0"
+kind = "package"
+
+[demands]
+env = true
+
+[[install.env]]
+key = "DYNAMIC_ROOT"
+root = "${MY_DYNAMIC_ROOT}"
+path = "sub"
+
+[[install.env]]
+key = "PROJECT_ONLY_VAR"
+value = "{{project_dir}}/local"
+"#,
+    )
+    .unwrap();
+    let dyn_staging = tempdir().unwrap();
+    let dyn_compiled = prepare_package(
+        PackageSource::ManifestFile(&dyn_manifest),
+        dyn_staging.path(),
+        &PrepareOptions {
+            scope: InstallScope::User,
+            target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut user_journal = MemoryJournal::default();
+    let dyn_sbs = vaelget_installer::commit_compiled_side_by_side_with_project(
+        dyn_compiled,
+        dyn_staging.path(),
+        &bases,
+        Some(&sandbox),
+        None,
+        &mut user_journal,
+        true,
+        false,
+    )
+    .unwrap();
+    let dyn_env_dir = PathBuf::from(&dyn_sbs.version.install_dir).join("env");
+    assert!(dyn_env_dir.join("vaelget-dyn-only.json").is_file());
+    assert!(!dyn_env_dir.join("vaelget-dyn-only.sh").exists());
+    assert!(!dyn_env_dir.join("vaelget-dyn-only.ps1").exists());
+
+    // In User scope, {{project_dir}} is skipped cleanly and ${MY_DYNAMIC_ROOT} resolves.
+    let mut dyn_base_env = BTreeMap::new();
+    dyn_base_env.insert("MY_DYNAMIC_ROOT".to_owned(), "/custom/root".to_owned());
+    let resolved_user = resolve_scope_env_with_env(
+        InstallScope::User,
+        Some(&user_journal),
+        TargetOs::Linux,
+        &bases,
+        Some(&sandbox),
+        Some(&project),
+        &dyn_base_env,
+    )
+    .unwrap();
+    assert_eq!(
+        resolved_user.env.get("DYNAMIC_ROOT").map(String::as_str),
+        Some("/custom/root/sub")
+    );
+    assert!(!resolved_user.env.contains_key("PROJECT_ONLY_VAR"));
+}
+
+#[test]
+fn resolved_env_apply_to_env_operators_windows_casing_and_diff_only() {
+    use std::path::PathBuf;
+    use vaelget_core::EnvVarOp;
+    use vaelget_installer::{ResolvedEnv, ResolvedEnvOp};
+
+    let resolved = ResolvedEnv {
+        path_entries: vec![PathBuf::from("/p1/bin"), PathBuf::from("/p2/bin")],
+        env_ops: vec![
+            ResolvedEnvOp {
+                key: "SET_VAR".to_owned(),
+                op: EnvVarOp::Set,
+                value: "new".to_owned(),
+                source_package: None,
+            },
+            ResolvedEnvOp {
+                key: "KEEP_DEFAULT".to_owned(),
+                op: EnvVarOp::Default,
+                value: "fallback".to_owned(),
+                source_package: None,
+            },
+            ResolvedEnvOp {
+                key: "EMPTY_DEFAULT".to_owned(),
+                op: EnvVarOp::Default,
+                value: "filled".to_owned(),
+                source_package: None,
+            },
+            ResolvedEnvOp {
+                key: "ABSENT_DEFAULT".to_owned(),
+                op: EnvVarOp::Default,
+                value: "created".to_owned(),
+                source_package: None,
+            },
+            ResolvedEnvOp {
+                key: "LIST_PRE".to_owned(),
+                op: EnvVarOp::PrependPath,
+                value: "/b".to_owned(),
+                source_package: None,
+            },
+            ResolvedEnvOp {
+                key: "LIST_APP".to_owned(),
+                op: EnvVarOp::AppendPath,
+                value: "/b".to_owned(),
+                source_package: None,
+            },
+        ],
+        env: BTreeMap::new(),
+    };
+
+    let mut base = BTreeMap::new();
+    base.insert("UNRELATED".to_owned(), "untouched".to_owned());
+    base.insert("SET_VAR".to_owned(), "old".to_owned());
+    base.insert("KEEP_DEFAULT".to_owned(), "existing".to_owned());
+    base.insert("EMPTY_DEFAULT".to_owned(), String::new());
+    base.insert("LIST_PRE".to_owned(), "/a:/b:/c".to_owned());
+    base.insert("LIST_APP".to_owned(), "/a:/b:/c".to_owned());
+    base.insert("PATH".to_owned(), "/usr/bin:/p2/bin".to_owned());
+
+    let diff = resolved.apply_to_env(&base, TargetOs::Linux);
+    assert!(!diff.contains_key("UNRELATED"));
+    assert!(!diff.contains_key("KEEP_DEFAULT"));
+    assert_eq!(diff.get("SET_VAR").map(String::as_str), Some("new"));
+    assert_eq!(
+        diff.get("EMPTY_DEFAULT").map(String::as_str),
+        Some("filled")
+    );
+    assert_eq!(
+        diff.get("ABSENT_DEFAULT").map(String::as_str),
+        Some("created")
+    );
+    assert_eq!(diff.get("LIST_PRE").map(String::as_str), Some("/b:/a:/c"));
+    assert_eq!(diff.get("LIST_APP").map(String::as_str), Some("/a:/c:/b"));
+    assert_eq!(
+        diff.get("PATH").map(String::as_str),
+        Some("/p1/bin:/p2/bin:/usr/bin")
+    );
+
+    // Windows preserves existing `Path` casing and uses `;` separator.
+    let win_resolved = ResolvedEnv {
+        path_entries: vec![PathBuf::from(r"C:\tools\bin")],
+        env_ops: vec![ResolvedEnvOp {
+            key: "CLASSPATH".to_owned(),
+            op: EnvVarOp::PrependPath,
+            value: r"C:\lib\a.jar".to_owned(),
+            source_package: None,
+        }],
+        env: BTreeMap::new(),
+    };
+    let mut win_base = BTreeMap::new();
+    win_base.insert("Path".to_owned(), r"C:\Windows\System32".to_owned());
+    win_base.insert("ClassPath".to_owned(), r"C:\lib\b.jar".to_owned());
+    let win_diff = win_resolved.apply_to_env(&win_base, TargetOs::Windows);
+    assert_eq!(
+        win_diff.get("Path").map(String::as_str),
+        Some(r"C:\tools\bin;C:\Windows\System32")
+    );
+    assert!(!win_diff.contains_key("PATH"));
+    assert_eq!(
+        win_diff.get("ClassPath").map(String::as_str),
+        Some(r"C:\lib\a.jar;C:\lib\b.jar")
+    );
+}
+
+#[test]
+fn side_by_side_user_scope_switches_and_cleans_projected_env() {
+    use vaelget_installer::{
+        commit_compiled_side_by_side_with_project, prepare_package, resolve_scope_env_with_env,
+        uninstall_version_with_project,
+    };
+
+    let tmp = tempdir().unwrap();
+    let sandbox = tmp.path().join("sandbox");
+    let bases = PlatformEnvBases::default();
+    let pkg_id = PackageId::new("jdk").unwrap();
+    let mut journal = MemoryJournal::default();
+
+    let install_ver = |version: &str, extra_env: &str, journal: &mut MemoryJournal| {
+        let dir = tmp.path().join(format!("src-{version}"));
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("vpkg.toml");
+        fs::write(
+            &manifest,
+            format!(
+                r#"schema_version = 1
+[package]
+id = "jdk"
+name = "JDK"
+version = "{version}"
+kind = "package"
+
+[demands]
+env = true
+
+[[install.env]]
+key = "JAVA_HOME"
+root = "app"
+{extra_env}
+"#
+            ),
+        )
+        .unwrap();
+        let staging = tempdir().unwrap();
+        let compiled = prepare_package(
+            PackageSource::ManifestFile(&manifest),
+            staging.path(),
+            &PrepareOptions {
+                scope: InstallScope::User,
+                target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        commit_compiled_side_by_side_with_project(
+            compiled,
+            staging.path(),
+            &bases,
+            Some(&sandbox),
+            None,
+            journal,
+            true,
+            false,
+        )
+        .unwrap()
+    };
+
+    let r1 = install_ver(
+        "1.0.0",
+        "[[install.env]]\nkey = \"JDK_FLAVOR\"\nvalue = \"v1-legacy\"\n",
+        &mut journal,
+    );
+    let r2 = install_ver("2.0.0", "", &mut journal);
+    let shared_env = sandbox.join("user").join("env.d");
+
+    // v2 is active: JAVA_HOME points to 2.0.0/app and JDK_FLAVOR is absent.
+    let env_v2 = resolve_scope_env_with_env(
+        InstallScope::User,
+        Some(&journal),
+        TargetOs::Linux,
+        &bases,
+        Some(&sandbox),
+        None,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        env_v2.env.get("JAVA_HOME").map(String::as_str),
+        Some(
+            PathBuf::from(&r2.version.install_dir)
+                .join("app")
+                .to_string_lossy()
+                .as_ref()
+        )
+    );
+    assert!(!env_v2.env.contains_key("JDK_FLAVOR"));
+
+    // Activate v1 -> JAVA_HOME and JDK_FLAVOR switch cleanly.
+    activate_version(
+        &pkg_id,
+        "1.0.0",
+        InstallScope::User,
+        TargetOs::Linux,
+        &bases,
+        Some(&sandbox),
+        &mut journal,
+    )
+    .unwrap();
+    let env_v1 = resolve_scope_env_with_env(
+        InstallScope::User,
+        Some(&journal),
+        TargetOs::Linux,
+        &bases,
+        Some(&sandbox),
+        None,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        env_v1.env.get("JAVA_HOME").map(String::as_str),
+        Some(
+            PathBuf::from(&r1.version.install_dir)
+                .join("app")
+                .to_string_lossy()
+                .as_ref()
+        )
+    );
+    assert_eq!(
+        env_v1.env.get("JDK_FLAVOR").map(String::as_str),
+        Some("v1-legacy")
+    );
+
+    // Uninstall active v1 -> falls back automatically to v2.
+    uninstall_version_with_project(
+        &pkg_id,
+        "1.0.0",
+        InstallScope::User,
+        TargetOs::Linux,
+        &bases,
+        Some(&sandbox),
+        None,
+        &mut journal,
+    )
+    .unwrap();
+    assert!(!Path::new(&r1.version.install_dir).exists());
+    let env_fallback = resolve_scope_env_with_env(
+        InstallScope::User,
+        Some(&journal),
+        TargetOs::Linux,
+        &bases,
+        Some(&sandbox),
+        None,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        env_fallback.env.get("JAVA_HOME").map(String::as_str),
+        Some(
+            PathBuf::from(&r2.version.install_dir)
+                .join("app")
+                .to_string_lossy()
+                .as_ref()
+        )
+    );
+    assert!(!env_fallback.env.contains_key("JDK_FLAVOR"));
+
+    // Uninstall last version v2 -> projected env.d/vaelget-jdk.* and empty version_dir/env are removed.
+    uninstall_version_with_project(
+        &pkg_id,
+        "2.0.0",
+        InstallScope::User,
+        TargetOs::Linux,
+        &bases,
+        Some(&sandbox),
+        None,
+        &mut journal,
+    )
+    .unwrap();
+    assert!(!Path::new(&r2.version.install_dir).exists());
+    assert!(!shared_env.join("vaelget-jdk.json").exists());
+    assert!(!shared_env.join("vaelget-jdk.sh").exists());
+    assert!(!shared_env.join("vaelget-jdk.ps1").exists());
+}
+
+#[test]
+fn shared_slot_reuse_shares_version_env_between_user_and_project_scopes() {
+    use vaelget_installer::{
+        commit_compiled_side_by_side_with_project, prepare_package, resolve_project_env_with_env,
+        resolve_scope_env_with_env,
+    };
+
+    let tmp = tempdir().unwrap();
+    let sandbox = tmp.path().join("sandbox");
+    let project = tmp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let bases = PlatformEnvBases::default();
+
+    let pkg_dir = tmp.path().join("pkg");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    let manifest = pkg_dir.join("vpkg.toml");
+    fs::write(
+        &manifest,
+        r#"schema_version = 1
+[package]
+id = "shared-env"
+name = "Shared Env"
+version = "1.0.0"
+kind = "package"
+
+[demands]
+env = true
+
+[[install.env]]
+key = "TOOL_HOME"
+root = "app"
+
+[[install.env]]
+key = "PROJ_WORKSPACE"
+value = "{{project_dir}}/ws"
+"#,
+    )
+    .unwrap();
+
+    let mut journal = MemoryJournal::default();
+    let user_staging = tempdir().unwrap();
+    let user_compiled = prepare_package(
+        PackageSource::ManifestFile(&manifest),
+        user_staging.path(),
+        &PrepareOptions {
+            scope: InstallScope::User,
+            target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let user_rep = commit_compiled_side_by_side_with_project(
+        user_compiled,
+        user_staging.path(),
+        &bases,
+        Some(&sandbox),
+        None,
+        &mut journal,
+        true,
+        false,
+    )
+    .unwrap();
+
+    let proj_staging = tempdir().unwrap();
+    let proj_compiled = prepare_package(
+        PackageSource::ManifestFile(&manifest),
+        proj_staging.path(),
+        &PrepareOptions {
+            scope: InstallScope::Project,
+            target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let proj_rep = commit_compiled_side_by_side_with_project(
+        proj_compiled,
+        proj_staging.path(),
+        &bases,
+        Some(&sandbox),
+        Some(&project),
+        &mut journal,
+        true,
+        false,
+    )
+    .unwrap();
+    assert_eq!(user_rep.version.install_dir, proj_rep.version.install_dir);
+
+    let user_env = resolve_scope_env_with_env(
+        InstallScope::User,
+        Some(&journal),
+        TargetOs::Linux,
+        &bases,
+        Some(&sandbox),
+        None,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert!(user_env.env.contains_key("TOOL_HOME"));
+    assert!(!user_env.env.contains_key("PROJ_WORKSPACE"));
+
+    let proj_env = resolve_project_env_with_env(
+        &journal,
+        TargetOs::Linux,
+        &bases,
+        Some(&sandbox),
+        Some(&project),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert!(proj_env.env.contains_key("TOOL_HOME"));
+    assert_eq!(
+        proj_env.env.get("PROJ_WORKSPACE").map(String::as_str),
+        Some(format!("{}/ws", project.to_string_lossy()).as_str())
+    );
+}
+
+#[test]
+fn managed_env_resolution_rejects_tampered_keys_and_symlinks() {
+    use vaelget_core::InstalledVersion;
+    use vaelget_installer::{resolve_project_env_with_env, resolve_scope_env_with_env};
+
+    let tmp = tempdir().unwrap();
+    let sandbox = tmp.path().join("sandbox");
+    let project = tmp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let bases = PlatformEnvBases::default();
+
+    // 1. Tampered .json with PROMPT_COMMAND or LD_PRELOAD fails closed.
+    let env_dir = sandbox.join("user").join("env.d");
+    fs::create_dir_all(&env_dir).unwrap();
+    fs::write(
+        env_dir.join("vaelget-tampered.json"),
+        r#"[{"key":"PROMPT_COMMAND","value":"evil"}]"#,
+    )
+    .unwrap();
+    assert!(
+        resolve_scope_env_with_env(
+            InstallScope::User,
+            None,
+            TargetOs::Linux,
+            &bases,
+            Some(&sandbox),
+            None,
+            &BTreeMap::new(),
+        )
+        .is_err()
+    );
+    fs::write(
+        env_dir.join("vaelget-tampered.json"),
+        r#"[{"key":"LD_PRELOAD","value":"/tmp/evil.so"}]"#,
+    )
+    .unwrap();
+    assert!(
+        resolve_scope_env_with_env(
+            InstallScope::User,
+            None,
+            TargetOs::Linux,
+            &bases,
+            Some(&sandbox),
+            None,
+            &BTreeMap::new(),
+        )
+        .is_err()
+    );
+    fs::write(
+        env_dir.join("vaelget-tampered.json"),
+        r#"[{"key":"MY_PATH","value":"","op":"prepend_path"}]"#,
+    )
+    .unwrap();
+    assert!(
+        resolve_scope_env_with_env(
+            InstallScope::User,
+            None,
+            TargetOs::Linux,
+            &bases,
+            Some(&sandbox),
+            None,
+            &BTreeMap::new(),
+        )
+        .is_err()
+    );
+    fs::remove_file(env_dir.join("vaelget-tampered.json")).unwrap();
+
+    // 2. Legacy .env with NODE_OPTIONS is ignored, valid keys remain.
+    fs::write(
+        env_dir.join("vaelget-legacy.env"),
+        "NODE_OPTIONS=--require=/evil.js\nSAFE_ENV_VAR=ok\n",
+    )
+    .unwrap();
+    let loaded = resolve_scope_env_with_env(
+        InstallScope::User,
+        None,
+        TargetOs::Linux,
+        &bases,
+        Some(&sandbox),
+        None,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert!(!loaded.env.contains_key("NODE_OPTIONS"));
+    assert_eq!(
+        loaded.env.get("SAFE_ENV_VAR").map(String::as_str),
+        Some("ok")
+    );
+
+    // 3. Symlinked <version_dir>/env fails closed.
+    #[cfg(unix)]
+    {
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let ver_dir = sandbox
+            .join("vael")
+            .join("installs")
+            .join("vpkg")
+            .join("sym-tool")
+            .join("1.0.0");
+        fs::create_dir_all(ver_dir.join("bin")).unwrap();
+        std::os::unix::fs::symlink(&outside, ver_dir.join("env")).unwrap();
+        let mut journal = MemoryJournal::default();
+        journal
+            .record_version(
+                &InstalledVersion {
+                    id: "sym-tool".to_owned(),
+                    version: "1.0.0".to_owned(),
+                    scope: InstallScope::Project,
+                    kind: "package".to_owned(),
+                    source: "test".to_owned(),
+                    manifest_sha256: "0".repeat(64),
+                    install_dir: ver_dir.to_string_lossy().into_owned(),
+                    bins: vec![],
+                    active: true,
+                    installed_at: "0".to_owned(),
+                },
+                &[],
+            )
+            .unwrap();
+        assert!(
+            resolve_project_env_with_env(
+                &journal,
+                TargetOs::Linux,
+                &bases,
+                Some(&sandbox),
+                Some(&project),
+                &BTreeMap::new(),
+            )
+            .is_err()
+        );
+    }
+}
+
 /// Windows: a junction (reparse point) used as the anchored directory, as an
 /// intermediate component, or as the anchor must be rejected exactly like a
 /// symlink, and its target's contents must never be listed or read.
@@ -4512,14 +5319,21 @@ fn confined_list_and_read_reject_windows_junctions_from_anchor() {
     // Junction as the anchor itself.
     let anchor_link = temp.path().join("anchor-link");
     junction(&anchor, &anchor_link);
-    assert!(verify_no_symlinks_from_anchor(&anchor_link, &anchor_link.join("real/env")).is_err());
+    assert!(
+        verify_no_symlinks_from_anchor(&anchor_link, &anchor_link.join("real").join("env"))
+            .is_err()
+    );
     for (base, path, filename) in [
         (&anchor, dir_link, "secret.env"),
         (&anchor, via_junction, "good.env"),
-        (&anchor_link, anchor_link.join("real/env"), "good.env"),
+        (
+            &anchor_link,
+            anchor_link.join("real").join("env"),
+            "good.env",
+        ),
         (
             &anchor_link.join("real"),
-            anchor_link.join("real/env"),
+            anchor_link.join("real").join("env"),
             "good.env",
         ),
     ] {
@@ -4543,5 +5357,164 @@ fn confined_list_and_read_reject_windows_junctions_from_anchor() {
             .unwrap()
             .as_deref(),
         Some(b"KEY=value\n".as_slice())
+    );
+}
+
+#[test]
+fn powershell_unicode_single_quotes_escape_and_round_trip_safely() {
+    use vaelget_core::EnvVarOp;
+    use vaelget_installer::{
+        ResolvedEnv, ResolvedEnvOp, prepare_package, resolve_scope_env_with_env,
+    };
+
+    let tmp = tempdir().unwrap();
+    let sandbox = tmp.path().join("sandbox");
+    let pkg_dir = tmp.path().join("pkg");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    let manifest_path = pkg_dir.join("vpkg.toml");
+    let tricky = "it's \u{2018}a\u{2019} \u{201A}b\u{201B}; evil";
+    fs::write(
+        &manifest_path,
+        format!(
+            "schema_version = 1\n[package]\nid = \"ps-quote\"\nname = \"PS Quote\"\nversion = \"1.0.0\"\nkind = \"package\"\n[demands]\nenv = true\n[[install.env]]\nkey = \"PS_TRICKY\"\nvalue = \"{tricky}\"\n"
+        ),
+    )
+    .unwrap();
+
+    let staging = tempdir().unwrap();
+    let compiled = prepare_package(
+        PackageSource::ManifestFile(&manifest_path),
+        staging.path(),
+        &PrepareOptions {
+            scope: InstallScope::User,
+            target: TargetTriple::new(TargetOs::Windows, TargetArch::X86_64, None).unwrap(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let bases = PlatformEnvBases::default();
+    let mut journal = MemoryJournal::default();
+    let sbs = vaelget_installer::commit_compiled_side_by_side_with_project(
+        compiled,
+        staging.path(),
+        &bases,
+        Some(&sandbox),
+        None,
+        &mut journal,
+        true,
+        false,
+    )
+    .unwrap();
+
+    let env_dir = PathBuf::from(&sbs.version.install_dir).join("env");
+    let ps1 = fs::read_to_string(env_dir.join("vaelget-ps-quote.ps1")).unwrap();
+    assert!(
+        ps1.contains(
+            "it''s \u{2018}\u{2018}a\u{2019}\u{2019} \u{201A}\u{201A}b\u{201B}\u{201B}; evil"
+        ),
+        "{ps1}"
+    );
+
+    // Round-trip legacy .ps1 parsing (without companion .json).
+    let legacy_dir = sandbox.join("user").join("env.d");
+    fs::remove_file(legacy_dir.join("vaelget-ps-quote.json")).unwrap();
+    let resolved = resolve_scope_env_with_env(
+        InstallScope::User,
+        None,
+        TargetOs::Windows,
+        &bases,
+        Some(&sandbox),
+        None,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        resolved.env.get("PS_TRICKY").map(String::as_str),
+        Some(tricky)
+    );
+
+    // Unescaped lone smart quote inside legacy .ps1 literal is rejected.
+    fs::write(
+        legacy_dir.join("vaelget-ps-quote.ps1"),
+        "$env:PS_BAD = 'it\u{2019}s; evil'\r\n",
+    )
+    .unwrap();
+    let bad_resolved = resolve_scope_env_with_env(
+        InstallScope::User,
+        None,
+        TargetOs::Windows,
+        &bases,
+        Some(&sandbox),
+        None,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert!(!bad_resolved.env.contains_key("PS_BAD"));
+
+    // Empty PrependPath / AppendPath values are ignored in apply_to_env.
+    let empty_ops = ResolvedEnv {
+        env_ops: vec![
+            ResolvedEnvOp {
+                key: "PRE".to_owned(),
+                op: EnvVarOp::PrependPath,
+                value: String::new(),
+                source_package: None,
+            },
+            ResolvedEnvOp {
+                key: "APP".to_owned(),
+                op: EnvVarOp::AppendPath,
+                value: "   ".to_owned(),
+                source_package: None,
+            },
+        ],
+        ..Default::default()
+    };
+    assert!(
+        empty_ops
+            .apply_to_env(&BTreeMap::new(), TargetOs::Linux)
+            .is_empty()
+    );
+}
+
+#[test]
+fn activate_version_rejects_mismatched_install_dir_in_user_scope() {
+    use vaelget_core::InstalledVersion;
+
+    let tmp = tempdir().unwrap();
+    let sandbox = tmp.path().join("sandbox");
+    let bogus = tmp.path().join("elsewhere");
+    fs::create_dir_all(bogus.join("bin")).unwrap();
+    let bases = PlatformEnvBases::default();
+    let pkg_id = PackageId::new("bad-slot").unwrap();
+    let mut journal = MemoryJournal::default();
+    journal
+        .record_version(
+            &InstalledVersion {
+                id: "bad-slot".to_owned(),
+                version: "1.0.0".to_owned(),
+                scope: InstallScope::User,
+                kind: "package".to_owned(),
+                source: "test".to_owned(),
+                manifest_sha256: "0".repeat(64),
+                install_dir: bogus.to_string_lossy().into_owned(),
+                bins: vec![],
+                active: false,
+                installed_at: "0".to_owned(),
+            },
+            &[],
+        )
+        .unwrap();
+
+    assert!(
+        activate_version(
+            &pkg_id,
+            "1.0.0",
+            InstallScope::User,
+            TargetOs::Linux,
+            &bases,
+            Some(&sandbox),
+            &mut journal,
+        )
+        .is_err()
     );
 }
