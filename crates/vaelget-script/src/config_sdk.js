@@ -61,6 +61,45 @@ export function defineMachineConfig(profileOrFactory) {
   return { ...profileOrFactory, __vaelgetKind: "machine_profile" };
 }
 
+function wrapMachinePackages(packages) {
+  return { __vaelgetKind: "machine_profile", packages };
+}
+
+export function definePackages(packagesOrFactory) {
+  if (typeof packagesOrFactory === "function") {
+    return async function (ctx) {
+      const out = await packagesOrFactory(ctx);
+      if (!isArray(out) && !isPlainObject(out)) {
+        throw new TypeError(
+          "definePackages factory must return a packages array or object",
+        );
+      }
+      // Unwrap a nested definePackages result instead of double-wrapping.
+      if (
+        isPlainObject(out) &&
+        out.__vaelgetKind === "machine_profile" &&
+        "packages" in out
+      ) {
+        return out;
+      }
+      return wrapMachinePackages(out);
+    };
+  }
+  if (!isArray(packagesOrFactory) && !isPlainObject(packagesOrFactory)) {
+    throw new TypeError(
+      "definePackages expects a packages array/object or (ctx) => packages function",
+    );
+  }
+  if (
+    isPlainObject(packagesOrFactory) &&
+    packagesOrFactory.__vaelgetKind === "machine_profile" &&
+    "packages" in packagesOrFactory
+  ) {
+    return packagesOrFactory;
+  }
+  return wrapMachinePackages(packagesOrFactory);
+}
+
 export function defineBundle(bundleOrFactory) {
   if (typeof bundleOrFactory === "function") {
     return async function evaluatedBundleFactory(ctx) {
@@ -295,6 +334,7 @@ export function matrix(axes, mapFn) {
 export default freeze({
   defineConfig,
   defineMachineConfig,
+  definePackages,
   ENSURE,
   REBOOT_POLICY,
   REBOOT,

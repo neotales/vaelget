@@ -47,10 +47,11 @@ pub use crate::pipeline::{
     install_package, plan_package, prepare_binary, prepare_package,
 };
 pub use crate::side_by_side::{
-    SideBySideInstallReport, activate_version, activate_version_with_project,
+    ProjectEnvPaths, SideBySideInstallReport, activate_version, activate_version_with_project,
     commit_compiled_side_by_side, commit_compiled_side_by_side_with_project,
     install_binary_side_by_side, install_binary_side_by_side_with_project, install_side_by_side,
-    strip_dir_from_path, uninstall_version, uninstall_version_with_project,
+    resolve_project_env_paths, strip_dir_from_path, uninstall_version,
+    uninstall_version_with_project,
 };
 
 /// Returns the stable ownership identity used to reference-count a shared install slot.
@@ -1007,6 +1008,14 @@ pub fn upgrade_package_with_metadata<J: InstallJournal>(
                 {
                     continue;
                 }
+                if art.kind == "dir"
+                    && old_slot.as_ref().is_some_and(|slot| {
+                        opts.shared_slot_dir.as_ref() != Some(slot)
+                            && Path::new(&art.path) == slot.as_path()
+                    })
+                {
+                    continue;
+                }
                 if paths.contains(&(art.kind.as_str(), art.path.as_str()))
                     || (art.kind == "dir"
                         && new_artifacts
@@ -1076,7 +1085,14 @@ pub fn upgrade_package_with_metadata<J: InstallJournal>(
             .iter()
             .find(|lock| lock.slot_dir == old_slot)
             .ok_or_else(|| CoreError::Installer("missing shared slot lock".into()))?;
-        let _ = deregister_slot_owner_locked(&old_slot, owner, lock)?;
+        let last_owner = deregister_slot_owner_locked(&old_slot, owner, lock)?;
+        if last_owner {
+            lock.verify_anchored()?;
+            remove_empty_directory_tree(&old_slot, 0)?;
+            if let Some(package_dir) = old_slot.parent() {
+                remove_package_dir_nonrecursive(package_dir);
+            }
+        }
     }
     for art in &integrations {
         if revert_artifact(art).map_err(|e| {
@@ -1573,10 +1589,10 @@ fn apply_actions(
                     }
                 };
                 if opts.target_os == TargetOs::Windows
-                    && effective_src.to_ascii_lowercase().ends_with(".exe")
-                    && !bin_name.to_ascii_lowercase().ends_with(".exe")
+                    && let Some(ext) = windows_exec_ext(&effective_src)
+                    && windows_exec_ext(&bin_name).is_none()
                 {
-                    bin_name = validate_filename(&format!("{bin_name}.exe"))?;
+                    bin_name = validate_filename(&format!("{bin_name}{ext}"))?;
                 }
                 let abs_dest = resolve_contained_file(
                     roots.get(SafeRoot::Bin),
@@ -1600,9 +1616,7 @@ fn apply_actions(
                     backup,
                 );
 
-                if opts.target_os == TargetOs::Windows
-                    && !bin_name.to_ascii_lowercase().ends_with(".exe")
-                {
+                if opts.target_os == TargetOs::Windows && windows_exec_ext(&bin_name).is_none() {
                     let shim_name = format!("{bin_name}.cmd");
                     let shim_path = resolve_contained_file(
                         roots.get(SafeRoot::Bin),
@@ -2507,6 +2521,19 @@ fn escape_ps_single(s: &str) -> String {
     s.replace('\'', "''")
 }
 
+fn windows_exec_ext(s: &str) -> Option<&'static str> {
+    let lower = s.to_ascii_lowercase();
+    if lower.ends_with(".exe") {
+        Some(".exe")
+    } else if lower.ends_with(".cmd") {
+        Some(".cmd")
+    } else if lower.ends_with(".bat") {
+        Some(".bat")
+    } else {
+        None
+    }
+}
+
 fn resolve_bin_source(
     staging_dir: &Path,
     tmp_dir: Option<&Path>,
@@ -2517,10 +2544,12 @@ fn resolve_bin_source(
     if !src.starts_with("tmp:") && !src.starts_with("bin/") {
         candidates.push(format!("bin/{src}"));
     }
-    if target_os == TargetOs::Windows && !src.to_ascii_lowercase().ends_with(".exe") {
-        candidates.push(format!("{src}.exe"));
-        if !src.starts_with("tmp:") && !src.starts_with("bin/") {
-            candidates.push(format!("bin/{src}.exe"));
+    if target_os == TargetOs::Windows && windows_exec_ext(src).is_none() {
+        for ext in [".exe", ".cmd", ".bat"] {
+            candidates.push(format!("{src}{ext}"));
+            if !src.starts_with("tmp:") && !src.starts_with("bin/") {
+                candidates.push(format!("bin/{src}{ext}"));
+            }
         }
     }
 
@@ -2777,7 +2806,7 @@ pub fn uninstall_package_with_options<J: InstallJournal>(
             }
             remove_empty_directory_tree(slot_dir, 0)?;
             if let Some(package_dir) = slot_dir.parent() {
-                remove_empty_directory_tree(package_dir, 0)?;
+                remove_package_dir_nonrecursive(package_dir);
             }
         }
         store.remove_installed(id, scope)?;
@@ -2796,6 +2825,23 @@ pub fn uninstall_package_with_options<J: InstallJournal>(
         return Err(error);
     }
     Ok(removed)
+}
+
+/// Non-recursively removes a package directory (`<installs>/<id>`) only when
+/// empty, so sibling version slots under it are never traversed or modified.
+pub(crate) fn remove_package_dir_nonrecursive(path: &Path) {
+    match fs::remove_dir(path) {
+        Ok(()) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+            ) => {}
+        Err(_) => {
+            // Some platforms report a non-empty directory as `Other`.
+            // Removal is best-effort cleanup only; never traverse children.
+        }
+    }
 }
 
 pub(crate) fn remove_empty_directory_tree(path: &Path, depth: usize) -> Outcome<()> {

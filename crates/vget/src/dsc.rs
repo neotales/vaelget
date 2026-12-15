@@ -22,21 +22,19 @@ use vaelget_installer::{
     uninstall_version_with_project, upgrade_package_with_metadata, verify_dsc_reboot_barrier,
 };
 use vaelget_manifest::{
-    DesiredPackageSource, DesiredPackageSpec, EnsureState, MachineProfile, ManifestFormat,
-    VaelManifest, diff_demands,
+    DesiredPackageSource, DesiredPackageSpec, EnsureState, MachineParseOptions, MachineProfile,
+    ManifestFormat, VaelManifest, diff_demands,
 };
 use vaelget_ospm::{ProcessRunner, ProviderContext, ProviderOp, SystemRunner};
 use vaelget_registry::RegistryClient;
-use vaelget_script::{
-    ConfigOutputKind, ScriptOptions, eval_config_output_file, is_config_script_path,
-};
+use vaelget_script::{ScriptOptions, eval_machine_section_file, is_config_script_path};
 use vaelget_state::{DscRunRecord, DscStepRecord, StateStore};
 
 use crate::{
     Cli, Commands, active_config, approve_demand_changes, check_upgrade_dependents,
     evaluate_and_confirm_demands, install_dependencies, installed_manifest, open_command_store,
-    prepare_input, prepare_registry_artifact, resolve_state_db_path, staging_dir,
-    uninstall_options,
+    open_verified_registry, prepare_input, prepare_registry_artifact, resolve_state_db_path,
+    staging_dir, uninstall_options,
 };
 
 /// Display a saved convergence run without creating a state database.
@@ -133,6 +131,7 @@ impl DscCheckpointStore for StateDscCheckpointStore<'_> {
             profile_id: plan.profile_id().to_string(),
             profile_sha256: plan.profile_sha256().to_owned(),
             profile_path: options.profile_path.clone(),
+            profile_section: options.profile_section.clone(),
             status: vaelget_state::DscRunStatus::Running,
             reboot_policy: options.reboot_policy.to_string(),
             reboot_reason: None,
@@ -356,7 +355,13 @@ impl CliDscExecutor<'_> {
             store.get_installed(id, scope)?
         };
         if let Some(current) = &installed {
-            check_upgrade_dependents(store, id, scope, &parse_version(&manifest.package.version)?)?;
+            check_upgrade_dependents(
+                store,
+                id,
+                scope,
+                &parse_version(&manifest.package.version)?,
+                None,
+            )?;
             match installed_manifest(store, id, &current.version, scope)? {
                 Some(old) => {
                     let diff = diff_demands(
@@ -461,6 +466,7 @@ impl CliDscExecutor<'_> {
                 cfg,
                 verify,
                 &self.pub_keys,
+                &self.cli.feed_pubkeys,
             )?;
             let manifest = input.manifest()?;
             check_identity(&manifest, id, version)?;
@@ -468,12 +474,13 @@ impl CliDscExecutor<'_> {
             changes.push(self.prepare_change(scope, spec, store, cfg, staging, &input)?);
         } else {
             let location = self.registry_location(registry)?;
-            let graph = RegistryClient::open(&location)?.resolve_dependency_graph(
-                id,
-                Some(&format!("={version}")),
-                self.target,
-                &installed,
-            )?;
+            let graph = open_verified_registry(&location, &self.cli.feed_pubkeys, cfg)?
+                .resolve_dependency_graph(
+                    id,
+                    Some(&format!("={version}")),
+                    self.target,
+                    &installed,
+                )?;
             for node in graph.install_order {
                 if node.already_installed_version.is_some() {
                     continue;
@@ -952,6 +959,7 @@ impl DscStepExecutor for CliDscExecutor<'_> {
                 &VaelgetConfig::default(),
                 false,
                 &[],
+                &self.cli.feed_pubkeys,
             )?;
             let manifest = input.manifest()?;
             let version = &manifest.package.version;
@@ -1346,6 +1354,7 @@ pub(crate) fn handle_apply(
         accept_script_modules,
         verify_sig,
         pub_key,
+        section,
         ..
     } = &cli.command
     else {
@@ -1392,12 +1401,29 @@ pub(crate) fn handle_apply(
     {
         verify_dsc_reboot_barrier(run.boot_id.as_deref(), *ignore_reboot_barrier, &driver)?;
     }
+    // Recover the checkpointed section on manual resume unless an explicit
+    // matching --section override is supplied.
+    let effective_section: Option<String> = if let Some(run) = &saved {
+        match section.as_deref() {
+            Some(explicit) => {
+                if run.profile_section.as_deref() != Some(explicit) {
+                    return Err(CoreError::Installer(
+                        "DSC checkpoint section does not match --section".into(),
+                    ));
+                }
+                section.clone()
+            }
+            None => run.profile_section.clone(),
+        }
+    } else {
+        section.clone()
+    };
     let path = profile
         .clone()
         .or_else(|| saved.as_ref()?.profile_path.as_deref().map(PathBuf::from))
         .ok_or_else(|| CoreError::Installer("provide a machine profile path".into()))?;
     let path = std::path::absolute(path)?;
-    let profile = load_profile(&path, vars)?;
+    let profile = load_profile(&path, vars, scope, effective_section.as_deref())?;
     if let Some(run) = &saved {
         let serialized =
             serde_json::to_vec(&profile).map_err(|err| CoreError::Installer(err.to_string()))?;
@@ -1452,11 +1478,19 @@ pub(crate) fn handle_apply(
     } else {
         project.map(Path::to_path_buf)
     };
-    let resume_command = resume_command(cli, scope, resume_project.as_deref(), &run_id, &path)?;
+    let resume_command = resume_command(
+        cli,
+        scope,
+        resume_project.as_deref(),
+        &run_id,
+        &path,
+        effective_section.as_deref(),
+    )?;
     let options = DscExecuteOptions {
         resume_command,
         run_id,
         profile_path: Some(profile_path.to_owned()),
+        profile_section: effective_section.clone(),
         reboot_policy,
         resume: saved.is_some(),
         ignore_reboot_barrier: *ignore_reboot_barrier,
@@ -1494,23 +1528,31 @@ fn load_resume_run(store: &StateStore, run_id: Option<&str>) -> Outcome<DscRunRe
         .ok_or_else(|| CoreError::Installer("no DSC run is awaiting reboot".into()))
 }
 
-fn load_profile(path: &Path, vars: &[String]) -> Outcome<MachineProfile> {
+fn load_profile(
+    path: &Path,
+    vars: &[String],
+    scope: InstallScope,
+    section: Option<&str>,
+) -> Outcome<MachineProfile> {
+    let mut parse_options = MachineParseOptions::default().with_default_scope(scope);
+    if let Some(sec) = section {
+        parse_options = parse_options.with_section(sec.to_owned());
+    }
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        parse_options = parse_options.with_fallback_id(stem.to_owned());
+    }
     if is_config_script_path(path) {
-        let output = eval_config_output_file(
+        return eval_machine_section_file(
             path,
             crate::parse_var_pairs(vars)?,
+            &parse_options,
             &ScriptOptions::default(),
-        )?;
-        if let ConfigOutputKind::MachineProfile(profile) = output.kind {
-            return Ok(*profile);
-        }
-        return Err(CoreError::Manifest(
-            "configuration did not produce a machine profile".into(),
-        ));
+        );
     }
-    MachineProfile::parse(
+    MachineProfile::parse_section(
         &std::fs::read_to_string(path)?,
         ManifestFormat::from_path(path)?,
+        &parse_options,
     )
 }
 
@@ -1520,6 +1562,7 @@ fn resume_command(
     project: Option<&Path>,
     run_id: &str,
     profile_path: &Path,
+    effective_section: Option<&str>,
 ) -> Outcome<Vec<String>> {
     let mut command = vec![
         std::env::current_exe()?.to_string_lossy().into_owned(),
@@ -1538,11 +1581,29 @@ fn resume_command(
         pub_key,
         reboot_policy,
         resume_on_boot,
+        section,
         ..
     } = &cli.command
     else {
         unreachable!("expected apply command");
     };
+    if let Some(sec) = effective_section.or(section.as_deref()) {
+        command.extend(["--section".into(), sec.to_owned()]);
+    }
+    // Preserve CLI feed trust keys so a resumed run still verifies feeds.
+    for feed_pubkey in &cli.feed_pubkeys {
+        let normalized =
+            if feed_pubkey.starts_with("vaelget-ed25519:") || feed_pubkey.starts_with("ed25519:") {
+                feed_pubkey.clone()
+            } else if std::path::Path::new(feed_pubkey).exists() {
+                std::path::absolute(feed_pubkey)?
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                feed_pubkey.clone()
+            };
+        command.extend(["--feed-pubkey".into(), normalized]);
+    }
     for (flag, path) in [
         ("--root", cli.root.as_deref()),
         ("--project", project),
@@ -1756,6 +1817,7 @@ mod tests {
                 boot_id: None,
                 resume_scope: None,
                 target_triple: "linux-x86_64-gnu".into(),
+                profile_section: None,
             };
             let step = DscStepRecord {
                 run_id: id.into(),

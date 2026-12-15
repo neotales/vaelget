@@ -497,3 +497,353 @@ fn machine_config_plain_object_and_file() {
             .contains("vget apply")
     );
 }
+
+#[test]
+fn machine_section_source_extracts_default_and_named_exports() {
+    use vaelget_core::InstallScope;
+    use vaelget_manifest::{DesiredPackageSource, MachineParseOptions};
+    use vaelget_script::{ConfigEvalContext, ScriptOptions, eval_machine_section_source};
+
+    // Default export with sibling host fields + concise packages (.vts and .js).
+    for name in ["workspace.vts", "workspace.js"] {
+        let src = br#"
+export default {
+  name: "workspace",
+  tasks: { bootstrap: "true" },
+  env: { EDITOR: "nvim" },
+  packages: ["ripgrep@14.1.0", "brew:jq"],
+};
+"#;
+        let profile = eval_machine_section_source(
+            name,
+            src,
+            &BTreeMap::new(),
+            &ConfigEvalContext::default(),
+            &MachineParseOptions::default().with_section("packages"),
+            &ScriptOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(profile.packages.len(), 2, "{name}");
+        assert_eq!(profile.packages[0].id.as_str(), "ripgrep");
+        assert_eq!(profile.packages[0].version.as_deref(), Some("14.1.0"));
+        assert!(matches!(
+            &profile.packages[1].source,
+            DesiredPackageSource::Ospm { provider, package }
+            if provider.as_str() == "brew" && package == "jq"
+        ));
+    }
+
+    // Named `packages` export, no section.
+    let src = br#"export const packages = ["ripgrep@1.0.0"];"#;
+    let profile = eval_machine_section_source(
+        "workspace.vts",
+        src,
+        &BTreeMap::new(),
+        &ConfigEvalContext::default(),
+        &MachineParseOptions::default(),
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(profile.packages.len(), 1);
+    assert_eq!(profile.packages[0].id.as_str(), "ripgrep");
+
+    // Named `vaelget` export, no section.
+    let src = br#"export const vaelget = { packages: ["jq@1.0.0"] };"#;
+    let profile = eval_machine_section_source(
+        "workspace.js",
+        src,
+        &BTreeMap::new(),
+        &ConfigEvalContext::default(),
+        &MachineParseOptions::default(),
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(profile.packages[0].id.as_str(), "jq");
+
+    // `--section deploy.packages` via a named `deploy` export.
+    let src = br#"export const deploy = { packages: ["ripgrep@2.0.0"] };"#;
+    let profile = eval_machine_section_source(
+        "workspace.vts",
+        src,
+        &BTreeMap::new(),
+        &ConfigEvalContext::default(),
+        &MachineParseOptions::default().with_section("deploy.packages"),
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(profile.packages[0].id.as_str(), "ripgrep");
+    assert_eq!(profile.packages[0].version.as_deref(), Some("2.0.0"));
+
+    // `--section deploy.packages` via default-export traversal.
+    let src = br#"export default { deploy: { packages: ["jq"] } };"#;
+    let profile = eval_machine_section_source(
+        "workspace.vts",
+        src,
+        &BTreeMap::new(),
+        &ConfigEvalContext::default(),
+        &MachineParseOptions::default().with_section("deploy.packages"),
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(profile.packages[0].id.as_str(), "jq");
+
+    // Factory export receives ctx.vars; default scope comes from parse options.
+    let src = r#"export default (ctx) => ({ packages: [`${ctx.vars.tool}@1.0.0`] });"#;
+    let ctx = ConfigEvalContext {
+        vars: BTreeMap::from([("tool".to_owned(), "ripgrep".to_owned())]),
+        ..Default::default()
+    };
+    let profile = eval_machine_section_source(
+        "workspace.vts",
+        src.as_bytes(),
+        &BTreeMap::new(),
+        &ctx,
+        &MachineParseOptions::default().with_default_scope(InstallScope::Project),
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(profile.packages[0].id.as_str(), "ripgrep");
+    assert_eq!(profile.defaults.scope, InstallScope::Project);
+}
+
+#[test]
+fn machine_section_source_fails_closed_on_unknown_fields_and_foreign_modules() {
+    use vaelget_manifest::MachineParseOptions;
+    use vaelget_script::{ConfigEvalContext, ScriptOptions, eval_machine_section_source};
+
+    // Unknown field inside the extracted packages subtree must fail closed.
+    let src = br#"export const packages = [{ id: "ripgrep", bogusField: true }];"#;
+    assert!(
+        eval_machine_section_source(
+            "workspace.vts",
+            src,
+            &BTreeMap::new(),
+            &ConfigEvalContext::default(),
+            &MachineParseOptions::default().with_section("packages"),
+            &ScriptOptions::default(),
+        )
+        .is_err()
+    );
+
+    // Missing --section target must fail closed.
+    let src = br#"export default { packages: ["ripgrep"] };"#;
+    assert!(
+        eval_machine_section_source(
+            "workspace.vts",
+            src,
+            &BTreeMap::new(),
+            &ConfigEvalContext::default(),
+            &MachineParseOptions::default().with_section("deploy.packages"),
+            &ScriptOptions::default(),
+        )
+        .is_err()
+    );
+
+    // Foreign host-only module import: fail closed with an actionable hint.
+    let src = br#"
+import { something } from "vael:hearth";
+export default { packages: ["ripgrep"] };
+"#;
+    let err = eval_machine_section_source(
+        "workspace.vts",
+        src,
+        &BTreeMap::new(),
+        &ConfigEvalContext::default(),
+        &MachineParseOptions::default().with_section("packages"),
+        &ScriptOptions::default(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("host-specific modules are unavailable in standalone vget"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn concise_default_profile_is_machine_via_eval_config_output() {
+    use vaelget_script::{
+        ConfigEvalContext, ConfigOutputKind, ScriptOptions, eval_config_output_source,
+    };
+
+    let src = br#"export default { name: "myapp", packages: ["ripgrep@14.1.0", "brew:jq"] };"#;
+    let out = eval_config_output_source(
+        "workspace.vts",
+        src,
+        &BTreeMap::new(),
+        &ConfigEvalContext::default(),
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+    let ConfigOutputKind::MachineProfile(profile) = out.kind else {
+        panic!("expected machine profile");
+    };
+    assert_eq!(profile.packages.len(), 2);
+
+    // Bundle detection must not be stolen by the concise-profile path.
+    let bundle_src = br#"export default defineBundle({ packages: [{ manifest: { package: { id: "a", version: "1.0.0" } } }] });"#;
+    let out = eval_config_output_source(
+        "vpkg.ts",
+        bundle_src,
+        &BTreeMap::new(),
+        &ConfigEvalContext::default(),
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+    assert!(matches!(out.kind, ConfigOutputKind::Bundle(_)));
+
+    // definePackages identity helper works in section mode.
+    let src = br#"
+import { definePackages } from "vaelget:config";
+export const packages = definePackages(["ripgrep@1.0.0"]);
+"#;
+    let profile = vaelget_script::eval_machine_section_source(
+        "workspace.vts",
+        src,
+        &BTreeMap::new(),
+        &ConfigEvalContext::default(),
+        &vaelget_manifest::MachineParseOptions::default().with_section("packages"),
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(profile.packages[0].id.as_str(), "ripgrep");
+}
+
+#[test]
+fn config_helpers_with_vts_and_vjs_extensions_resolve() {
+    let helpers = BTreeMap::from([
+        (
+            "helper.vts".to_owned(),
+            b"export const named: string = \"ripgrep\";\nexport default \"jq\";\n".to_vec(),
+        ),
+        (
+            "helper2.vjs".to_owned(),
+            b"export const named2 = \"fd\";\nexport default \"bat\";\n".to_vec(),
+        ),
+    ]);
+    let src = br#"
+import helperDefault, { named } from "./helper.vts";
+import helper2Default, { named2 } from "./helper2.vjs";
+export default {
+  packages: [
+    `${named}@1.0.0`,
+    `${helperDefault}@1.7.0`,
+    `${named2}@1.0.0`,
+    `${helper2Default}@0.24.0`,
+  ],
+};
+"#;
+    let out = eval_config_output_source(
+        "workspace.vts",
+        src,
+        &helpers,
+        &ConfigEvalContext::default(),
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+    let ConfigOutputKind::MachineProfile(profile) = out.kind else {
+        panic!("expected machine profile");
+    };
+    let ids: Vec<&str> = profile.packages.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, vec!["ripgrep", "jq", "fd", "bat"]);
+
+    // Dynamic import with a .vts specifier also resolves.
+    let src = br#"
+const mod = await import("./helper.vts");
+export default { packages: [`${mod.named}@2.0.0`, `${mod.default}@2.0.0`] };
+"#;
+    let out = eval_config_output_source(
+        "workspace.vts",
+        src,
+        &helpers,
+        &ConfigEvalContext::default(),
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+    let ConfigOutputKind::MachineProfile(profile) = out.kind else {
+        panic!("expected machine profile");
+    };
+    assert_eq!(profile.packages.len(), 2);
+}
+
+#[test]
+fn define_packages_default_map_and_factory_classify_as_machine_profile() {
+    use vaelget_manifest::DesiredPackageSource;
+
+    // Default-exported map (the M9 regression).
+    let src = br#"
+import { definePackages } from "vaelget:config";
+export default definePackages({ ripgrep: "1.0.0", jq: { provider: "brew" } });
+"#;
+    let out = eval_config_output_source(
+        "workspace.vts",
+        src,
+        &BTreeMap::new(),
+        &ConfigEvalContext::default(),
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+    let ConfigOutputKind::MachineProfile(profile) = out.kind else {
+        panic!("expected machine profile, got {:?}", out.kind);
+    };
+    assert_eq!(profile.packages.len(), 2);
+    let ripgrep = profile
+        .packages
+        .iter()
+        .find(|p| p.id.as_str() == "ripgrep")
+        .unwrap();
+    assert_eq!(ripgrep.version.as_deref(), Some("1.0.0"));
+    let jq = profile
+        .packages
+        .iter()
+        .find(|p| p.id.as_str() == "jq")
+        .unwrap();
+    assert!(
+        matches!(&jq.source, DesiredPackageSource::Ospm { provider, .. } if provider.as_str() == "brew")
+    );
+
+    // Factory returning a map, and array form, both classify the same way.
+    for src in [
+        &br#"
+import { definePackages } from "vaelget:config";
+export default definePackages(() => ({ ripgrep: "1.0.0" }));
+"#[..],
+        &br#"
+import { definePackages } from "vaelget:config";
+export default definePackages(["ripgrep@1.0.0"]);
+"#[..],
+        &br#"
+import { definePackages } from "vaelget:config";
+export default definePackages(async () => ["ripgrep@1.0.0"]);
+"#[..],
+    ] {
+        let out = eval_config_output_source(
+            "workspace.vts",
+            src,
+            &BTreeMap::new(),
+            &ConfigEvalContext::default(),
+            &ScriptOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            matches!(out.kind, ConfigOutputKind::MachineProfile(_)),
+            "expected machine profile for {src:?}"
+        );
+    }
+
+    // `export const packages = definePackages(map)` unwraps in section mode.
+    let src = br#"
+import { definePackages } from "vaelget:config";
+export const packages = definePackages({ ripgrep: "1.0.0", jq: "1.7.0" });
+"#;
+    let profile = vaelget_script::eval_machine_section_source(
+        "workspace.vts",
+        src,
+        &BTreeMap::new(),
+        &ConfigEvalContext::default(),
+        &vaelget_manifest::MachineParseOptions::default().with_section("packages"),
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(profile.packages.len(), 2);
+}

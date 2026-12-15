@@ -24,12 +24,12 @@ use crate::pipeline::{
     BinaryInstall, CompiledPackage, PackageSource, PrepareOptions, prepare_binary, prepare_package,
 };
 use crate::safety::{
-    atomic_write_bytes, ensure_removable_permissions, resolve_contained_file,
-    verify_no_symlinks_path,
+    atomic_write_bytes, ensure_removable_permissions, is_symlink_or_reparse,
+    resolve_contained_file, verify_no_symlinks_from_anchor, verify_no_symlinks_path,
 };
 use crate::{
     InstallReport, deregister_slot_owner_locked, execute_plan_with_commit,
-    remove_empty_directory_tree, revert_artifact, slot_owner_key,
+    remove_empty_directory_tree, remove_package_dir_nonrecursive, revert_artifact, slot_owner_key,
 };
 
 /// Result returned by [`install_side_by_side`] and [`install_binary_side_by_side`].
@@ -39,6 +39,151 @@ pub struct SideBySideInstallReport {
     pub version: InstalledVersion,
     /// Underlying transactional install report for the versioned slot.
     pub report: InstallReport,
+}
+
+/// Resolved binary and managed environment directories for a project scope.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProjectEnvPaths {
+    /// Ordered `<vael_data_home>/installs/vpkg/<id>/<version>/bin` directories to prepend to `PATH`.
+    pub bin_dirs: Vec<PathBuf>,
+    /// Managed environment directories (`<version_dir>/env`) for active project packages.
+    pub env_dirs: Vec<PathBuf>,
+}
+
+/// Lexically normalizes a path (resolving `.`/`..` components) without
+/// touching the filesystem or following symlinks.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn reject_symlink_component(path: &Path) -> Outcome<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if is_symlink_or_reparse(&meta) => Err(CoreError::Installer(format!(
+            "refusing symlinked project environment directory {}",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(CoreError::Io(e)),
+    }
+}
+
+/// Resolves active versioned `bin` and `env` directories for `InstallScope::Project`
+/// from a journal (such as `vaelget_state::StateStore`), matching Vaelget's shared
+/// `$VAEL_DATA_HOME` / `~/.local/share/vael/installs/vpkg/<id>/<version>/` store layout.
+///
+/// Ordering is deterministic (journal order) and deduplicated. The result never
+/// includes `~/.local/bin` or host shims.
+/// Returned paths are validated at resolution time, but directories are not
+/// pinned for later PATH activation or subsequent shell process lifetimes.
+pub fn resolve_project_env_paths(
+    journal: &impl InstallJournal,
+    os: TargetOs,
+    bases: &PlatformEnvBases,
+    sandbox_root: Option<&Path>,
+    project_root: Option<&Path>,
+) -> Outcome<ProjectEnvPaths> {
+    let scope = InstallScope::Project;
+    let mut bin_dirs: Vec<PathBuf> = Vec::new();
+    let mut env_dirs: Vec<PathBuf> = Vec::new();
+    let push_unique = |list: &mut Vec<PathBuf>, item: PathBuf| {
+        if !list.contains(&item) {
+            list.push(item);
+        }
+    };
+
+    // Trusted anchor for the full-ancestor walk: the sandbox root itself, or
+    // (outside a sandbox) the resolved vael data home. Every component from
+    // the anchor down through `vael`/`installs`/`vpkg`/<id>/<version>/`bin`|
+    // `env` must not be a symlink; checking only the slot, its parent, or the
+    // final `bin`/`env` would let an intermediate symlink escape the store.
+    let anchor = match sandbox_root {
+        Some(root) => {
+            reject_symlink_component(root)?;
+            root.to_path_buf()
+        }
+        None => {
+            let vael_data_home = PlatformRoots::vael_data_home(os, bases, None)?;
+            reject_symlink_component(&vael_data_home)?;
+            vael_data_home
+        }
+    };
+
+    for version in journal.list_versions(None, Some(scope))? {
+        if version.active {
+            let id = PackageId::new(&version.id)?;
+            let expected = PlatformRoots::version_dir_with_project(
+                scope,
+                os,
+                bases,
+                &id,
+                &version.version,
+                sandbox_root,
+                project_root,
+            )?;
+            // Also derive via resolve_versioned_with_project so the canonical
+            // slot is checked against the full versioned roots layout.
+            let versioned = PlatformRoots::resolve_versioned_with_project(
+                scope,
+                os,
+                bases,
+                &id,
+                &version.version,
+                sandbox_root,
+                project_root,
+            )?;
+            let expected_bin = versioned.get(SafeRoot::Bin).to_path_buf();
+            let install_dir = PathBuf::from(&version.install_dir);
+            if normalize_lexical(&install_dir) != normalize_lexical(&expected)
+                || install_dir.join("bin") != expected_bin
+                    && normalize_lexical(&install_dir.join("bin"))
+                        != normalize_lexical(&expected_bin)
+            {
+                return Err(CoreError::Installer(format!(
+                    "journal install_dir for {}@{} does not match canonical project slot",
+                    id, version.version
+                )));
+            }
+            verify_no_symlinks_from_anchor(&anchor, &install_dir)?;
+            verify_no_symlinks_from_anchor(&anchor, &install_dir.join("bin"))?;
+            verify_no_symlinks_from_anchor(&anchor, &install_dir.join("env"))?;
+            push_unique(&mut bin_dirs, install_dir.join("bin"));
+            push_unique(&mut env_dirs, install_dir.join("env"));
+        }
+    }
+    for package in journal.list_installed_packages(Some(scope))? {
+        let id = PackageId::new(&package.id)?;
+        let versioned = PlatformRoots::resolve_versioned_with_project(
+            scope,
+            os,
+            bases,
+            &id,
+            &package.version,
+            sandbox_root,
+            project_root,
+        )?;
+        let bin_dir = versioned.get(SafeRoot::Bin).to_path_buf();
+        let env_dir = versioned.get(SafeRoot::Env).to_path_buf();
+        // Same full-ancestor walk as the journal loop above: the fallback
+        // must reject symlinks at every component, not only final bin/env.
+        verify_no_symlinks_from_anchor(&anchor, &bin_dir)?;
+        verify_no_symlinks_from_anchor(&anchor, &env_dir)?;
+        push_unique(&mut bin_dirs, bin_dir);
+        push_unique(&mut env_dirs, env_dir);
+    }
+
+    Ok(ProjectEnvPaths { bin_dirs, env_dirs })
 }
 
 /// Removes every `PATH` entry naming `dir`, comparing canonical paths when available.
@@ -454,7 +599,7 @@ pub fn uninstall_version_with_project<J: InstallJournal>(
             && matches!(scope, InstallScope::Project | InstallScope::User)
             && let Some(package_dir) = ver_dir.parent()
         {
-            remove_empty_directory_tree(package_dir, 0)?;
+            remove_package_dir_nonrecursive(package_dir);
         }
 
         journal.remove_version(id, version, scope)?;
@@ -504,6 +649,15 @@ pub fn uninstall_version_with_project<J: InstallJournal>(
     Ok(removed)
 }
 
+fn windows_bin_stem(bin_name: &str) -> &str {
+    let lower = bin_name.to_ascii_lowercase();
+    if lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat") {
+        &bin_name[..bin_name.len() - 4]
+    } else {
+        bin_name
+    }
+}
+
 fn write_version_shim(
     shim_dir: &Path,
     bin_name: &str,
@@ -519,13 +673,16 @@ fn write_version_shim(
     }
 
     if target_os == TargetOs::Windows {
-        let stem = bin_name
-            .strip_suffix(".exe")
-            .or_else(|| bin_name.strip_suffix(".EXE"))
-            .unwrap_or(bin_name);
+        if target_str.contains('"') {
+            return Err(CoreError::Installer(
+                "versioned binary path contains quotes".to_owned(),
+            ));
+        }
+        let stem = windows_bin_stem(bin_name);
         let shim_name = validate_filename(&format!("{stem}.cmd"))?;
         let shim_path = resolve_contained_file(shim_dir, Path::new(&shim_name), created_dirs)?;
-        let body = format!("@echo off\r\n\"{target_str}\" %*\r\n");
+        let escaped = target_str.replace('%', "%%");
+        let body = format!("@echo off\r\n\"{escaped}\" %*\r\n");
         let _ = atomic_write_bytes(&shim_path, body.as_bytes(), false, true)?;
     } else {
         let shim_path = resolve_contained_file(shim_dir, Path::new(bin_name), created_dirs)?;
@@ -538,10 +695,7 @@ fn write_version_shim(
 
 fn remove_shim_file(shim_dir: &Path, bin_name: &str, target_os: TargetOs) -> Outcome<()> {
     let filename = if target_os == TargetOs::Windows {
-        let stem = bin_name
-            .strip_suffix(".exe")
-            .or_else(|| bin_name.strip_suffix(".EXE"))
-            .unwrap_or(bin_name);
+        let stem = windows_bin_stem(bin_name);
         validate_filename(&format!("{stem}.cmd"))?
     } else {
         validate_filename(bin_name)?

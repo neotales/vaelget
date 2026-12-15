@@ -9,7 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
-neotales-exec = "0.0.0-alpha.3"
+neotales-exec = "0.1.2"
 neotales-ospm = { path = "../../vendor/rs-ospm/ospm", features = ["all"] }
 neotales-ospm-core = { path = "../../vendor/rs-ospm/core" }
 serde = { version = "1", features = ["derive"] }

@@ -26,6 +26,7 @@ fn dsc_checkpoint_lifecycle_and_atomic_creation() {
         boot_id: None,
         resume_scope: None,
         target_triple: "linux-x86_64-gnu".into(),
+        profile_section: Some("deploy.packages".into()),
     };
     let mut step = DscStepRecord {
         run_id: run.run_id.clone(),
@@ -659,4 +660,40 @@ fn side_by_side_versions_journal_roundtrip_and_activation() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn v5_database_without_profile_section_migrates_and_preserves_section() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("v5-old.sqlite");
+    drop(StateStore::open(&db).unwrap());
+    // Downgrade to the pre-profile_section v5 shape.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "DROP TABLE dsc_runs; CREATE TABLE dsc_runs(run_id TEXT NOT NULL PRIMARY KEY,profile_id TEXT NOT NULL,profile_sha256 TEXT NOT NULL,profile_path TEXT,status TEXT NOT NULL,reboot_policy TEXT NOT NULL,reboot_reason TEXT,started_at TEXT NOT NULL,updated_at TEXT NOT NULL,boot_id TEXT,resume_scope TEXT,target_triple TEXT NOT NULL);",
+    )
+    .unwrap();
+    drop(conn);
+    let mut store = StateStore::open(&db).unwrap();
+    let run = DscRunRecord {
+        run_id: "run-section".into(),
+        profile_id: "profile".into(),
+        profile_sha256: "hash".into(),
+        profile_path: Some("profile.yaml".into()),
+        status: DscRunStatus::Running,
+        reboot_policy: "defer".into(),
+        reboot_reason: None,
+        started_at: "1".into(),
+        updated_at: "1".into(),
+        boot_id: None,
+        resume_scope: None,
+        target_triple: "linux-x86_64-gnu".into(),
+        profile_section: Some("deploy.packages".into()),
+    };
+    store.create_dsc_run(&run, &[]).unwrap();
+    assert_eq!(store.get_dsc_run("run-section").unwrap().unwrap().0, run);
+    drop(store);
+    // Reopening the ALTER-migrated database also succeeds.
+    let store = StateStore::open(&db).unwrap();
+    assert_eq!(store.list_dsc_runs().unwrap(), vec![run]);
 }

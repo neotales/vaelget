@@ -564,15 +564,29 @@ fn rewritten_old_registry_manifest_cannot_hide_new_demands() {
     f.publish("tool", "1.0.0", &[], "");
     f.ok(&["-y", "install", "tool"]);
     f.publish("tool", "1.1.0", &[], "reboot_required = true");
-    let index = f.registry.join("index/t/tool.toml");
-    let text = fs::read_to_string(&index).unwrap();
-    let changed = text.replacen(
-        "[[install.bins]]",
-        "[install]\nreboot_required = true\n\n[[install.bins]]",
-        1,
-    );
+    let manifest_path = f.registry.join("packages/tool/1.0.0/manifest.json");
+    let text = fs::read_to_string(&manifest_path).unwrap();
+    let mut doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+    doc["install"]["reboot_required"] = serde_json::json!(true);
+    let changed = serde_json::to_string_pretty(&doc).unwrap();
     assert_ne!(text, changed);
-    fs::write(index, changed).unwrap();
+    let new_manifest_sha = vaelget_core::sha256_hex(changed.as_bytes());
+    fs::write(&manifest_path, changed.as_bytes()).unwrap();
+
+    let shard_path = f.registry.join("index/to/ol/tool.ndjson");
+    let shard_text = fs::read_to_string(&shard_path).unwrap();
+    let updated_shard: String = shard_text
+        .lines()
+        .map(|line| {
+            let mut v: serde_json::Value = serde_json::from_str(line).unwrap();
+            if v["version"] == "1.0.0" {
+                v["manifest_sha256"] = serde_json::json!(new_manifest_sha);
+                v["sha256"] = serde_json::json!(new_manifest_sha);
+            }
+            serde_json::to_string(&v).unwrap() + "\n"
+        })
+        .collect();
+    fs::write(&shard_path, updated_shard).unwrap();
     let out = f.run(&["upgrade", "tool"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("demands"));
@@ -700,7 +714,7 @@ fn uninstall_script_with_privileged_module_is_rejected_in_root_sandbox() {
     fs::write(dir.join("bin/tool"), b"portable payload").unwrap();
     fs::write(
         dir.join("scripts/uninstall.ts"),
-        "import { writeTextFile } from 'vael:fs'; export function uninstall(vg) { writeTextFile('/tmp/vget-test', 'ran'); }",
+        "import { writeTextFile } from 'vael:fs'; export async function uninstall(vg) { await writeTextFile('/tmp/vget-test', 'ran'); }",
     )
     .unwrap();
     fs::write(dir.join("vpkg.toml"), "[package]\nid = \"privileged-script-tool\"\nversion = \"1.0.0\"\n[demands]\nscript = true\nscript_modules = [\"vael:fs\"]\n[install]\nuninstall_script = \"scripts/uninstall.ts\"\nbins = [{ src = \"bin/tool\", name = \"privileged-script-tool\" }]\n").unwrap();
@@ -894,10 +908,14 @@ fn registry_manifest_mismatch_is_rejected_before_installation() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let index = registry.join("index/s/scope-fixture.toml");
-    let text = fs::read_to_string(&index).unwrap();
+    let manifest_json = registry.join("packages/scope-fixture/1.0.0/manifest.json");
+    let text = fs::read_to_string(&manifest_json).unwrap();
     assert!(text.contains("Scope fixture"));
-    fs::write(&index, text.replace("Scope fixture", "Tampered fixture")).unwrap();
+    fs::write(
+        &manifest_json,
+        text.replace("Scope fixture", "Tampered fixture"),
+    )
+    .unwrap();
     let root = tmp.path().join("root");
     for action in ["install", "plan"] {
         let out = Command::new(vget_bin())
@@ -2201,8 +2219,8 @@ fn gated_script_modules_scheduled_tasks_and_config_auto_accept_work_end_to_end()
         format!(
             r#"
 import {{ writeTextFile }} from "vael:fs";
-export function install(vg) {{
-  writeTextFile("{escaped_probe}", "accepted-ok");
+export async function install(vg) {{
+  await writeTextFile("{escaped_probe}", "accepted-ok");
   vg.installBin("bin/fstool", "fstool");
   vg.installDesktopIcon({{ name: "FS Tool", exec: "bin:fstool" }});
   vg.installMenuEntry({{ name: "FS Tool", exec: "bin:fstool" }});
@@ -2948,4 +2966,1114 @@ fn multi_target_vpkg_bundle_validate_render_pack_publish_resolve_and_install() {
             .join("user/config/forge-linux-x86_64/forge.toml")
             .is_file()
     );
+}
+
+#[test]
+fn uninstall_dry_run_all_versions_update_alias_dependency_upgrade_and_windows_env() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("sandbox-root");
+    let reg = tmp.path().join("registry");
+    assert!(
+        Command::new(vget_bin())
+            .args(["registry", "init"])
+            .arg(&reg)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let make_and_publish = |id: &str, version: &str, dep: Option<(&str, &str)>| {
+        let dir = tmp.path().join(format!("{id}-{version}"));
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::write(
+            dir.join(format!("bin/{id}")),
+            format!("#!/bin/sh\necho {id}-{version}\n"),
+        )
+        .unwrap();
+        let dep_block = match dep {
+            Some((dep_id, req)) => {
+                format!("\n[[dependencies]]\nid = \"{dep_id}\"\nversion_req = \"{req}\"\n")
+            }
+            None => String::new(),
+        };
+        fs::write(
+            dir.join("vpkg.toml"),
+            format!(
+                "schema_version = 1\n[package]\nid = \"{id}\"\nversion = \"{version}\"\n{dep_block}[[install.bins]]\nsrc = \"bin/{id}\"\n"
+            ),
+        )
+        .unwrap();
+        let out = Command::new(vget_bin())
+            .args(["registry", "publish"])
+            .arg(&reg)
+            .arg(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "publish {id} {version} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    // Publish lib 1.0.0, lib 1.1.0, app 1.0.0 (^1.0.0 -> 1.0.0 when installed directly first), app 1.1.0 (>=1.1.0).
+    make_and_publish("libx", "1.0.0", None);
+    make_and_publish("appx", "1.0.0", Some(("libx", "^1.0.0")));
+
+    // Install local-only package not in registry to verify `outdated` and `update --all` skip it.
+    let local_bin = tmp.path().join("localonly");
+    fs::write(&local_bin, b"#!/bin/sh\necho local\n").unwrap();
+    assert!(
+        Command::new(vget_bin())
+            .arg("--root")
+            .arg(&root)
+            .args(["install-bin"])
+            .arg(&local_bin)
+            .args(["--id", "local-only", "--version", "1.0.0"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Pin libx 1.0.0 via local vpkg dir first so appx 1.0.0 stays on libx 1.0.0, then publish 1.1.0s.
+    let libx10_dir = tmp.path().join("libx-1.0.0");
+    assert!(
+        Command::new(vget_bin())
+            .arg("--root")
+            .arg(&root)
+            .args(["install"])
+            .arg(&libx10_dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let appx10_dir = tmp.path().join("appx-1.0.0");
+    assert!(
+        Command::new(vget_bin())
+            .arg("--root")
+            .arg(&root)
+            .args(["install"])
+            .arg(&appx10_dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    make_and_publish("libx", "1.1.0", None);
+    make_and_publish("appx", "1.1.0", Some(("libx", ">=1.1.0")));
+
+    // 1. `vget outdated` skips `local-only` cleanly and lists `libx` and `appx`.
+    let outdated = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .arg("--registry")
+        .arg(&reg)
+        .args(["--json", "outdated"])
+        .output()
+        .unwrap();
+    assert!(
+        outdated.status.success(),
+        "outdated failed: {}",
+        String::from_utf8_lossy(&outdated.stderr)
+    );
+    let outdated_stdout = String::from_utf8_lossy(&outdated.stdout);
+    assert!(outdated_stdout.contains("libx"));
+    assert!(outdated_stdout.contains("appx"));
+
+    // 2. `vget --dry-run upgrade appx` reports planned upgrade without modifying disk.
+    let dry_up = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .arg("--registry")
+        .arg(&reg)
+        .args(["--dry-run", "update", "appx"])
+        .output()
+        .unwrap();
+    assert!(
+        dry_up.status.success(),
+        "dry-run update failed: {}",
+        String::from_utf8_lossy(&dry_up.stderr)
+    );
+    assert!(String::from_utf8_lossy(&dry_up.stdout).contains("[dry-run] would upgrade"));
+    let list_before = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["list"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&list_before.stdout).contains("appx 1.0.0"));
+
+    // 3. `vget update appx` upgrades required `libx` (1.0.0 -> 1.1.0) and `appx` (1.0.0 -> 1.1.0) cleanly.
+    let up_app = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .arg("--registry")
+        .arg(&reg)
+        .args(["update", "appx"])
+        .output()
+        .unwrap();
+    assert!(
+        up_app.status.success(),
+        "update appx failed: {}",
+        String::from_utf8_lossy(&up_app.stderr)
+    );
+    let list_after = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["list"])
+        .output()
+        .unwrap();
+    let after_str = String::from_utf8_lossy(&list_after.stdout);
+    assert!(after_str.contains("libx 1.1.0"), "{after_str}");
+    assert!(after_str.contains("appx 1.1.0"), "{after_str}");
+
+    // 4. `vget --dry-run uninstall --cascade libx` leaves everything intact.
+    let dry_un = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["--dry-run", "uninstall", "--cascade", "libx"])
+        .output()
+        .unwrap();
+    assert!(
+        dry_un.status.success(),
+        "dry-run uninstall failed: {}",
+        String::from_utf8_lossy(&dry_un.stderr)
+    );
+    assert!(String::from_utf8_lossy(&dry_un.stdout).contains("[dry-run] would uninstall"));
+    assert!(root.join("user/bin/libx").is_file());
+    assert!(root.join("user/bin/appx").is_file());
+
+    // 5. Real `vget update --all` succeeds cleanly even with `local-only` installed.
+    let up_all = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .arg("--registry")
+        .arg(&reg)
+        .args(["update", "--all"])
+        .output()
+        .unwrap();
+    assert!(
+        up_all.status.success(),
+        "update --all failed: {}",
+        String::from_utf8_lossy(&up_all.stderr)
+    );
+
+    // 6. Side-by-side multi-version uninstall hints & `--all-versions` cleanup.
+    let sbs_bin = tmp.path().join("tool");
+    fs::write(&sbs_bin, b"#!/bin/sh\necho sbs\n").unwrap();
+    for ver in ["1.0.0", "2.0.0"] {
+        assert!(
+            Command::new(vget_bin())
+                .arg("--root")
+                .arg(&root)
+                .args(["install-bin"])
+                .arg(&sbs_bin)
+                .args(["--id", "sbs-app", "--version", ver, "--side-by-side"])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let hint_err = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["uninstall", "sbs-app"])
+        .output()
+        .unwrap();
+    assert!(!hint_err.status.success());
+    let err_txt = String::from_utf8_lossy(&hint_err.stderr);
+    assert!(err_txt.contains("--all-versions"), "{err_txt}");
+    assert!(err_txt.contains("--version"), "{err_txt}");
+
+    for flag in ["-a", "--all"] {
+        let dry_sbs = Command::new(vget_bin())
+            .arg("--root")
+            .arg(&root)
+            .args(["--dry-run", "uninstall", "sbs-app", flag])
+            .output()
+            .unwrap();
+        assert!(dry_sbs.status.success(), "dry-run {flag} failed");
+        assert!(root.join("user/bin/tool").is_file());
+    }
+
+    let rem_sbs = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["uninstall", "sbs-app", "--all-versions"])
+        .output()
+        .unwrap();
+    assert!(
+        rem_sbs.status.success(),
+        "uninstall --all-versions failed: {}",
+        String::from_utf8_lossy(&rem_sbs.stderr)
+    );
+    assert!(!root.join("user/bin/tool").exists());
+
+    // 7. `vget --os windows env` defaults to PowerShell output and `which` resolves `.exe`, `.cmd`, `.bat`.
+    let win_bin_dir = tmp.path().join("win-bin-pkg");
+    fs::create_dir_all(win_bin_dir.join("bin")).unwrap();
+    fs::write(win_bin_dir.join("bin/winapp.exe"), b"MZ").unwrap();
+    fs::write(win_bin_dir.join("bin/wincmd.cmd"), b"@echo off\r\n").unwrap();
+    fs::write(win_bin_dir.join("bin/winbat.bat"), b"@echo off\r\n").unwrap();
+    fs::write(
+        win_bin_dir.join("vpkg.toml"),
+        "[package]\nid = \"win-exts\"\nversion = \"1.0.0\"\n[install]\nbins = [\"bin/winapp\", \"bin/wincmd\", \"bin/winbat\"]\n",
+    )
+    .unwrap();
+    let win_inst = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["--os", "windows", "--arch", "x86_64", "-y", "install"])
+        .arg(&win_bin_dir)
+        .output()
+        .unwrap();
+    assert!(
+        win_inst.status.success(),
+        "windows sandbox install failed: {}",
+        String::from_utf8_lossy(&win_inst.stderr)
+    );
+    for (query, expected_suffix) in [
+        ("winapp", "winapp.exe"),
+        ("wincmd", "wincmd.cmd"),
+        ("winbat", "winbat.bat"),
+    ] {
+        let w = Command::new(vget_bin())
+            .arg("--root")
+            .arg(&root)
+            .args(["--os", "windows", "which", query])
+            .output()
+            .unwrap();
+        assert!(w.status.success(), "which {query} failed");
+        assert!(
+            String::from_utf8_lossy(&w.stdout)
+                .trim()
+                .ends_with(expected_suffix),
+            "expected {expected_suffix}, got {}",
+            String::from_utf8_lossy(&w.stdout)
+        );
+    }
+
+    let win_env = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["--os", "windows", "env"])
+        .output()
+        .unwrap();
+    assert!(win_env.status.success());
+    assert!(String::from_utf8_lossy(&win_env.stdout).contains("$env:PATH"));
+}
+
+#[test]
+fn registry_index_crawls_examples_with_cron_idempotency_and_signed_feed_verification() {
+    let tmp = tempdir().unwrap();
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let examples_dir = repo_root.join("examples");
+    let feed_dir = tmp.path().join("flat-feed");
+    let key_path = tmp.path().join("feed.key");
+    let pub_path = tmp.path().join("feed.pub");
+
+    // 1. Generate a feed signing keypair.
+    assert!(
+        Command::new(vget_bin())
+            .args(["keygen", "--out"])
+            .arg(&key_path)
+            .arg("--pub-out")
+            .arg(&pub_path)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // 2. Crawl `examples/` into a v2 canonical-JSON signed flat feed.
+    let idx1 = Command::new(vget_bin())
+        .args(["registry", "index"])
+        .arg(&examples_dir)
+        .arg("--out")
+        .arg(&feed_dir)
+        .args(["--name", "examples-feed", "--sign-key"])
+        .arg(&key_path)
+        .args(["--sign-packages", "--expires-in", "14d", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        idx1.status.success(),
+        "registry index failed: {}",
+        String::from_utf8_lossy(&idx1.stderr)
+    );
+    let rep1: serde_json::Value = serde_json::from_slice(&idx1.stdout).unwrap();
+    assert!(!rep1["indexed"].as_array().unwrap().is_empty());
+    assert_eq!(rep1["signed"], true);
+    assert!(rep1["expires_at"].as_str().is_some());
+    assert!(
+        rep1["skipped"].as_array().unwrap().iter().any(|s| s["path"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("machine-dsc")),
+        "machine-dsc profile should be cleanly skipped: {rep1}"
+    );
+    assert!(feed_dir.join("feed.json").is_file());
+    assert!(feed_dir.join("feed.json.sig").is_file());
+    assert!(feed_dir.join("catalog.ndjson.zst").is_file());
+    assert!(feed_dir.join("index/va/el/vael-cli.ndjson").is_file());
+    assert!(
+        feed_dir
+            .join("packages/vael-cli/1.0.0/manifest.json")
+            .is_file()
+    );
+    assert!(
+        feed_dir
+            .join("packages/vael-cli-linux-x86_64/1.0.0/vael-cli-linux-x86_64-1.0.0.vpkg.sig")
+            .is_file()
+    );
+
+    // 3. Full Merkle + signature verification passes with `--require-sig`.
+    let verify_ok = Command::new(vget_bin())
+        .args(["registry", "verify"])
+        .arg(&feed_dir)
+        .arg("--pubkey")
+        .arg(&pub_path)
+        .args(["--require-sig", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        verify_ok.status.success(),
+        "registry verify failed: {}",
+        String::from_utf8_lossy(&verify_ok.stderr)
+    );
+    let vrep: serde_json::Value = serde_json::from_slice(&verify_ok.stdout).unwrap();
+    assert_eq!(vrep["signature_verified"], true);
+    assert!(vrep["package_count"].as_u64().unwrap() >= 4);
+
+    // 4. Re-running `vget registry index` on unchanged tree is idempotent (cron-friendly).
+    let idx2 = Command::new(vget_bin())
+        .args(["registry", "index"])
+        .arg(&examples_dir)
+        .arg("--out")
+        .arg(&feed_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        idx2.status.success(),
+        "idempotent registry index failed: {}",
+        String::from_utf8_lossy(&idx2.stderr)
+    );
+    let rep2: serde_json::Value = serde_json::from_slice(&idx2.stdout).unwrap();
+    assert_eq!(rep2["indexed"].as_array().unwrap().len(), 0);
+    assert!(!rep2["unchanged"].as_array().unwrap().is_empty());
+
+    // Re-sign feed after idempotent check (`registry sign`).
+    let resign = Command::new(vget_bin())
+        .args(["registry", "sign"])
+        .arg(&feed_dir)
+        .arg("--key")
+        .arg(&key_path)
+        .args(["--expires-in", "7d"])
+        .output()
+        .unwrap();
+    assert!(
+        resign.status.success(),
+        "registry sign failed: {}",
+        String::from_utf8_lossy(&resign.stderr)
+    );
+
+    // 5. Search & sandboxed install with `--feed-pubkey` works end to end.
+    let search_out = Command::new(vget_bin())
+        .arg("--registry")
+        .arg(&feed_dir)
+        .arg("--feed-pubkey")
+        .arg(&pub_path)
+        .args(["registry", "search", "vael-cli", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        search_out.status.success(),
+        "search failed: {}",
+        String::from_utf8_lossy(&search_out.stderr)
+    );
+    let hits: serde_json::Value = serde_json::from_slice(&search_out.stdout).unwrap();
+    let hit_arr = hits.as_array().unwrap();
+    assert_eq!(hit_arr.len(), 6);
+    assert!(hit_arr.iter().any(|h| h["id"] == "vael-cli"));
+
+    let sandbox = tmp.path().join("sandbox");
+    let install_out = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&sandbox)
+        .arg("--registry")
+        .arg(&feed_dir)
+        .arg("--feed-pubkey")
+        .arg(&pub_path)
+        .args(["-y", "install", "vael-cli", "--verify-sig", "--pubkey"])
+        .arg(&pub_path)
+        .output()
+        .unwrap();
+    assert!(
+        install_out.status.success(),
+        "signed-feed install failed: {}",
+        String::from_utf8_lossy(&install_out.stderr)
+    );
+    assert!(sandbox.join("user/bin/vael-cli").is_file() || sandbox.join("user/bin").exists());
+
+    // 6. Tampering with `feed.json` causes `--feed-pubkey` and `registry verify` to fail closed.
+    let raw_feed = fs::read_to_string(feed_dir.join("feed.json")).unwrap();
+    fs::write(
+        feed_dir.join("feed.json"),
+        raw_feed.replace("examples-feed", "tampered-feed"),
+    )
+    .unwrap();
+    assert!(
+        !Command::new(vget_bin())
+            .arg("--registry")
+            .arg(&feed_dir)
+            .arg("--feed-pubkey")
+            .arg(&pub_path)
+            .args(["registry", "search"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        !Command::new(vget_bin())
+            .args(["registry", "verify"])
+            .arg(&feed_dir)
+            .arg("--pubkey")
+            .arg(&pub_path)
+            .arg("--require-sig")
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn registry_index_consolidates_multi_format_precedence_to_canonical_json() {
+    let tmp = tempdir().unwrap();
+    let curated = tmp.path().join("curated");
+    let feed = tmp.path().join("feed");
+
+    // Package A: directory has both `vpkg.vts` (wins) and stale `vpkg.toml`!
+    let pkg_a = curated.join("alpha");
+    fs::create_dir_all(pkg_a.join("bin")).unwrap();
+    fs::write(pkg_a.join("bin/alpha"), b"#!/bin/sh\necho alpha\n").unwrap();
+    fs::write(
+        pkg_a.join("vpkg.toml"),
+        "[package]\nid = \"stale-toml\"\nversion = \"0.0.1\"\n[install]\nbin = \"bin/alpha\"\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_a.join("vpkg.vts"),
+        r#"
+export default defineConfig({
+  package: { id: "alpha-vts", version: "2.0.0" },
+  install: { bin: "bin/alpha" },
+});
+"#,
+    )
+    .unwrap();
+
+    // Package B: `vpkg.yaml` consolidated into canonical `vpkg.json` inside `.vpkg` + `manifest.json`.
+    let pkg_b = curated.join("beta");
+    fs::create_dir_all(pkg_b.join("bin")).unwrap();
+    fs::write(pkg_b.join("bin/beta"), b"#!/bin/sh\necho beta\n").unwrap();
+    fs::write(
+        pkg_b.join("vpkg.yaml"),
+        "schema_version: 1\npackage:\n  id: beta-yaml\n  version: 1.3.0\ninstall:\n  bin: bin/beta\n",
+    )
+    .unwrap();
+
+    // Package C: standalone external YAML manifest in `standalone/`.
+    let standalone = curated.join("standalone");
+    fs::create_dir_all(&standalone).unwrap();
+    fs::write(
+        standalone.join("ext-tool.yaml"),
+        "schema_version: 1\npackage:\n  id: ext-yaml\n  version: 3.1.0\n  kind: external\nsources:\n  - os: any\n    arch: any\n    url: https://example.invalid/ext.tar.gz\n    sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+    )
+    .unwrap();
+    // Stray unrelated TOML file should be cleanly skipped, never fail the crawl.
+    fs::write(standalone.join("notes.toml"), "title = \"ignore me\"\n").unwrap();
+
+    let out = Command::new(vget_bin())
+        .args(["registry", "index"])
+        .arg(&curated)
+        .arg("--out")
+        .arg(&feed)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "crawl failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert!(
+        feed.join("packages/alpha-vts/2.0.0/manifest.json")
+            .is_file()
+    );
+    assert!(!feed.join("packages/stale-toml").exists());
+    assert!(
+        feed.join("packages/beta-yaml/1.3.0/manifest.json")
+            .is_file()
+    );
+    assert!(feed.join("packages/ext-yaml/3.1.0/manifest.json").is_file());
+
+    // Confirm packed `.vpkg` embeds canonical `vpkg.json`.
+    let inspect_out = Command::new(vget_bin())
+        .args(["inspect", "--json"])
+        .arg(feed.join("packages/beta-yaml/1.3.0/beta-yaml-1.3.0.vpkg"))
+        .output()
+        .unwrap();
+    assert!(inspect_out.status.success());
+    let inspected: serde_json::Value = serde_json::from_slice(&inspect_out.stdout).unwrap();
+    let entries = inspected["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|e| e == "vpkg.json"));
+    assert!(!entries.iter().any(|e| e == "vpkg.toml"));
+}
+
+#[test]
+fn init_validate_render_and_install_support_vjs_and_vts_scripts() {
+    let tmp = tempdir().unwrap();
+    let vjs_dir = tmp.path().join("vjs-app");
+
+    // 1. `vget init --format vjs` scaffolds `vpkg.vjs` + `vaelget.d.ts`.
+    let init_out = Command::new(vget_bin())
+        .args(["init", "--format", "vjs", "--id", "vjs-app"])
+        .arg(&vjs_dir)
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "init --format vjs failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    assert!(vjs_dir.join("vpkg.vjs").is_file());
+    assert!(vjs_dir.join("vaelget.d.ts").is_file());
+
+    // Add `scripts/install.vjs` and wire it cleanly.
+    fs::create_dir_all(vjs_dir.join("bin")).unwrap();
+    fs::create_dir_all(vjs_dir.join("scripts")).unwrap();
+    fs::write(vjs_dir.join("bin/vjs-app"), b"#!/bin/sh\necho vjs\n").unwrap();
+    fs::write(
+        vjs_dir.join("scripts/install.vjs"),
+        "export function install(vg) { vg.installBin(\"bin/vjs-app\"); }\n",
+    )
+    .unwrap();
+    fs::write(
+        vjs_dir.join("vpkg.vjs"),
+        r#"import { defineConfig } from "vaelget:config";
+export default defineConfig({
+  schemaVersion: 1,
+  package: { id: "vjs-app", version: "1.0.0", kind: "package" },
+  demands: { script: true },
+  install: { script: "scripts/install.vjs" },
+});
+"#,
+    )
+    .unwrap();
+
+    assert!(
+        Command::new(vget_bin())
+            .arg("validate")
+            .arg(vjs_dir.join("vpkg.vjs"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let rendered = Command::new(vget_bin())
+        .args(["render", "--format", "json"])
+        .arg(&vjs_dir)
+        .output()
+        .unwrap();
+    assert!(rendered.status.success());
+    assert!(String::from_utf8_lossy(&rendered.stdout).contains("\"vjs-app\""));
+
+    let root = tmp.path().join("sandbox");
+    let inst = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["-y", "install"])
+        .arg(&vjs_dir)
+        .output()
+        .unwrap();
+    assert!(
+        inst.status.success(),
+        "install vpkg.vjs + install.vjs failed: {}",
+        String::from_utf8_lossy(&inst.stderr)
+    );
+    assert!(root.join("user/bin/vjs-app").is_file());
+}
+
+#[test]
+fn dsc_project_scope_resolution_for_concise_host_yaml() {
+    let f = DependencyFixture::new();
+    f.publish("scope-tool", "1.0.0", &[], "");
+    let project = f.tmp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let host = f.tmp.path().join("host.yaml");
+    fs::write(
+        &host,
+        r#"
+env:
+  EDITOR: nvim
+tasks:
+  bootstrap: "true"
+packages:
+  - scope-tool@1.0.0
+  - id: apt-pkg
+    provider: apt
+    package: curl
+  - id: scoop-pkg
+    provider: scoop
+    package: jq
+  - id: brew-pkg
+    provider: brew
+    package: jq
+"#,
+    )
+    .unwrap();
+    let plan = dsc_json(
+        f.run(&[
+            "--project",
+            project.to_str().unwrap(),
+            "--os",
+            "linux",
+            "--json",
+            "apply",
+            host.to_str().unwrap(),
+            "--section",
+            "packages",
+            "--diff",
+        ]),
+        0,
+    );
+    let steps = plan["steps"].as_array().unwrap();
+    let scope_of = |id: &str| {
+        steps
+            .iter()
+            .find(|s| s["id"] == id)
+            .unwrap_or_else(|| panic!("missing step {id} in {steps:?}"))["scope"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(scope_of("scope-tool"), "project");
+    assert_eq!(scope_of("apt-pkg"), "global");
+    assert_eq!(scope_of("scoop-pkg"), "user");
+    assert_eq!(scope_of("brew-pkg"), "user");
+}
+
+#[test]
+fn dsc_section_apply_installs_local_vpkg_into_project_store_and_env_reports_bin() {
+    let f = DependencyFixture::new();
+    f.publish("local-tool", "1.0.0", &[], "");
+    fs::copy(
+        f.tmp.path().join("local-tool-1.0.0.vpkg"),
+        f.tmp.path().join("local-tool.vpkg"),
+    )
+    .unwrap();
+    let project = f.tmp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let host = f.tmp.path().join("host.yaml");
+    fs::write(
+        &host,
+        r#"
+packages:
+  - id: local-tool
+    path: ./local-tool.vpkg
+    side_by_side: true
+"#,
+    )
+    .unwrap();
+    let result = dsc_json(
+        f.run(&[
+            "--project",
+            project.to_str().unwrap(),
+            "--json",
+            "apply",
+            host.to_str().unwrap(),
+            "--section",
+            "packages",
+            "--yes",
+        ]),
+        0,
+    );
+    assert_eq!(result["status"], "converged");
+    let version_bin = f
+        .root
+        .join("vael/installs/vpkg/local-tool/1.0.0/bin/local-tool");
+    assert!(version_bin.is_file(), "missing {version_bin:?}");
+    assert!(!f.root.join("user/bin/local-tool").exists());
+
+    let env_out = f.run(&["--project", project.to_str().unwrap(), "--json", "env"]);
+    assert!(
+        env_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&env_out.stderr)
+    );
+    let env_json: serde_json::Value = serde_json::from_slice(&env_out.stdout).unwrap();
+    let entries: Vec<String> = env_json["path_entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    let expected_bin = f
+        .root
+        .join("vael/installs/vpkg/local-tool/1.0.0/bin")
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        entries.iter().any(|e| e == &expected_bin),
+        "path_entries {entries:?} must contain {expected_bin}"
+    );
+}
+
+#[test]
+fn validate_and_render_accept_section_for_static_and_script_host_configs() {
+    let f = DependencyFixture::new();
+    let host = f.tmp.path().join("host.yaml");
+    fs::write(
+        &host,
+        r#"
+env:
+  EDITOR: nvim
+tasks:
+  bootstrap: "true"
+packages:
+  - ripgrep@14.1.0
+  - brew:jq
+"#,
+    )
+    .unwrap();
+    let workspace = f.tmp.path().join("workspace.vts");
+    fs::write(
+        &workspace,
+        r#"
+const packages = ["ripgrep@14.1.0", "brew:jq"];
+export default {
+  name: "workspace",
+  tasks: { bootstrap: "true" },
+  packages,
+};
+export { packages };
+"#,
+    )
+    .unwrap();
+
+    for target in [host.to_str().unwrap(), workspace.to_str().unwrap()] {
+        let out = f.run(&["validate", target, "--section", "packages"]);
+        assert!(
+            out.status.success(),
+            "validate {target}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("valid machine profile"),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    let rendered_json = f.ok(&[
+        "render",
+        host.to_str().unwrap(),
+        "--section",
+        "packages",
+        "--format",
+        "json",
+    ]);
+    let profile: serde_json::Value = serde_json::from_str(&rendered_json).unwrap();
+    let ids: Vec<&str> = profile["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["ripgrep", "jq"]);
+
+    let rendered_toml = f.ok(&[
+        "render",
+        workspace.to_str().unwrap(),
+        "--section",
+        "packages",
+        "--format",
+        "toml",
+    ]);
+    let parsed = vaelget_manifest::MachineProfile::parse(
+        &rendered_toml,
+        vaelget_manifest::ManifestFormat::Toml,
+    )
+    .unwrap();
+    assert_eq!(parsed.packages.len(), 2);
+    assert_eq!(parsed.packages[0].id.as_str(), "ripgrep");
+}
+
+#[test]
+fn dsc_manual_and_automatic_resume_recover_nested_section() {
+    let f = DependencyFixture::new();
+    for id in ["driver-pkg", "post-reboot-app"] {
+        f.publish(id, "1.0.0", &[], "");
+    }
+    let host = f.tmp.path().join("host.yaml");
+    fs::write(
+        &host,
+        r#"
+deploy:
+  packages:
+    - id: driver-pkg
+      reboot: required
+    - id: post-reboot-app
+      depends_on: ["driver-pkg"]
+"#,
+    )
+    .unwrap();
+    let result = dsc_json(
+        f.run(&[
+            "--json",
+            "apply",
+            host.to_str().unwrap(),
+            "--section",
+            "deploy.packages",
+            "--reboot-policy",
+            "defer",
+            "--resume-on-boot",
+            "--yes",
+        ]),
+        3,
+    );
+    assert_eq!(result["status"], "reboot_required");
+    // Automatic continuation carries the section.
+    assert!(
+        result["resume_command"]
+            .as_str()
+            .unwrap()
+            .contains("--section deploy.packages"),
+        "{}",
+        result["resume_command"]
+    );
+    let id = result["run_id"].as_str().unwrap();
+    // Explicit mismatched section fails closed.
+    let mismatch = f.run(&[
+        "--json",
+        "apply",
+        "--resume",
+        id,
+        "--section",
+        "deploy.other",
+        "--yes",
+    ]);
+    assert!(!mismatch.status.success());
+    assert!(
+        String::from_utf8_lossy(&mismatch.stderr)
+            .contains("DSC checkpoint section does not match --section"),
+        "{}",
+        String::from_utf8_lossy(&mismatch.stderr)
+    );
+    // Manual resume without --section or a profile path recovers both.
+    let resumed = dsc_json(f.run(&["--json", "apply", "--resume", id, "--yes"]), 0);
+    assert_eq!(resumed["status"], "converged");
+    assert!(f.root.join("user/bin/post-reboot-app").is_file());
+}
+
+#[test]
+fn empty_project_env_has_no_path_entries_and_installed_project_only_version_bin() {
+    let f = DependencyFixture::new();
+    let project = f.tmp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let env_json = |f: &DependencyFixture| {
+        let out = f.run(&["--project", project.to_str().unwrap(), "--json", "env"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(env_json(&f)["path_entries"], serde_json::json!([]));
+
+    f.publish("local-tool", "1.0.0", &[], "");
+    fs::copy(
+        f.tmp.path().join("local-tool-1.0.0.vpkg"),
+        f.tmp.path().join("local-tool.vpkg"),
+    )
+    .unwrap();
+    f.ok(&[
+        "-y",
+        "--project",
+        project.to_str().unwrap(),
+        "install",
+        f.tmp.path().join("local-tool.vpkg").to_str().unwrap(),
+    ]);
+    let expected = f
+        .root
+        .join("vael/installs/vpkg/local-tool/1.0.0/bin")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(env_json(&f)["path_entries"], serde_json::json!([expected]));
+}
+
+#[cfg(unix)]
+#[test]
+fn project_env_rejects_symlinked_env_file() {
+    let f = DependencyFixture::new();
+    let project = f.tmp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    f.publish("local-tool", "1.0.0", &[], "");
+    fs::copy(
+        f.tmp.path().join("local-tool-1.0.0.vpkg"),
+        f.tmp.path().join("local-tool.vpkg"),
+    )
+    .unwrap();
+    f.ok(&[
+        "-y",
+        "--project",
+        project.to_str().unwrap(),
+        "install",
+        f.tmp.path().join("local-tool.vpkg").to_str().unwrap(),
+    ]);
+    let outside = f.tmp.path().join("outside-evil.json");
+    fs::write(
+        &outside,
+        r#"[{"key":"PWNED","value":"outside-secret-value"}]"#,
+    )
+    .unwrap();
+    let env_dir = f.root.join("vael/installs/vpkg/local-tool/1.0.0/env");
+    fs::create_dir_all(&env_dir).unwrap();
+    std::os::unix::fs::symlink(&outside, env_dir.join("evil.json")).unwrap();
+
+    let out = f.run(&["--project", project.to_str().unwrap(), "--json", "env"]);
+    assert!(
+        !out.status.success(),
+        "symlinked env file must fail closed: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !combined.contains("outside-secret-value") && !combined.contains("PWNED"),
+        "outside env target must never be read: {combined}"
+    );
+}
+
+#[test]
+fn validate_and_render_define_packages_map_default_export() {
+    let f = DependencyFixture::new();
+    let workspace = f.tmp.path().join("workspace.vts");
+    fs::write(
+        &workspace,
+        r#"
+import { definePackages } from "vaelget:config";
+export default definePackages({ ripgrep: "1.0.0", jq: { provider: "brew" } });
+"#,
+    )
+    .unwrap();
+    let w = workspace.to_str().unwrap();
+    let out = f.run(&["validate", w]);
+    assert!(
+        out.status.success(),
+        "validate: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("valid machine profile"));
+    let rendered = f.ok(&["render", w, "--format", "json"]);
+    let profile: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+    let ids: Vec<&str> = profile["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["jq", "ripgrep"]);
+    let jq = profile["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "jq")
+        .unwrap();
+    assert_eq!(jq["source"]["provider"], "brew");
+    assert_eq!(jq["source"]["package"], "jq");
+}
+
+#[cfg(unix)]
+#[test]
+fn dsc_resume_command_preserves_feed_pubkey_and_tampered_feed_fails() {
+    let tmp = tempdir().unwrap();
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let feed_dir = tmp.path().join("feed");
+    let key_path = tmp.path().join("feed.key");
+    let pub_path = tmp.path().join("feed.pub");
+    assert!(
+        Command::new(vget_bin())
+            .args(["keygen", "--out"])
+            .arg(&key_path)
+            .arg("--pub-out")
+            .arg(&pub_path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let idx = Command::new(vget_bin())
+        .args(["registry", "index"])
+        .arg(repo_root.join("examples"))
+        .arg("--out")
+        .arg(&feed_dir)
+        .args(["--name", "examples-feed", "--sign-key"])
+        .arg(&key_path)
+        .args(["--sign-packages", "--expires-in", "14d", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        idx.status.success(),
+        "registry index: {}",
+        String::from_utf8_lossy(&idx.stderr)
+    );
+    let sandbox = tmp.path().join("sandbox");
+    let profile = tmp.path().join("machine.toml");
+    fs::write(
+        &profile,
+        "[machine]\nid = \"feed-reboot\"\n[[packages]]\nid = \"hello-vpkg\"\nreboot = \"required\"\n[[packages]]\nid = \"advanced-vpkg\"\ndepends_on = [\"hello-vpkg\"]\n",
+    )
+    .unwrap();
+    let run_apply = |extra: &[&str]| {
+        let mut cmd = Command::new(vget_bin());
+        cmd.arg("--root")
+            .arg(&sandbox)
+            .arg("--registry")
+            .arg(&feed_dir)
+            .arg("--feed-pubkey")
+            .arg(&pub_path)
+            .arg("--json");
+        cmd.args(extra).output().unwrap()
+    };
+    let result = dsc_json(run_apply(&["apply", profile.to_str().unwrap(), "--yes"]), 3);
+    assert_eq!(result["status"], "reboot_required");
+    let command = result["resume_command"].as_str().unwrap().to_owned();
+    assert!(command.contains("--feed-pubkey"), "{command}");
+    assert!(command.contains("feed.pub"), "{command}");
+
+    // Tampering with the signed feed between checkpoint and resume fails.
+    let feed_path = feed_dir.join("feed.json");
+    let original_feed = fs::read_to_string(&feed_path).unwrap();
+    fs::write(
+        &feed_path,
+        original_feed.replace("examples-feed", "tampered-feed"),
+    )
+    .unwrap();
+    let tampered = Command::new("sh").args(["-c", &command]).output().unwrap();
+    assert!(
+        !tampered.status.success(),
+        "tampered resume unexpectedly succeeded: {} {}",
+        String::from_utf8_lossy(&tampered.stdout),
+        String::from_utf8_lossy(&tampered.stderr)
+    );
+    fs::write(&feed_path, &original_feed).unwrap();
+    let resumed = dsc_json(
+        Command::new("sh").args(["-c", &command]).output().unwrap(),
+        0,
+    );
+    assert_eq!(resumed["status"], "converged");
 }

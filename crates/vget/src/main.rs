@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod dsc;
+mod registry_index;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -22,27 +23,34 @@ use vaelget_core::{
     validate_filename, validate_relative_path,
 };
 use vaelget_installer::download::download_to_path_with_hosts;
+use vaelget_installer::safety::{
+    list_dir_filenames_confined_from_anchor, read_regular_file_confined_from_anchor,
+};
 use vaelget_installer::{
     BinaryInstall, CompiledPackage, PackageSource, PrepareOptions, UninstallOptions,
     activate_version_with_project, commit_compiled_side_by_side_with_project,
     execute_compiled_install_with_metadata, inspect_source_manifest, install_binary,
-    install_binary_side_by_side_with_project, prepare_package, uninstall_package_with_options,
-    uninstall_version_with_project, upgrade_package_with_metadata, verify_package,
+    install_binary_side_by_side_with_project, prepare_package, resolve_project_env_paths,
+    uninstall_package_with_options, uninstall_version_with_project, upgrade_package_with_metadata,
+    verify_package,
 };
 use vaelget_manifest::{
-    DemandCategory, DemandRisk, MachineProfile, ManifestFormat, PackageKind, VaelManifest,
-    diff_demands, privileged_script_modules, validate_script_module,
+    DemandCategory, DemandRisk, MachineParseOptions, MachineProfile, ManifestFormat, PackageKind,
+    VaelManifest, diff_demands, privileged_script_modules, validate_script_module,
 };
 use vaelget_registry::{
-    RegistryClient, ResolvedArtifact, init_registry, publish_manifest, publish_manifest_value,
-    publish_vpkg,
+    RegistryClient, ResolvedArtifact, init_registry, parse_duration_spec, publish_manifest,
+    publish_manifest_value, publish_vpkg, sign_feed,
 };
 use vaelget_script::{
     BundlePackageEntry, CONFIG_TYPES_DTS, ConfigOutputKind, ScriptOptions, eval_config_output_file,
-    find_config_script_in_dir, is_config_script_path,
+    eval_machine_section_file, find_config_script_in_dir, is_config_script_path,
 };
 use vaelget_state::StateStore;
-use vaelget_vpkg::{VpkgBuilder, VpkgMetadata, inspect, pack, pack_binary};
+use vaelget_vpkg::{
+    VpkgBuilder, VpkgMetadata, discover_declarative_manifest, inspect, pack, pack_binary,
+    pack_manifest_json,
+};
 
 #[derive(Parser)]
 #[command(
@@ -78,6 +86,10 @@ struct Cli {
     /// Registry path or HTTPS base URL.
     #[arg(long, global = true)]
     registry: Option<String>,
+
+    /// Public key (`vaelget-ed25519:...` or `.pub` file) trusted to verify signed registry feeds.
+    #[arg(long = "feed-pubkey", global = true)]
+    feed_pubkeys: Vec<String>,
 
     /// Preview plan without making filesystem changes.
     #[arg(long, global = true)]
@@ -145,6 +157,8 @@ enum InitKindArg {
 enum InitFormatArg {
     Ts,
     Vts,
+    Js,
+    Vjs,
     Toml,
     Yaml,
 }
@@ -194,6 +208,9 @@ enum Commands {
         verify_sig: bool,
         #[arg(long)]
         pub_key: Option<PathBuf>,
+        /// Dot-separated section path to extract from a host document (e.g. `packages`, `vaelget`, `deploy.packages`).
+        #[arg(long)]
+        section: Option<String>,
     },
     /// Generate a signing key pair.
     Keygen {
@@ -218,7 +235,7 @@ enum Commands {
         #[arg(long)]
         pubkey: Vec<String>,
     },
-    /// Initialize a new package config (`vpkg.ts`, `vpkg.vts`, `vpkg.toml`, or `vpkg.yaml`).
+    /// Initialize a new package config (`vpkg.ts`, `vpkg.vts`, `vpkg.js`, `vpkg.vjs`, `vpkg.toml`, or `vpkg.yaml`).
     Init {
         /// Target package directory (defaults to current directory).
         dir: Option<PathBuf>,
@@ -231,10 +248,10 @@ enum Commands {
         /// Package kind (`package`, `meta`, or `external`).
         #[arg(long, default_value = "package")]
         kind: InitKindArg,
-        /// Manifest author format (`ts`, `vts`, `toml`, or `yaml`).
+        /// Manifest author format (`ts`, `vts`, `js`, `vjs`, `toml`, or `yaml`).
         #[arg(long, default_value = "ts")]
         format: InitFormatArg,
-        /// Do not write `vaelget.d.ts` next to `vpkg.ts` / `vpkg.vts`.
+        /// Do not write `vaelget.d.ts` next to `vpkg.ts` / `vpkg.vts` / `vpkg.js` / `vpkg.vjs`.
         #[arg(long)]
         no_types: bool,
     },
@@ -261,6 +278,9 @@ enum Commands {
         /// Variable passed to factory configs as `ctx.vars` (`--var KEY=VALUE`).
         #[arg(long = "var", value_name = "KEY=VALUE")]
         vars: Vec<String>,
+        /// Dot-separated section path to extract a machine/packages profile from a host document.
+        #[arg(long)]
+        section: Option<String>,
     },
     /// Print or write `vaelget.d.ts` TypeScript declarations for `vpkg.ts` and `scripts/install.ts`.
     Types {
@@ -335,6 +355,9 @@ enum Commands {
     Validate {
         /// Manifest or config file path (or directory containing `vpkg.vts`/`vpkg.ts`).
         manifest: PathBuf,
+        /// Dot-separated section path to validate as a desired packages profile.
+        #[arg(long)]
+        section: Option<String>,
     },
     /// Compile and preview the installation plan for a `.vpkg`, manifest, or registry package.
     Plan {
@@ -410,13 +433,16 @@ enum Commands {
         /// Optional package ID filter.
         package_id: Option<String>,
     },
-    /// Uninstall an installed package (or a single side-by-side `--version`) cleanly.
+    /// Uninstall an installed package (or a single side-by-side `--version` or `--all-versions`) cleanly.
     Uninstall {
         /// Installed package ID.
         package_id: String,
         /// Uninstall only this specific side-by-side version.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "all_versions")]
         version: Option<String>,
+        /// Uninstall all installed side-by-side versions of this package.
+        #[arg(short = 'a', long, visible_alias = "all", conflicts_with = "version")]
+        all_versions: bool,
         #[arg(long)]
         cascade: bool,
         #[arg(long)]
@@ -437,6 +463,7 @@ enum Commands {
         allow_major: bool,
     },
     /// Upgrade an installed package or all outdated packages.
+    #[command(visible_alias = "update")]
     Upgrade {
         #[arg(conflicts_with = "all", required_unless_present = "all")]
         package_id: Option<String>,
@@ -545,6 +572,59 @@ enum RegistryCmd {
         /// Optional SemVer requirement.
         #[arg(long)]
         version: Option<String>,
+    },
+    /// Recursively crawl a source tree (`vpkg.vts`/`vpkg.ts`/`vpkg.toml`/`vpkg.yaml`/`vpkg.json`/`.vpkg`)
+    /// into a v2 canonical-JSON flat feed (`feed.json` + `catalog.ndjson.zst` + Cargo-sharded `index/`).
+    #[command(visible_alias = "build", alias = "crawl")]
+    Index {
+        /// Curated source directory containing package folders, manifests, or `.vpkg` archives.
+        source: PathBuf,
+        /// Destination flat-feed directory (initialized automatically if empty/missing).
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Registry display name when initializing a new feed.
+        #[arg(long, default_value = "vaelget-local")]
+        name: String,
+        /// Optional public HTTPS base URL recorded in `feed.json`.
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Allow overwriting existing `(id, version)` entries whose SHA-256 changed.
+        #[arg(long)]
+        force: bool,
+        /// Variable passed to factory configs as `ctx.vars` (`--var KEY=VALUE`).
+        #[arg(long = "var", value_name = "KEY=VALUE")]
+        vars: Vec<String>,
+        /// Sign `feed.json` (`feed.json.sig`) using this Ed25519 private key.
+        #[arg(long)]
+        sign_key: Option<PathBuf>,
+        /// When `--sign-key` is given, also sign newly packed `.vpkg` artifacts.
+        #[arg(long)]
+        sign_packages: bool,
+        /// Snapshot expiration window recorded in `feed.json` (e.g. `14d`, `24h`).
+        #[arg(long)]
+        expires_in: Option<String>,
+    },
+    /// Sign `feed.json` at `dir` with an Ed25519 private key, writing `feed.json.sig`.
+    Sign {
+        /// Local flat-feed directory containing `feed.json`.
+        dir: PathBuf,
+        /// Ed25519 private key file.
+        #[arg(long)]
+        key: PathBuf,
+        /// Optional snapshot expiration window (e.g. `14d`, `24h`).
+        #[arg(long)]
+        expires_in: Option<String>,
+    },
+    /// Verify `feed.json`, optional `feed.json.sig`, `catalog.ndjson.zst`, and every shard `index_sha256`.
+    Verify {
+        /// Feed path, `file://` URI, or `https://` URL (defaults to `--registry`).
+        feed: Option<String>,
+        /// Trusted feed public key(s) (`vaelget-ed25519:...` or `.pub` file).
+        #[arg(long)]
+        pubkey: Vec<String>,
+        /// Fail closed unless a valid `feed.json.sig` is present and verified.
+        #[arg(long)]
+        require_sig: bool,
     },
 }
 
@@ -719,12 +799,15 @@ fn run_inner(
             if pubkey.is_empty() {
                 let cfg = active_config(&cli, scope, project_root.as_deref())?;
                 if is_package_artifact(artifact) {
+                    let cfg = active_config(&cli, scope, project_root.as_deref())?;
                     let manifest = inspect_target_manifest(
                         &artifact.to_string_lossy(),
                         scope,
                         &target,
                         None,
                         false,
+                        &cli.feed_pubkeys,
+                        &cfg,
                     )?
                     .ok_or_else(|| CoreError::Archive("manifest unavailable".into()))?;
                     keys.extend(cfg.trust.keys_for_package(manifest.package.id.as_str())?);
@@ -778,6 +861,8 @@ fn run_inner(
             let filename = match format {
                 InitFormatArg::Ts => "vpkg.ts",
                 InitFormatArg::Vts => "vpkg.vts",
+                InitFormatArg::Js => "vpkg.js",
+                InitFormatArg::Vjs => "vpkg.vjs",
                 InitFormatArg::Toml => "vpkg.toml",
                 InitFormatArg::Yaml => "vpkg.yaml",
             };
@@ -792,7 +877,11 @@ fn run_inner(
             fs::write(&manifest_path, content)?;
 
             let mut written_types: Option<PathBuf> = None;
-            if matches!(format, InitFormatArg::Ts | InitFormatArg::Vts) && !*no_types {
+            if matches!(
+                format,
+                InitFormatArg::Ts | InitFormatArg::Vts | InitFormatArg::Js | InitFormatArg::Vjs
+            ) && !*no_types
+            {
                 let dts_path = target_dir.join("vaelget.d.ts");
                 if !dts_path.exists() || cli.force {
                     fs::write(&dts_path, CONFIG_TYPES_DTS)?;
@@ -831,6 +920,7 @@ fn run_inner(
             write,
             check,
             vars,
+            section,
         } => handle_render(
             source.as_deref(),
             *format,
@@ -840,6 +930,8 @@ fn run_inner(
             *check,
             vars,
             cli.json,
+            section.as_deref(),
+            scope,
         ),
         Commands::Types { output } => {
             if let Some(path) = output {
@@ -1074,12 +1166,15 @@ fn run_inner(
             Ok(())
         }
         Commands::Demands { target: tgt } => {
+            let cfg = active_config(&cli, scope, project_root.as_deref())?;
             let manifest = inspect_target_manifest(
                 tgt,
                 scope,
                 &target,
                 cli.registry.as_deref(),
                 cli.allow_file_urls,
+                &cli.feed_pubkeys,
+                &cfg,
             )?
             .ok_or_else(|| {
                 CoreError::Registry(format!(
@@ -1129,7 +1224,9 @@ fn run_inner(
             }
             Ok(())
         }
-        Commands::Validate { manifest } => handle_validate(manifest, cli.json),
+        Commands::Validate { manifest, section } => {
+            handle_validate(manifest, cli.json, scope, section.as_deref())
+        }
         Commands::Plan {
             target: tgt,
             verify_sig,
@@ -1151,6 +1248,7 @@ fn run_inner(
                 &cfg,
                 *verify_sig || !pubkey.is_empty() || cfg.trust.require_signatures,
                 pubkey,
+                &cli.feed_pubkeys,
             )?;
             let compiled = input.prepare(
                 staging.path(),
@@ -1284,6 +1382,7 @@ fn run_inner(
                     &cfg,
                     verify,
                     pubkey,
+                    &cli.feed_pubkeys,
                 )?)
             } else {
                 None
@@ -1291,7 +1390,7 @@ fn run_inner(
             let mut prepared_dependencies = Vec::new();
             if !*no_deps && !*side_by_side {
                 let resolution = if let Some(reg) = cli.registry.as_deref() {
-                    let client = RegistryClient::open(reg)?;
+                    let client = open_verified_registry(reg, &cli.feed_pubkeys, &cfg)?;
                     Some(if let Some(input) = &root_input {
                         client.resolve_manifest_dependencies(
                             &input.manifest()?,
@@ -1743,6 +1842,7 @@ fn run_inner(
         Commands::Uninstall {
             package_id,
             version,
+            all_versions,
             cascade,
             deny_scripts,
             accept_script_modules,
@@ -1752,8 +1852,113 @@ fn run_inner(
             let db_path =
                 resolve_state_db_path(scope, &bases, cli.root.as_deref(), project_root.as_deref())?;
             let mut store = StateStore::open(&db_path)?;
-            let removed = match version {
-                Some(ver) => uninstall_version_with_project(
+            if *all_versions {
+                let mut versions = store.list_versions(Some(&id), Some(scope))?;
+                if versions.is_empty() {
+                    return Err(CoreError::Installer(format!(
+                        "no side-by-side versions installed for {id} ({scope})"
+                    )));
+                }
+                versions.sort_by(|a, b| {
+                    a.active
+                        .cmp(&b.active)
+                        .then_with(|| a.version.cmp(&b.version))
+                });
+                if cli.dry_run {
+                    let mut total_artifacts = 0usize;
+                    let mut planned = Vec::with_capacity(versions.len());
+                    for entry in &versions {
+                        let count = store
+                            .get_version_artifacts(&id, &entry.version, scope)?
+                            .len();
+                        total_artifacts += count;
+                        planned.push(serde_json::json!({
+                            "version": entry.version,
+                            "active": entry.active,
+                            "planned_artifacts": count,
+                        }));
+                    }
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "dry_run": true,
+                                "package_id": id.as_str(),
+                                "versions": planned,
+                                "planned_artifacts": total_artifacts,
+                            })
+                        );
+                    } else {
+                        let labels: Vec<&str> =
+                            versions.iter().map(|v| v.version.as_str()).collect();
+                        println!(
+                            "[dry-run] would uninstall {} versions [{}] ({total_artifacts} artifacts)",
+                            id,
+                            labels.join(", ")
+                        );
+                    }
+                    return Ok(());
+                }
+                let mut removed = 0usize;
+                for entry in &versions {
+                    removed += uninstall_version_with_project(
+                        &id,
+                        &entry.version,
+                        scope,
+                        target.os,
+                        &bases,
+                        cli.root.as_deref(),
+                        project_root.as_deref(),
+                        &mut store,
+                    )?;
+                }
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "package_id": id.as_str(),
+                            "removed_versions": versions.len(),
+                            "removed_artifacts": removed,
+                        })
+                    );
+                } else {
+                    println!(
+                        "uninstalled {} ({} versions, {removed} artifacts removed)",
+                        id,
+                        versions.len()
+                    );
+                }
+                return Ok(());
+            }
+
+            if let Some(ver) = version {
+                if store.get_version(&id, ver, scope)?.is_none() {
+                    return Err(CoreError::Installer(format!(
+                        "version {} {} ({}) is not installed",
+                        id, ver, scope
+                    )));
+                }
+                if cli.dry_run {
+                    let planned = store.get_version_artifacts(&id, ver, scope)?.len();
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "dry_run": true,
+                                "package_id": id.as_str(),
+                                "version": ver,
+                                "planned_artifacts": planned,
+                            })
+                        );
+                    } else {
+                        println!(
+                            "[dry-run] would uninstall {} {} ({planned} artifacts)",
+                            id, ver
+                        );
+                    }
+                    return Ok(());
+                }
+                let removed = uninstall_version_with_project(
                     &id,
                     ver,
                     scope,
@@ -1762,59 +1967,116 @@ fn run_inner(
                     cli.root.as_deref(),
                     project_root.as_deref(),
                     &mut store,
-                )?,
-                None => {
-                    let dependents = store.get_dependents(&id, scope)?;
-                    if !dependents.is_empty() && !cli.force && !cascade {
-                        return Err(CoreError::Installer(format!(
-                            "cannot uninstall {id}: required by [{}]; pass --cascade to remove dependents or --force to override",
-                            dependents
-                                .iter()
-                                .map(ToString::to_string)
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        )));
-                    }
-                    let cfg = active_config(&cli, scope, project_root.as_deref())?;
-                    let mut order = Vec::new();
-                    if *cascade {
-                        collect_dependents(
-                            &store,
-                            &id,
-                            scope,
-                            &mut BTreeSet::new(),
-                            &mut BTreeSet::new(),
-                            &mut order,
-                        )?;
-                    } else {
-                        order.push(id.clone());
-                    }
-                    let mut count = 0;
-                    for package in order {
-                        let opts = uninstall_options(
-                            &cli,
-                            scope,
-                            &target,
-                            project_root.as_deref(),
-                            &package,
-                            &store,
-                            &cfg,
-                            *deny_scripts,
-                            accept_script_modules,
-                        )?;
-                        count +=
-                            uninstall_package_with_options(&package, scope, &mut store, &opts)?;
-                    }
-                    count
+                )?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "package_id": id.as_str(), "version": version, "removed_artifacts": removed })
+                    );
+                } else {
+                    println!("uninstalled {} {} ({removed} artifacts removed)", id, ver);
                 }
-            };
+                return Ok(());
+            }
+
+            if store.get_installed(&id, scope)?.is_none() {
+                let sbs = store.list_versions(Some(&id), Some(scope))?;
+                if !sbs.is_empty() {
+                    let vers: Vec<&str> = sbs.iter().map(|v| v.version.as_str()).collect();
+                    return Err(CoreError::Installer(format!(
+                        "package {id} is installed side-by-side ([{}]); pass `--version <ver>` or `--all-versions`",
+                        vers.join(", ")
+                    )));
+                }
+                return Err(CoreError::Installer(format!(
+                    "package {} ({}) is not installed",
+                    id, scope
+                )));
+            }
+
+            let dependents = store.get_dependents(&id, scope)?;
+            if !dependents.is_empty() && !cli.force && !cascade {
+                return Err(CoreError::Installer(format!(
+                    "cannot uninstall {id}: required by [{}]; pass --cascade to remove dependents or --force to override",
+                    dependents
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+            let mut order = Vec::new();
+            if *cascade {
+                collect_dependents(
+                    &store,
+                    &id,
+                    scope,
+                    &mut BTreeSet::new(),
+                    &mut BTreeSet::new(),
+                    &mut order,
+                )?;
+            } else {
+                order.push(id.clone());
+            }
+
+            if cli.dry_run {
+                let mut total = 0usize;
+                let mut planned = Vec::with_capacity(order.len());
+                for package in &order {
+                    let count = store.get_artifacts(package, scope)?.len();
+                    let has_script = store.get_uninstall_script(package, scope)?.is_some();
+                    total += count;
+                    planned.push(serde_json::json!({
+                        "package_id": package.as_str(),
+                        "planned_artifacts": count,
+                        "uninstall_script": has_script,
+                    }));
+                }
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "dry_run": true,
+                            "package_id": id.as_str(),
+                            "packages": planned,
+                            "planned_artifacts": total,
+                        })
+                    );
+                } else {
+                    for package in &order {
+                        let count = store.get_artifacts(package, scope)?.len();
+                        let note = if store.get_uninstall_script(package, scope)?.is_some() {
+                            ", has uninstall script"
+                        } else {
+                            ""
+                        };
+                        println!("[dry-run] would uninstall {package} ({count} artifacts{note})");
+                    }
+                }
+                return Ok(());
+            }
+
+            let cfg = active_config(&cli, scope, project_root.as_deref())?;
+            let mut removed = 0;
+            for package in order {
+                let opts = uninstall_options(
+                    &cli,
+                    scope,
+                    &target,
+                    project_root.as_deref(),
+                    &package,
+                    &store,
+                    &cfg,
+                    *deny_scripts,
+                    accept_script_modules,
+                )?;
+                removed += uninstall_package_with_options(&package, scope, &mut store, &opts)?;
+            }
             if cli.json {
                 println!(
                     "{}",
                     serde_json::json!({ "package_id": id.as_str(), "version": version, "removed_artifacts": removed })
                 );
-            } else if let Some(ver) = version {
-                println!("uninstalled {} {} ({removed} artifacts removed)", id, ver);
             } else {
                 println!("uninstalled {} ({removed} artifacts removed)", id);
             }
@@ -2030,12 +2292,20 @@ fn run_inner(
                 cli.root.as_deref(),
                 project_root.as_deref(),
             )?;
-            let mut entries = vec![bin.to_path_buf()];
+            let mut entries = if scope == InstallScope::Project {
+                Vec::new()
+            } else {
+                vec![bin.to_path_buf()]
+            };
             if scope != InstallScope::Project && shims.is_dir() {
                 entries.insert(0, shims.clone());
             }
             let mut vars = BTreeMap::new();
-            let mut env_roots = vec![roots.get(SafeRoot::Env).to_path_buf()];
+            let mut env_roots = if scope == InstallScope::Project {
+                Vec::new()
+            } else {
+                vec![roots.get(SafeRoot::Env).to_path_buf()]
+            };
             if scope == InstallScope::Project {
                 let db_path = resolve_state_db_path(
                     scope,
@@ -2045,45 +2315,55 @@ fn run_inner(
                 )?;
                 if db_path.is_file() {
                     let store = StateStore::open(db_path)?;
-                    let mut version_bins = Vec::new();
-                    for version in store.list_versions(None, Some(scope))? {
-                        if version.active {
-                            let version_bin = PathBuf::from(&version.install_dir).join("bin");
-                            if !version_bins.contains(&version_bin) {
-                                version_bins.push(version_bin);
-                            }
-                            env_roots.push(PathBuf::from(&version.install_dir).join("env"));
+                    let resolved = resolve_project_env_paths(
+                        &store,
+                        target.os,
+                        &bases,
+                        cli.root.as_deref(),
+                        project_root.as_deref(),
+                    )?;
+                    entries = resolved.bin_dirs;
+                    for env_dir in resolved.env_dirs {
+                        if !env_roots.contains(&env_dir) {
+                            env_roots.push(env_dir);
                         }
-                    }
-                    for package in store.list_installed(Some(scope))? {
-                        let id = PackageId::new(&package.id)?;
-                        let versioned = PlatformRoots::resolve_versioned_with_project(
-                            scope,
-                            target.os,
-                            &bases,
-                            &id,
-                            &package.version,
-                            cli.root.as_deref(),
-                            project_root.as_deref(),
-                        )?;
-                        let bin_dir = versioned.get(SafeRoot::Bin).to_path_buf();
-                        if !version_bins.contains(&bin_dir) {
-                            version_bins.push(bin_dir);
-                        }
-                        env_roots.push(versioned.get(SafeRoot::Env).to_path_buf());
-                    }
-                    if !version_bins.is_empty() {
-                        entries = version_bins;
                     }
                 }
             }
+            const MAX_MANAGED_ENV_FILE_BYTES: usize = 1_048_576;
             for env_root in env_roots {
-                if env_root.is_dir() {
-                    let mut files = fs::read_dir(env_root)?.collect::<Result<Vec<_>, _>>()?;
-                    files.sort_by_key(|entry| entry.path());
-                    for file in files {
-                        if file.path().extension().is_some_and(|ext| ext == "json") {
-                            let content = fs::read(file.path())?;
+                // Trusted anchor: sandbox root when sandboxed, the vael data
+                // home for project scope otherwise, else the env root itself.
+                let anchor = match cli.root.as_deref() {
+                    Some(root) => root.to_path_buf(),
+                    None if scope == InstallScope::Project => {
+                        PlatformRoots::vael_data_home(target.os, &bases, None)?
+                    }
+                    None => env_root.clone(),
+                };
+                let Some(mut filenames) =
+                    list_dir_filenames_confined_from_anchor(&anchor, &env_root)?
+                else {
+                    continue;
+                };
+                filenames.sort();
+                let filename_set: BTreeSet<&str> = filenames.iter().map(String::as_str).collect();
+                {
+                    for filename in &filenames {
+                        let path = Path::new(filename);
+                        let extension = path.extension().and_then(|ext| ext.to_str());
+                        let read_confined = |filename: &str| -> Outcome<Option<Vec<u8>>> {
+                            read_regular_file_confined_from_anchor(
+                                &anchor,
+                                &env_root,
+                                filename,
+                                MAX_MANAGED_ENV_FILE_BYTES,
+                            )
+                        };
+                        if extension == Some("json") {
+                            let Some(content) = read_confined(filename)? else {
+                                continue;
+                            };
                             let actions: Vec<serde_json::Value> = serde_json::from_slice(&content)
                                 .map_err(|e| {
                                     CoreError::Installer(format!(
@@ -2107,8 +2387,16 @@ fn run_inner(
                                 }
                             }
                         }
-                        if file.path().extension().is_some_and(|ext| ext == "env") {
-                            for line in fs::read_to_string(file.path())?.lines() {
+                        if extension == Some("env") {
+                            let Some(content) = read_confined(filename)? else {
+                                continue;
+                            };
+                            let content = String::from_utf8(content).map_err(|e| {
+                                CoreError::Installer(format!(
+                                    "invalid managed environment file {filename}: {e}"
+                                ))
+                            })?;
+                            for line in content.lines() {
                                 if let Some((key, value)) = line.split_once('=')
                                     && !key.is_empty()
                                     && key.bytes().enumerate().all(|(i, b)| {
@@ -2121,17 +2409,24 @@ fn run_inner(
                                 }
                             }
                         }
-                        let path = file.path();
-                        let extension = path.extension().and_then(|ext| ext.to_str());
                         if matches!(extension, Some("sh" | "ps1"))
                             && path
                                 .file_stem()
                                 .and_then(|stem| stem.to_str())
                                 .is_some_and(|stem| stem.starts_with("vaelget-") && stem.len() > 8)
                         {
-                            let metadata = path.with_extension("json");
-                            if !metadata.exists() {
-                                for line in fs::read_to_string(&path)?.lines() {
+                            let companion = path.with_extension("json");
+                            let companion = companion.to_string_lossy().into_owned();
+                            if !filename_set.contains(companion.as_str()) {
+                                let Some(content) = read_confined(filename)? else {
+                                    continue;
+                                };
+                                let content = String::from_utf8(content).map_err(|e| {
+                                    CoreError::Installer(format!(
+                                        "invalid managed environment file {filename}: {e}"
+                                    ))
+                                })?;
+                                for line in content.lines() {
                                     let parsed = match extension {
                                         Some("sh") => parse_legacy_posix_env_line(line),
                                         Some("ps1") => parse_legacy_powershell_env_line(line),
@@ -2162,7 +2457,7 @@ fn run_inner(
                     serde_json::json!({"scope":scope.display_label(),"bin_dir":bin,"shims_dir":shims,"path_entries":entries,"env":vars})
                 );
             } else {
-                let shell = shell.unwrap_or(if cfg!(windows) {
+                let shell = shell.unwrap_or(if target.os == TargetOs::Windows {
                     ShellArg::Powershell
                 } else {
                     ShellArg::Bash
@@ -2211,7 +2506,8 @@ fn run_inner(
                 let reg_loc = cli.registry.as_deref().ok_or_else(|| {
                     CoreError::Registry("--registry <path|url> is required".to_owned())
                 })?;
-                let client = RegistryClient::open(reg_loc)?;
+                let cfg = active_config(&cli, scope, project_root.as_deref())?;
+                let client = open_verified_registry(reg_loc, &cli.feed_pubkeys, &cfg)?;
                 let hits = client.search(query)?;
                 if cli.json {
                     println!(
@@ -2236,7 +2532,8 @@ fn run_inner(
                 let reg_loc = cli.registry.as_deref().ok_or_else(|| {
                     CoreError::Registry("--registry <path|url> is required".to_owned())
                 })?;
-                let client = RegistryClient::open(reg_loc)?;
+                let cfg = active_config(&cli, scope, project_root.as_deref())?;
+                let client = open_verified_registry(reg_loc, &cli.feed_pubkeys, &cfg)?;
                 let idx = client.show(&PackageId::new(package_id)?)?;
                 if cli.json {
                     println!(
@@ -2259,7 +2556,8 @@ fn run_inner(
                 let reg_loc = cli.registry.as_deref().ok_or_else(|| {
                     CoreError::Registry("--registry <path|url> is required".to_owned())
                 })?;
-                let client = RegistryClient::open(reg_loc)?;
+                let cfg = active_config(&cli, scope, project_root.as_deref())?;
+                let client = open_verified_registry(reg_loc, &cli.feed_pubkeys, &cfg)?;
                 let resolved =
                     client.resolve(&PackageId::new(package_id)?, version.as_deref(), &target)?;
                 println!(
@@ -2267,6 +2565,120 @@ fn run_inner(
                     serde_json::to_string_pretty(&resolved)
                         .map_err(|e| CoreError::Registry(e.to_string()))?
                 );
+                Ok(())
+            }
+            RegistryCmd::Index {
+                source,
+                out,
+                name,
+                base_url,
+                force,
+                vars,
+                sign_key,
+                sign_packages,
+                expires_in,
+            } => {
+                let var_map = parse_var_pairs(vars)?;
+                let key_pair = sign_key
+                    .as_deref()
+                    .map(SigningKeyPair::read_private_key_file)
+                    .transpose()?;
+                let ttl = expires_in.as_deref().map(parse_duration_spec).transpose()?;
+                let report = registry_index::index_directory_into_feed(
+                    &registry_index::RegistryIndexOptions {
+                        source,
+                        out,
+                        name,
+                        base_url: base_url.as_deref(),
+                        force: cli.force || *force,
+                        vars: var_map,
+                        sign_key: key_pair.as_ref(),
+                        sign_packages: *sign_packages,
+                        expires_in_secs: ttl,
+                    },
+                )?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report)
+                            .map_err(|e| CoreError::Registry(e.to_string()))?
+                    );
+                } else {
+                    println!(
+                        "indexed {} package(s), {} unchanged, {} skipped -> {} (snapshot v{}, catalog {})",
+                        report.indexed.len(),
+                        report.unchanged.len(),
+                        report.skipped.len(),
+                        report.feed,
+                        report.snapshot_version,
+                        &report.catalog_sha256[..report.catalog_sha256.len().min(12)],
+                    );
+                    if report.signed {
+                        println!("signed feed.json -> {}/feed.json.sig", report.feed);
+                    }
+                }
+                Ok(())
+            }
+            RegistryCmd::Sign {
+                dir,
+                key,
+                expires_in,
+            } => {
+                let kp = SigningKeyPair::read_private_key_file(key)?;
+                let ttl = expires_in.as_deref().map(parse_duration_spec).transpose()?;
+                let desc = sign_feed(dir, &kp, ttl)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&desc)
+                            .map_err(|e| CoreError::Registry(e.to_string()))?
+                    );
+                } else {
+                    println!(
+                        "signed feed {} (snapshot v{}) with key {}",
+                        desc.name,
+                        desc.snapshot_version,
+                        kp.public_key().key_id()
+                    );
+                }
+                Ok(())
+            }
+            RegistryCmd::Verify {
+                feed,
+                pubkey,
+                require_sig,
+            } => {
+                let reg_loc = feed.as_deref().or(cli.registry.as_deref()).ok_or_else(|| {
+                    CoreError::Registry("feed path/URL or --registry is required".to_owned())
+                })?;
+                let cfg = active_config(&cli, scope, project_root.as_deref())?;
+                let client = RegistryClient::open(reg_loc)?;
+                let feed_name = client.feed_descriptor_optional()?.map(|f| f.name);
+                let mut keys = cfg.trust.keys_for_feed(reg_loc, feed_name.as_deref())?;
+                keys.extend(parse_public_keys(&cli.feed_pubkeys)?);
+                keys.extend(parse_public_keys(pubkey)?);
+                let must_sign = *require_sig || cfg.trust.require_signed_feeds || !keys.is_empty();
+                let report = client.verify_feed(&keys, must_sign)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report)
+                            .map_err(|e| CoreError::Registry(e.to_string()))?
+                    );
+                } else {
+                    println!(
+                        "verified feed {} v{} (snapshot v{}, {} package(s), signature={})",
+                        report.name,
+                        report.schema_version,
+                        report.snapshot_version,
+                        report.package_count,
+                        if report.signature_verified {
+                            report.verified_key_id.as_deref().unwrap_or("verified")
+                        } else {
+                            "unsigned"
+                        }
+                    );
+                }
                 Ok(())
             }
         },
@@ -2437,7 +2849,14 @@ fn find_binary(
         };
         let mut names = vec![binary.to_owned()];
         if os == TargetOs::Windows {
-            names.extend([format!("{binary}.exe"), format!("{binary}.cmd")]);
+            let lower = binary.to_ascii_lowercase();
+            if !(lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat")) {
+                names.extend([
+                    format!("{binary}.exe"),
+                    format!("{binary}.cmd"),
+                    format!("{binary}.bat"),
+                ]);
+            }
         }
         let mut search_dirs = Vec::new();
         if !shims.as_os_str().is_empty() {
@@ -2515,12 +2934,30 @@ fn is_package_artifact(path: &Path) -> bool {
         })
 }
 
+pub(crate) fn open_verified_registry(
+    reg_loc: &str,
+    cli_feed_pubkeys: &[String],
+    cfg: &VaelgetConfig,
+) -> Outcome<RegistryClient> {
+    let client = RegistryClient::open(reg_loc)?;
+    let cli_keys = parse_public_keys(cli_feed_pubkeys)?;
+    let feed_name = client.feed_descriptor_optional()?.map(|f| f.name);
+    let mut trusted = cfg.trust.keys_for_feed(reg_loc, feed_name.as_deref())?;
+    trusted.extend(cli_keys);
+    let require_sig = cfg.trust.require_signed_feeds || !trusted.is_empty();
+    client.verify_client_trust(&trusted, require_sig)?;
+    Ok(client)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn inspect_target_manifest(
     target_arg: &str,
     _scope: InstallScope,
     target: &TargetTriple,
     registry: Option<&str>,
     _allow_file_urls: bool,
+    feed_pubkeys: &[String],
+    cfg: &VaelgetConfig,
 ) -> Outcome<Option<VaelManifest>> {
     let as_path = Path::new(target_arg);
     if as_path.is_file() {
@@ -2542,7 +2979,7 @@ fn inspect_target_manifest(
             "{target_arg:?} is not a local file and --registry was not supplied"
         ))
     })?;
-    let client = RegistryClient::open(reg_loc)?;
+    let client = open_verified_registry(reg_loc, feed_pubkeys, cfg)?;
     let pkg_id = PackageId::new(target_arg)?;
     match client.resolve(&pkg_id, None, target)? {
         ResolvedArtifact::Vpkg { manifest, .. } | ResolvedArtifact::External { manifest, .. } => {
@@ -2865,8 +3302,12 @@ fn check_upgrade_dependents(
     id: &PackageId,
     scope: InstallScope,
     version: &semver::Version,
+    exclude_dependent: Option<&PackageId>,
 ) -> Outcome<()> {
     for dependent in store.get_dependents(id, scope)? {
+        if exclude_dependent.is_some_and(|excluded| excluded == &dependent) {
+            continue;
+        }
         for dep in store.get_dependencies(&dependent, scope)? {
             if dep.dep_id == id.as_str() {
                 let requirement = dep.version_req.as_deref().unwrap_or("*");
@@ -2912,12 +3353,14 @@ fn handle_outdated(
         .registry
         .as_deref()
         .ok_or_else(|| CoreError::Registry("--registry is required".into()))?;
-    let client = RegistryClient::open(registry)?;
+    let cfg = active_config(cli, scope, project)?;
+    let client = open_verified_registry(registry, &cli.feed_pubkeys, &cfg)?;
     let store = open_command_store(cli, scope, project)?;
     let mut results = Vec::new();
     for pkg in store.list_installed_packages(Some(scope))? {
         let id = PackageId::new(&pkg.id)?;
-        let Some(candidate) = client.latest_compatible_version(&id, &pkg.version, allow_major)?
+        let Some(candidate) =
+            client.latest_compatible_version_optional(&id, &pkg.version, allow_major)?
         else {
             continue;
         };
@@ -3004,8 +3447,8 @@ fn handle_upgrade(
         .registry
         .as_deref()
         .ok_or_else(|| CoreError::Registry("--registry is required".into()))?;
-    let client = RegistryClient::open(registry)?;
     let cfg = active_config(cli, scope, project)?;
+    let client = open_verified_registry(registry, &cli.feed_pubkeys, &cfg)?;
     let bases = PlatformEnvBases::from_env();
     let mut store = open_command_store(cli, scope, project)?;
     let packages = store.list_installed_packages(Some(scope))?;
@@ -3016,28 +3459,157 @@ fn handle_upgrade(
             "package {id} is not installed"
         )));
     }
+    let ordered_packages = if let Some(id) = requested {
+        packages
+            .into_iter()
+            .filter(|p| p.id == id)
+            .collect::<Vec<_>>()
+    } else {
+        sort_packages_dependencies_first(&store, scope, packages)?
+    };
     let keys: Vec<String> = pub_key
         .map(|p| p.to_string_lossy().into_owned())
         .into_iter()
         .collect();
     let verify = verify_sig || !keys.is_empty() || cfg.trust.require_signatures;
     let mut results = Vec::new();
-    for pkg in packages
-        .into_iter()
-        .filter(|p| requested.is_none_or(|id| p.id == id))
-    {
+    let mut visiting = BTreeSet::new();
+    for pkg in ordered_packages {
         let id = PackageId::new(&pkg.id)?;
-        let Some(candidate) = client.latest_compatible_version(&id, &pkg.version, allow_major)?
-        else {
+        let Some(current_pkg) = store.get_installed(&id, scope)? else {
             continue;
         };
-        let expected = VaelManifest::parse(&candidate.manifest_toml, ManifestFormat::Toml)?;
-        if expected.package.id != id || expected.package.version != candidate.version {
+        let candidate = if requested.is_some() {
+            client.latest_compatible_version(&id, &current_pkg.version, allow_major)?
+        } else {
+            client.latest_compatible_version_optional(&id, &current_pkg.version, allow_major)?
+        };
+        let Some(candidate) = candidate else {
+            continue;
+        };
+        upgrade_to_candidate(
+            cli,
+            &client,
+            registry,
+            &cfg,
+            &bases,
+            &mut store,
+            scope,
+            project,
+            target,
+            &id,
+            &current_pkg.version,
+            &candidate.version,
+            &candidate.manifest_toml,
+            allow_major,
+            deny_scripts,
+            modules,
+            verify,
+            &keys,
+            no_deps,
+            None,
+            &mut visiting,
+            &mut results,
+        )?;
+    }
+    if cli.json {
+        println!("{}", serde_json::Value::Array(results));
+    } else if results.is_empty() {
+        println!("all packages up to date");
+    } else {
+        for item in results {
+            let prefix = if cli.dry_run {
+                "[dry-run] would upgrade "
+            } else {
+                ""
+            };
+            println!(
+                "{prefix}{} {} -> {}",
+                item["id"].as_str().unwrap_or_default(),
+                item["installed_version"].as_str().unwrap_or_default(),
+                item["available_version"].as_str().unwrap_or_default()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn sort_packages_dependencies_first(
+    store: &StateStore,
+    scope: InstallScope,
+    packages: Vec<vaelget_core::InstalledPackage>,
+) -> Outcome<Vec<vaelget_core::InstalledPackage>> {
+    let mut by_id: BTreeMap<String, vaelget_core::InstalledPackage> =
+        packages.into_iter().map(|p| (p.id.clone(), p)).collect();
+    let mut deps_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for id_str in by_id.keys() {
+        let id = PackageId::new(id_str)?;
+        let mut set = BTreeSet::new();
+        for dep in store.get_dependencies(&id, scope)? {
+            if by_id.contains_key(&dep.dep_id) && dep.dep_id != *id_str {
+                set.insert(dep.dep_id);
+            }
+        }
+        deps_map.insert(id_str.clone(), set);
+    }
+
+    let mut ordered = Vec::with_capacity(by_id.len());
+    while !deps_map.is_empty() {
+        let next = deps_map
+            .iter()
+            .find(|(_, deps)| deps.is_empty())
+            .or_else(|| deps_map.iter().next())
+            .map(|(id, _)| id.clone())
+            .expect("non-empty map has key");
+        deps_map.remove(&next);
+        for deps in deps_map.values_mut() {
+            deps.remove(&next);
+        }
+        if let Some(pkg) = by_id.remove(&next) {
+            ordered.push(pkg);
+        }
+    }
+    Ok(ordered)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upgrade_to_candidate(
+    cli: &Cli,
+    client: &RegistryClient,
+    registry: &str,
+    cfg: &VaelgetConfig,
+    bases: &PlatformEnvBases,
+    store: &mut StateStore,
+    scope: InstallScope,
+    project: Option<&Path>,
+    target: &TargetTriple,
+    id: &PackageId,
+    current_version: &str,
+    target_version: &str,
+    expected_toml: &str,
+    allow_major: bool,
+    deny_scripts: bool,
+    modules: &[String],
+    verify: bool,
+    keys: &[String],
+    no_deps: bool,
+    exclude_dependent: Option<&PackageId>,
+    visiting: &mut BTreeSet<PackageId>,
+    results: &mut Vec<serde_json::Value>,
+) -> Outcome<()> {
+    if !visiting.insert(id.clone()) {
+        return Err(CoreError::Registry(format!(
+            "dependency cycle involving {id}"
+        )));
+    }
+    let res = (|| -> Outcome<()> {
+        let expected = VaelManifest::parse(expected_toml, ManifestFormat::Toml)?;
+        if expected.package.id != *id || expected.package.version != target_version {
             return Err(CoreError::Registry(format!(
                 "candidate manifest identity mismatch for {id}"
             )));
         }
-        let old = match installed_manifest(&store, &id, &pkg.version, scope)? {
+        let old = match installed_manifest(store, id, current_version, scope)? {
             Some(old) => old,
             None if cli.yes => {
                 eprintln!(
@@ -3051,20 +3623,20 @@ fn handle_upgrade(
                 )));
             }
         };
-        let candidate_version = semver::Version::parse(&candidate.version)
+        let candidate_version = semver::Version::parse(target_version)
             .map_err(|e| CoreError::Registry(e.to_string()))?;
-        check_upgrade_dependents(&store, &id, scope, &candidate_version)?;
+        check_upgrade_dependents(store, id, scope, &candidate_version, exclude_dependent)?;
         let staging = staging_dir(scope, project, cli.root.as_deref(), target.os)?;
-        let artifact = client.resolve(&id, Some(&format!("={}", candidate.version)), target)?;
+        let artifact = client.resolve(id, Some(&format!("={target_version}")), target)?;
         let input = prepare_registry_artifact(
             artifact,
-            &id,
+            id,
             registry,
             cli.allow_file_urls,
             staging.path(),
-            &cfg,
+            cfg,
             verify,
-            &keys,
+            keys,
         )?;
         let manifest = input.manifest()?;
         if manifest != expected {
@@ -3112,11 +3684,56 @@ fn handle_upgrade(
                 if node.is_root || node.already_installed_version.is_some() {
                     continue;
                 }
-                if installed.contains_key(&node.id) {
-                    return Err(CoreError::Installer(format!(
-                        "dependency {} requires an upgrade; upgrade it separately first",
-                        node.id
-                    )));
+                if let Some(installed_dep_ver) = installed.get(&node.id) {
+                    let cur_v = semver::Version::parse(installed_dep_ver)
+                        .map_err(|e| CoreError::Registry(e.to_string()))?;
+                    let new_v = semver::Version::parse(&node.version)
+                        .map_err(|e| CoreError::Registry(e.to_string()))?;
+                    if !allow_major
+                        && (new_v.major != cur_v.major
+                            || (cur_v.major == 0 && new_v.minor != cur_v.minor))
+                    {
+                        return Err(CoreError::Installer(format!(
+                            "upgrading dependency {} from {} to {} is a major change; pass --allow-major",
+                            node.id, cur_v, new_v
+                        )));
+                    }
+                    let dep_idx = client.show(&node.id)?;
+                    let dep_pub = dep_idx
+                        .versions
+                        .into_iter()
+                        .find(|v| v.version == node.version && !v.yanked)
+                        .ok_or_else(|| {
+                            CoreError::Registry(format!(
+                                "missing published version {} {} for dependency upgrade",
+                                node.id, node.version
+                            ))
+                        })?;
+                    upgrade_to_candidate(
+                        cli,
+                        client,
+                        registry,
+                        cfg,
+                        bases,
+                        store,
+                        scope,
+                        project,
+                        target,
+                        &node.id,
+                        installed_dep_ver,
+                        &node.version,
+                        &dep_pub.manifest_toml,
+                        allow_major,
+                        deny_scripts,
+                        modules,
+                        verify,
+                        keys,
+                        no_deps,
+                        Some(id),
+                        visiting,
+                        results,
+                    )?;
+                    continue;
                 }
                 let dep_staging = staging_dir(scope, project, cli.root.as_deref(), target.os)?;
                 let dep_input = prepare_registry_artifact(
@@ -3125,9 +3742,9 @@ fn handle_upgrade(
                     registry,
                     cli.allow_file_urls,
                     dep_staging.path(),
-                    &cfg,
+                    cfg,
                     verify,
-                    &keys,
+                    keys,
                 )?;
                 let dep = dep_input.manifest()?;
                 if dep.package.id != node.id
@@ -3155,7 +3772,7 @@ fn handle_upgrade(
                         PlatformRoots::resolve_versioned_with_project(
                             scope,
                             target.os,
-                            &bases,
+                            bases,
                             &node.id,
                             &node.version,
                             cli.root.as_deref(),
@@ -3165,7 +3782,7 @@ fn handle_upgrade(
                         PlatformRoots::resolve_with_project(
                             scope,
                             target.os,
-                            &bases,
+                            bases,
                             &node.id,
                             cli.root.as_deref(),
                             project,
@@ -3182,7 +3799,7 @@ fn handle_upgrade(
                             Some(PlatformRoots::version_dir_with_project(
                                 scope,
                                 target.os,
-                                &bases,
+                                bases,
                                 &node.id,
                                 &node.version,
                                 cli.root.as_deref(),
@@ -3191,12 +3808,12 @@ fn handle_upgrade(
                         install_opts.shared_slot_owner =
                             Some(vaelget_installer::slot_owner_key(scope, project)?.to_owned());
                     }
-                    let deps = install_dependencies(&store, &dep, scope, target)?;
+                    let deps = install_dependencies(store, &dep, scope, target)?;
                     execute_compiled_install_with_metadata(
                         &dep_compiled,
                         dep_staging.path(),
                         &roots,
-                        &mut store,
+                        store,
                         &install_opts,
                         &deps,
                         false,
@@ -3205,14 +3822,14 @@ fn handle_upgrade(
             }
         }
         if !cli.dry_run {
-            let explicit = store.is_package_explicit(&id, scope)?;
+            let explicit = store.is_package_explicit(id, scope)?;
             let roots = if scope == InstallScope::Project {
                 PlatformRoots::resolve_versioned_with_project(
                     scope,
                     target.os,
-                    &bases,
-                    &id,
-                    &candidate.version,
+                    bases,
+                    id,
+                    target_version,
                     cli.root.as_deref(),
                     project,
                 )?
@@ -3220,8 +3837,8 @@ fn handle_upgrade(
                 PlatformRoots::resolve_with_project(
                     scope,
                     target.os,
-                    &bases,
-                    &id,
+                    bases,
+                    id,
                     cli.root.as_deref(),
                     project,
                 )?
@@ -3236,43 +3853,37 @@ fn handle_upgrade(
                 install_opts.shared_slot_dir = Some(PlatformRoots::version_dir_with_project(
                     scope,
                     target.os,
-                    &bases,
-                    &id,
-                    &candidate.version,
+                    bases,
+                    id,
+                    target_version,
                     cli.root.as_deref(),
                     project,
                 )?);
                 install_opts.shared_slot_owner =
                     Some(vaelget_installer::slot_owner_key(scope, project)?.to_owned());
             }
-            let deps = install_dependencies(&store, &manifest, scope, target)?;
+            let deps = install_dependencies(store, &manifest, scope, target)?;
             upgrade_package_with_metadata(
                 &compiled,
                 staging.path(),
                 &roots,
-                &mut store,
+                store,
                 &install_opts,
                 &deps,
                 explicit,
             )?;
         }
-        results.push(serde_json::json!({"id": id.as_str(), "installed_version": pkg.version, "available_version": candidate.version, "new_demands": changes}));
-    }
-    if cli.json {
-        println!("{}", serde_json::Value::Array(results));
-    } else if results.is_empty() {
-        println!("all packages up to date");
-    } else {
-        for item in results {
-            println!(
-                "{} {} -> {}",
-                item["id"].as_str().unwrap_or_default(),
-                item["installed_version"].as_str().unwrap_or_default(),
-                item["available_version"].as_str().unwrap_or_default()
-            );
-        }
-    }
-    Ok(())
+        results.push(serde_json::json!({
+            "id": id.as_str(),
+            "installed_version": current_version,
+            "available_version": target_version,
+            "new_demands": changes,
+            "dry_run": cli.dry_run,
+        }));
+        Ok(())
+    })();
+    visiting.remove(id);
+    res
 }
 
 enum PreparedInput {
@@ -3385,14 +3996,12 @@ pub(crate) fn prepare_input(
     cfg: &VaelgetConfig,
     verify: bool,
     pubkey: &[String],
+    feed_pubkeys: &[String],
 ) -> Outcome<PreparedInput> {
     let path = Path::new(target_arg);
     if path.is_dir() {
-        let manifest = ["vpkg.toml", "vpkg.yaml", "vpkg.yml", "vpkg.json"]
-            .iter()
-            .map(|name| path.join(name))
-            .find(|candidate| candidate.is_file())
-            .or_else(|| find_config_script_in_dir(path))
+        let manifest = find_config_script_in_dir(path)
+            .or_else(|| discover_declarative_manifest(path))
             .ok_or_else(|| {
                 CoreError::Manifest(format!("no package manifest in {}", path.display()))
             })?;
@@ -3405,6 +4014,7 @@ pub(crate) fn prepare_input(
             cfg,
             verify,
             pubkey,
+            feed_pubkeys,
         );
     }
     if path.is_file() {
@@ -3474,7 +4084,8 @@ pub(crate) fn prepare_input(
         ))
     })?;
     let pkg_id = PackageId::new(target_arg)?;
-    let resolved = RegistryClient::open(reg)?.resolve(&pkg_id, None, target)?;
+    let resolved =
+        open_verified_registry(reg, feed_pubkeys, cfg)?.resolve(&pkg_id, None, target)?;
     prepare_registry_artifact(
         resolved,
         &pkg_id,
@@ -3652,6 +4263,65 @@ fn format_ext(fmt: ManifestFormat) -> &'static str {
     }
 }
 
+/// Renders a machine profile to the requested format/output destination.
+#[allow(clippy::too_many_arguments)]
+fn render_machine_profile(
+    profile: &MachineProfile,
+    out_fmt: ManifestFormat,
+    output: Option<&Path>,
+    out_dir: Option<&Path>,
+    write: bool,
+    check: bool,
+    json_mode: bool,
+    cfg_path: &Path,
+) -> Outcome<()> {
+    let ext = format_ext(out_fmt);
+    let base_dir = cfg_path.parent().unwrap_or_else(|| Path::new("."));
+    let rendered = match out_fmt {
+        ManifestFormat::Toml => profile.to_toml_string()?,
+        ManifestFormat::Yaml => profile.to_yaml_string()?,
+        ManifestFormat::Json => profile.to_json_string()?,
+    };
+    let dest = output
+        .map(Path::to_path_buf)
+        .or_else(|| out_dir.map(|dir| dir.join(format!("machine.{ext}"))))
+        .or_else(|| (write || check).then(|| base_dir.join(format!("machine.{ext}"))));
+    if check {
+        let path = dest.as_ref().expect("check sets destination");
+        check_rendered_file(path, &rendered, cfg_path)?;
+        if json_mode {
+            println!(
+                "{}",
+                serde_json::json!({"status": "up_to_date", "target": path})
+            );
+        } else {
+            println!("up-to-date: {}", path.display());
+        }
+    } else if let Some(path) = dest {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&path, rendered)?;
+        if json_mode {
+            println!(
+                "{}",
+                serde_json::json!({"output": path, "profile_id": profile.machine.id})
+            );
+        } else {
+            println!(
+                "rendered machine profile {} -> {}",
+                profile.machine.id,
+                path.display()
+            );
+        }
+    } else if json_mode {
+        println!("{}", profile.to_json_string()?);
+    } else {
+        print!("{rendered}");
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_render(
     source: Option<&Path>,
@@ -3662,6 +4332,8 @@ fn handle_render(
     check: bool,
     vars: &[String],
     json_mode: bool,
+    section: Option<&str>,
+    scope: InstallScope,
 ) -> Outcome<()> {
     if output.is_some() && (write || out_dir.is_some()) {
         return Err(CoreError::Manifest(
@@ -3672,6 +4344,89 @@ fn handle_render(
         return Err(CoreError::Manifest(
             "pass either `--write` or `--out-dir <dir>`, not both".to_owned(),
         ));
+    }
+    // Machine-profile rendering: either an explicit `--section`, or a static
+    // host file that parses as a concise machine profile.
+    if section.is_some() || source.is_some_and(|src| src.is_file() && !is_config_script_path(src)) {
+        if let Some(src) = source.filter(|src| src.is_file()) {
+            let mut parse_options = MachineParseOptions::default().with_default_scope(scope);
+            if let Some(sec) = section {
+                parse_options = parse_options.with_section(sec.to_owned());
+            }
+            if let Some(stem) = src.file_stem().and_then(|s| s.to_str()) {
+                parse_options = parse_options.with_fallback_id(stem.to_owned());
+            }
+            let profile = if section.is_some() {
+                if is_config_script_path(src) {
+                    eval_machine_section_file(
+                        src,
+                        parse_var_pairs(vars)?,
+                        &parse_options,
+                        &ScriptOptions::default(),
+                    )?
+                } else {
+                    MachineProfile::parse_section(
+                        &fs::read_to_string(src)?,
+                        ManifestFormat::from_path(src)?,
+                        &parse_options,
+                    )?
+                }
+            } else {
+                match MachineProfile::parse_section(
+                    &fs::read_to_string(src)?,
+                    ManifestFormat::from_path(src)?,
+                    &parse_options,
+                ) {
+                    Ok(profile) => profile,
+                    Err(_) => {
+                        // Preserve the existing "not a config script" error below.
+                        let cfg_path = resolve_config_entry(source)?;
+                        let _ = cfg_path;
+                        return Err(CoreError::Manifest(format!(
+                            "{} is not a TypeScript/JavaScript config file (.vts/.ts/.mts/.vjs/.js/.mjs)",
+                            src.display()
+                        )));
+                    }
+                }
+            };
+            let out_fmt = match format {
+                Some(explicit) => explicit.into(),
+                None => match output {
+                    Some(out) => ManifestFormat::from_path(out)?,
+                    None => ManifestFormat::Toml,
+                },
+            };
+            return render_machine_profile(
+                &profile, out_fmt, output, out_dir, write, check, json_mode, src,
+            );
+        }
+        if section.is_some() {
+            // Directory (or default ".") source with `--section`: resolve the script inside.
+            let cfg_path = resolve_config_entry(source)?;
+            let mut parse_options = MachineParseOptions::default().with_default_scope(scope);
+            if let Some(sec) = section {
+                parse_options = parse_options.with_section(sec.to_owned());
+            }
+            if let Some(stem) = cfg_path.file_stem().and_then(|s| s.to_str()) {
+                parse_options = parse_options.with_fallback_id(stem.to_owned());
+            }
+            let profile = eval_machine_section_file(
+                &cfg_path,
+                parse_var_pairs(vars)?,
+                &parse_options,
+                &ScriptOptions::default(),
+            )?;
+            let out_fmt = match format {
+                Some(explicit) => explicit.into(),
+                None => match output {
+                    Some(out) => ManifestFormat::from_path(out)?,
+                    None => ManifestFormat::Toml,
+                },
+            };
+            return render_machine_profile(
+                &profile, out_fmt, output, out_dir, write, check, json_mode, &cfg_path,
+            );
+        }
     }
     let cfg_path = resolve_config_entry(source)?;
     let var_map = parse_var_pairs(vars)?;
@@ -3688,51 +4443,9 @@ fn handle_render(
     let base_dir = cfg_path.parent().unwrap_or_else(|| Path::new("."));
 
     match eval.kind {
-        ConfigOutputKind::MachineProfile(profile) => {
-            let rendered = match out_fmt {
-                ManifestFormat::Toml => profile.to_toml_string()?,
-                ManifestFormat::Yaml => profile.to_yaml_string()?,
-                ManifestFormat::Json => profile.to_json_string()?,
-            };
-            let dest = output
-                .map(Path::to_path_buf)
-                .or_else(|| out_dir.map(|dir| dir.join(format!("machine.{ext}"))))
-                .or_else(|| (write || check).then(|| base_dir.join(format!("machine.{ext}"))));
-            if check {
-                let path = dest.as_ref().expect("check sets destination");
-                check_rendered_file(path, &rendered, &cfg_path)?;
-                if json_mode {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status": "up_to_date", "target": path})
-                    );
-                } else {
-                    println!("up-to-date: {}", path.display());
-                }
-            } else if let Some(path) = dest {
-                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::write(&path, rendered)?;
-                if json_mode {
-                    println!(
-                        "{}",
-                        serde_json::json!({"output": path, "profile_id": profile.machine.id})
-                    );
-                } else {
-                    println!(
-                        "rendered machine profile {} -> {}",
-                        profile.machine.id,
-                        path.display()
-                    );
-                }
-            } else if json_mode {
-                println!("{}", profile.to_json_string()?);
-            } else {
-                print!("{rendered}");
-            }
-            Ok(())
-        }
+        ConfigOutputKind::MachineProfile(profile) => render_machine_profile(
+            &profile, out_fmt, output, out_dir, write, check, json_mode, &cfg_path,
+        ),
         ConfigOutputKind::Single(manifest) => {
             let rendered = manifest.to_format_string(out_fmt)?;
             let dest_path = if let Some(out) = output {
@@ -3947,7 +4660,51 @@ fn check_rendered_file(path: &Path, expected: &str, cfg_path: &Path) -> Outcome<
     Ok(())
 }
 
-fn handle_validate(target_path: &Path, json_mode: bool) -> Outcome<()> {
+fn handle_validate(
+    target_path: &Path,
+    json_mode: bool,
+    scope: InstallScope,
+    section: Option<&str>,
+) -> Outcome<()> {
+    if let Some(sec) = section {
+        let mut parse_options = MachineParseOptions::default().with_default_scope(scope);
+        parse_options = parse_options.with_section(sec.to_owned());
+        if let Some(stem) = target_path.file_stem().and_then(|s| s.to_str()) {
+            parse_options = parse_options.with_fallback_id(stem.to_owned());
+        }
+        let profile = if target_path.is_dir() {
+            match find_config_script_in_dir(target_path) {
+                Some(cfg) => eval_machine_section_file(
+                    &cfg,
+                    BTreeMap::new(),
+                    &parse_options,
+                    &ScriptOptions::default(),
+                )?,
+                None => {
+                    let manifest_path = target_path.join("vpkg.toml");
+                    MachineProfile::parse_section(
+                        &fs::read_to_string(&manifest_path)?,
+                        ManifestFormat::from_path(&manifest_path)?,
+                        &parse_options,
+                    )?
+                }
+            }
+        } else if is_config_script_path(target_path) {
+            eval_machine_section_file(
+                target_path,
+                BTreeMap::new(),
+                &parse_options,
+                &ScriptOptions::default(),
+            )?
+        } else {
+            MachineProfile::parse_section(
+                &fs::read_to_string(target_path)?,
+                ManifestFormat::from_path(target_path)?,
+                &parse_options,
+            )?
+        };
+        return print_valid_machine(&profile, json_mode);
+    }
     let config_script = if target_path.is_dir() {
         let toml_path = target_path.join("vpkg.toml");
         if toml_path.is_file() {
@@ -4025,8 +4782,14 @@ fn handle_validate(target_path: &Path, json_mode: bool) -> Outcome<()> {
     };
     let raw = fs::read_to_string(&manifest_path)?;
     let format = ManifestFormat::from_path(&manifest_path)?;
-    if let Ok(profile) = MachineProfile::parse(&raw, format) {
-        return print_valid_machine(&profile, json_mode);
+    {
+        let mut parse_options = MachineParseOptions::default().with_default_scope(scope);
+        if let Some(stem) = manifest_path.file_stem().and_then(|s| s.to_str()) {
+            parse_options = parse_options.with_fallback_id(stem.to_owned());
+        }
+        if let Ok(profile) = MachineProfile::parse_section(&raw, format, &parse_options) {
+            return print_valid_machine(&profile, json_mode);
+        }
     }
     let parsed = load_manifest_from_path(&manifest_path)?;
     print_valid_single(&parsed, json_mode)
@@ -4106,20 +4869,6 @@ fn handle_pack(
         )));
     }
 
-    let toml_path = source.join("vpkg.toml");
-    if toml_path.is_file() {
-        let manifest = VaelManifest::from_file(&toml_path)?;
-        let out_path = resolve_single_pack_output(
-            manifest.package.id.as_str(),
-            &manifest.package.version,
-            output,
-            out_dir,
-        )?;
-        let meta = pack(source, &out_path)?;
-        print_single_pack_result(&out_path, &meta, key.as_ref(), json_mode)?;
-        return Ok(());
-    }
-
     if let Some(cfg_path) = find_config_script_in_dir(source) {
         return pack_from_config_script(
             &cfg_path,
@@ -4132,8 +4881,21 @@ fn handle_pack(
         );
     }
 
+    if let Some(manifest_path) = discover_declarative_manifest(source) {
+        let manifest = VaelManifest::from_file(&manifest_path)?;
+        let out_path = resolve_single_pack_output(
+            manifest.package.id.as_str(),
+            &manifest.package.version,
+            output,
+            out_dir,
+        )?;
+        let meta = pack(source, &out_path)?;
+        print_single_pack_result(&out_path, &meta, key.as_ref(), json_mode)?;
+        return Ok(());
+    }
+
     Err(CoreError::Archive(format!(
-        "missing vpkg.toml or vpkg.ts/vpkg.vts in {}",
+        "missing vpkg.vts/vpkg.ts/vpkg.json/vpkg.toml/vpkg.yaml in {}",
         source.display()
     )))
 }
@@ -4206,7 +4968,7 @@ fn pack_from_config_script(
             "machine profiles cannot be packed; use `vget apply`".into(),
         )),
         ConfigOutputKind::Single(manifest) => {
-            let mut builder = VpkgBuilder::from_toml(manifest.to_toml_string()?)?;
+            let mut builder = VpkgBuilder::from_manifest_json(manifest.as_ref().clone())?;
             attach_default_dirs(&mut builder, base_dir)?;
             let out_path = resolve_single_pack_output(
                 manifest.package.id.as_str(),
@@ -4322,7 +5084,7 @@ fn pack_from_config_script(
     }
 }
 
-fn attach_default_dirs(builder: &mut VpkgBuilder, base_dir: &Path) -> Outcome<()> {
+pub(crate) fn attach_default_dirs(builder: &mut VpkgBuilder, base_dir: &Path) -> Outcome<()> {
     let bin_dir = base_dir.join("bin");
     if bin_dir.exists() {
         builder.add_bins_dir(&bin_dir)?;
@@ -4372,12 +5134,12 @@ fn resolve_safe_bundle_path(base_dir: &Path, rel: &str, expect_dir: bool) -> Out
     Ok(cur)
 }
 
-fn build_bundle_vpkg(
+pub(crate) fn build_bundle_vpkg(
     base_dir: &Path,
     entry: &BundlePackageEntry,
     out_path: &Path,
 ) -> Outcome<VpkgMetadata> {
-    let mut builder = VpkgBuilder::from_toml(entry.manifest.to_toml_string()?)?;
+    let mut builder = VpkgBuilder::from_manifest_json(entry.manifest.clone())?;
 
     if let Some(ref dir_rel) = entry.bin_dir {
         let resolved = resolve_safe_bundle_path(base_dir, dir_rel, true)?;
@@ -4456,12 +5218,7 @@ fn handle_registry_publish(
     }
 
     let config_script = if artifact.is_dir() {
-        let toml_path = artifact.join("vpkg.toml");
-        if toml_path.is_file() {
-            None
-        } else {
-            Some(resolve_config_entry(Some(artifact))?)
-        }
+        find_config_script_in_dir(artifact)
     } else if is_config_script_path(artifact) {
         Some(artifact.to_path_buf())
     } else {
@@ -4481,13 +5238,11 @@ fn handle_registry_publish(
             ConfigOutputKind::Single(manifest) => {
                 let pub_ver = if manifest.package.kind == PackageKind::Package {
                     let stage = tempdir()?;
-                    let mut builder = VpkgBuilder::from_toml(manifest.to_toml_string()?)?;
-                    attach_default_dirs(&mut builder, base_dir)?;
                     let vpkg_path = stage.path().join(format!(
                         "{}-{}.vpkg",
                         manifest.package.id, manifest.package.version
                     ));
-                    builder.write_file(&vpkg_path)?;
+                    pack_manifest_json(*manifest, base_dir, &vpkg_path)?;
                     publish_vpkg(reg_dir, &vpkg_path, overwrite)?
                 } else {
                     publish_manifest_value(reg_dir, &manifest, overwrite)?
@@ -4528,8 +5283,13 @@ fn handle_registry_publish(
     }
 
     let manifest_path = if artifact.is_dir() {
-        let toml_path = artifact.join("vpkg.toml");
-        let manifest = VaelManifest::from_file(&toml_path)?;
+        let decl = discover_declarative_manifest(artifact).ok_or_else(|| {
+            CoreError::Registry(format!(
+                "missing vpkg.vts/vpkg.ts/vpkg.json/vpkg.toml/vpkg.yaml in {}",
+                artifact.display()
+            ))
+        })?;
+        let manifest = VaelManifest::from_file(&decl)?;
         if manifest.package.kind == PackageKind::Package {
             let stage = tempdir()?;
             let vpkg_path = stage.path().join(format!(
@@ -4540,7 +5300,7 @@ fn handle_registry_publish(
             let pub_ver = publish_vpkg(reg_dir, &vpkg_path, overwrite)?;
             return print_published_single(&pub_ver, json_mode);
         }
-        toml_path
+        decl
     } else {
         artifact.to_path_buf()
     };
@@ -4573,7 +5333,7 @@ fn resolve_config_entry(source: Option<&Path>) -> Outcome<PathBuf> {
     if target.is_dir() {
         find_config_script_in_dir(target).ok_or_else(|| {
             CoreError::Manifest(format!(
-                "no vpkg.vts, vpkg.ts, vpkg.mts, vpkg.js, or vpkg.mjs found in {}",
+                "no vpkg.vts, vpkg.ts, vpkg.mts, vpkg.vjs, vpkg.js, or vpkg.mjs found in {}",
                 target.display()
             ))
         })
@@ -4582,7 +5342,7 @@ fn resolve_config_entry(source: Option<&Path>) -> Outcome<PathBuf> {
             Ok(target.to_path_buf())
         } else {
             Err(CoreError::Manifest(format!(
-                "{} is not a TypeScript/JavaScript config file (.vts/.ts/.mts/.js/.mjs)",
+                "{} is not a TypeScript/JavaScript config file (.vts/.ts/.mts/.vjs/.js/.mjs)",
                 target.display()
             )))
         }
@@ -4645,6 +5405,98 @@ fn render_init_template(
     format: InitFormatArg,
 ) -> Outcome<String> {
     match format {
+        InitFormatArg::Js | InitFormatArg::Vjs => Ok(match kind {
+            InitKindArg::Package => format!(
+                r#"import {{ defineConfig }} from "vaelget:config";
+
+// Declarative JavaScript config evaluated hermetically by Vaelget and consolidated into JSON.
+// Only add `install.script` (`scripts/install.vjs` / `.js`) when execution order or scripting is needed.
+export default defineConfig((ctx) => ({{
+  schemaVersion: 1,
+  package: {{
+    id: "{id}",
+    version: ctx.vars.version ?? "{version}",
+    kind: "package",
+  }},
+  install: {{
+    bins: ["bin/{id}"],
+  }},
+}}));
+"#
+            ),
+            InitKindArg::Meta => format!(
+                r#"import {{ defineConfig }} from "vaelget:config";
+
+const targets = [];
+for (const os of ["linux", "macos", "windows"]) {{
+  for (const arch of ["x86_64", "aarch64"]) {{
+    targets.push({{
+      os,
+      arch,
+      package: `{id}-${{os}}-${{arch}}`,
+    }});
+  }}
+}}
+
+export default defineConfig({{
+  schemaVersion: 1,
+  package: {{
+    id: "{id}",
+    version: "{version}",
+    kind: "meta",
+  }},
+  targets,
+}});
+"#
+            ),
+            InitKindArg::External => format!(
+                r#"import {{ defineConfig }} from "vaelget:config";
+
+const checksums = [
+  {{
+    os: "linux",
+    arch: "x86_64",
+    sha256: "{sha}",
+  }},
+  {{
+    os: "macos",
+    arch: "aarch64",
+    sha256: "{sha}",
+  }},
+];
+
+const sources = [];
+for (const item of checksums) {{
+  sources.push({{
+    os: item.os,
+    arch: item.arch,
+    url: `https://example.com/{id}-v{version}-${{item.os}}-${{item.arch}}.tar.gz`,
+    sha256: item.sha256,
+    format: "tar.gz",
+    stripComponents: 1,
+    verifyBin: "{id}",
+  }});
+}}
+
+export default defineConfig({{
+  schemaVersion: 1,
+  package: {{
+    id: "{id}",
+    version: "{version}",
+    kind: "external",
+  }},
+  demands: {{
+    network: true,
+  }},
+  sources,
+  install: {{
+    bin: "{id}",
+  }},
+}});
+"#,
+                sha = "0".repeat(64)
+            ),
+        }),
         InitFormatArg::Ts | InitFormatArg::Vts => Ok(match kind {
             InitKindArg::Package => format!(
                 r#"import {{ defineConfig }} from "vaelget:config";
@@ -4755,7 +5607,9 @@ export default defineConfig({{
             match format {
                 InitFormatArg::Toml => eval.manifest.to_toml_string(),
                 InitFormatArg::Yaml => eval.manifest.to_yaml_string(),
-                InitFormatArg::Ts | InitFormatArg::Vts => unreachable!(),
+                InitFormatArg::Ts | InitFormatArg::Vts | InitFormatArg::Js | InitFormatArg::Vjs => {
+                    unreachable!()
+                }
             }
         }
     }
@@ -4854,16 +5708,16 @@ pub(crate) fn uninstall_options(
 fn completion_text(shell: ShellArg) -> &'static str {
     match shell {
         ShellArg::Bash => {
-            "complete -W \"init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install apply use versions uninstall autoremove outdated upgrade list verify which exec env registry config completion\" vget"
+            "complete -W \"init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install apply use versions uninstall autoremove outdated upgrade update list verify which exec env registry config completion\" vget"
         }
         ShellArg::Zsh => {
-            "#compdef vget\n_arguments '1:command:(init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install apply use versions uninstall autoremove outdated upgrade list verify which exec env registry config completion)'"
+            "#compdef vget\n_arguments '1:command:(init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install apply use versions uninstall autoremove outdated upgrade update list verify which exec env registry config completion)'"
         }
         ShellArg::Fish => {
-            "complete -c vget -f -a 'init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install apply use versions uninstall autoremove outdated upgrade list verify which exec env registry config completion'"
+            "complete -c vget -f -a 'init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install apply use versions uninstall autoremove outdated upgrade update list verify which exec env registry config completion'"
         }
         ShellArg::Powershell => {
-            "Register-ArgumentCompleter -Native -CommandName vget -ScriptBlock { param($w) 'init','render','types','keygen','sign','verify-sig','pack','pack-bin','install-bin','demands','inspect','validate','plan','install','apply','use','versions','uninstall','autoremove','outdated','upgrade','list','verify','which','exec','env','registry','config','completion' }"
+            "Register-ArgumentCompleter -Native -CommandName vget -ScriptBlock { param($w) 'init','render','types','keygen','sign','verify-sig','pack','pack-bin','install-bin','demands','inspect','validate','plan','install','apply','use','versions','uninstall','autoremove','outdated','upgrade','update','list','verify','which','exec','env','registry','config','completion' }"
         }
         ShellArg::Nushell => "export extern \"vget\" [ command: string ]",
     }

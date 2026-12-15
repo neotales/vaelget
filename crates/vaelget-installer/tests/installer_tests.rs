@@ -246,6 +246,7 @@ mod dsc_tests {
         DscExecuteOptions {
             run_id: "run-1".into(),
             profile_path: None,
+            profile_section: None,
             reboot_policy: policy,
             resume,
             ignore_reboot_barrier: false,
@@ -739,6 +740,64 @@ mod dsc_tests {
         assert!(!marker.exists());
         assert!(!driver.os_reboot_pending());
         driver.trigger_reboot("test").unwrap();
+    }
+
+    #[test]
+    fn plan_with_default_scope_resolves_provider_scopes_and_preserves_sha() {
+        use vaelget_core::ProviderId;
+        use vaelget_installer::plan_machine_profile_with_default_scope;
+        let mut apt = spec("apt-pkg", EnsureState::Present, RebootBehavior::None, &[]);
+        apt.source = DesiredPackageSource::Ospm {
+            provider: ProviderId::new("apt").unwrap(),
+            package: "curl".into(),
+        };
+        let mut cargo = spec("cargo-pkg", EnsureState::Present, RebootBehavior::None, &[]);
+        cargo.source = DesiredPackageSource::Ospm {
+            provider: ProviderId::new("cargo").unwrap(),
+            package: "rg".into(),
+        };
+        let p = profile(vec![apt, cargo]);
+        let e = executor(&[]);
+        // Default Project: apt forced to Global, cargo honors Project.
+        let plan =
+            plan_machine_profile_with_default_scope(&p, &target(), InstallScope::Project, &e)
+                .unwrap();
+        let scope_of = |id: &str| {
+            plan.steps()
+                .iter()
+                .find(|s| s.id.as_str() == id)
+                .unwrap()
+                .scope
+        };
+        assert_eq!(scope_of("apt-pkg"), InstallScope::Global);
+        assert_eq!(scope_of("cargo-pkg"), InstallScope::Project);
+
+        // plan_machine_profile delegates with profile.defaults.scope (User):
+        // identical profile_sha256 to explicit planning with that scope.
+        let via_default = plan_machine_profile(&p, &target(), &e).unwrap();
+        let via_explicit =
+            plan_machine_profile_with_default_scope(&p, &target(), p.defaults.scope, &e).unwrap();
+        assert_eq!(via_default.profile_sha256(), via_explicit.profile_sha256());
+        assert_eq!(scope_of("cargo-pkg"), InstallScope::Project); // from earlier plan
+        assert_eq!(
+            via_default
+                .steps()
+                .iter()
+                .find(|s| s.id.as_str() == "cargo-pkg")
+                .unwrap()
+                .scope,
+            InstallScope::User
+        );
+
+        // Explicit invalid scope fails planning closed.
+        let mut bad = spec("bad", EnsureState::Present, RebootBehavior::None, &[]);
+        bad.source = DesiredPackageSource::Ospm {
+            provider: ProviderId::new("apt").unwrap(),
+            package: "curl".into(),
+        };
+        bad.scope = Some(InstallScope::User);
+        let bad_profile = profile(vec![bad]);
+        assert!(plan_machine_profile(&bad_profile, &target(), &e).is_err());
     }
 }
 
@@ -3377,4 +3436,1112 @@ fn desktop_shortcut_executable_scheduled_task_mime_handler_and_process_kill() {
             .is_err()
         );
     }
+}
+
+#[test]
+fn windows_shim_escapes_percent_and_strips_bat_and_exe_case_insensitively() {
+    let tmp = tempdir().unwrap();
+    let root_dir = tmp.path().join("sandbox-100%dir");
+    let src_dir = tmp.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    let bin_exe = src_dir.join("TOOL.EXE");
+    let bin_bat = src_dir.join("helper.BAT");
+    fs::write(&bin_exe, b"exe").unwrap();
+    fs::write(&bin_bat, b"@echo off\r\n").unwrap();
+
+    let mut store = MemoryJournal::new();
+    let bases = PlatformEnvBases::default();
+    let opts = PrepareOptions {
+        scope: InstallScope::User,
+        target: TargetTriple::new(TargetOs::Windows, TargetArch::X86_64, None).unwrap(),
+        ..Default::default()
+    };
+
+    install_binary_side_by_side(
+        &BinaryInstall {
+            path: &bin_exe,
+            id: PackageId::new("win-tool").unwrap(),
+            version: "1.0.0",
+            bin_name: Some("TOOL.EXE"),
+        },
+        &bases,
+        Some(&root_dir),
+        &mut store,
+        &opts,
+        true,
+        false,
+    )
+    .unwrap();
+    install_binary_side_by_side(
+        &BinaryInstall {
+            path: &bin_bat,
+            id: PackageId::new("win-helper").unwrap(),
+            version: "1.0.0",
+            bin_name: Some("helper.BAT"),
+        },
+        &bases,
+        Some(&root_dir),
+        &mut store,
+        &opts,
+        true,
+        false,
+    )
+    .unwrap();
+
+    let shims = PlatformRoots::shims_dir_with_project(
+        InstallScope::User,
+        TargetOs::Windows,
+        &bases,
+        Some(&root_dir),
+        None,
+    )
+    .unwrap();
+    let tool_cmd = shims.join("TOOL.cmd");
+    let helper_cmd = shims.join("helper.cmd");
+    assert!(tool_cmd.is_file());
+    assert!(helper_cmd.is_file());
+    let content = fs::read_to_string(&tool_cmd).unwrap();
+    assert!(
+        content.contains("sandbox-100%%dir"),
+        "expected % escaped to %% in shim: {content}"
+    );
+
+    uninstall_version(
+        &PackageId::new("win-tool").unwrap(),
+        "1.0.0",
+        InstallScope::User,
+        TargetOs::Windows,
+        &bases,
+        Some(&root_dir),
+        &mut store,
+    )
+    .unwrap();
+    assert!(!tool_cmd.exists());
+}
+
+#[test]
+fn project_scope_upgrade_removes_empty_old_version_slot_for_last_owner() {
+    use vaelget_installer::{register_slot_owner, slot_owner_key, upgrade_package_with_metadata};
+
+    let tmp = tempdir().unwrap();
+    let shared_root = tmp.path().join("vael");
+    let proj_a = tmp.path().join("proj-a");
+    let proj_b = tmp.path().join("proj-b");
+    fs::create_dir_all(&proj_a).unwrap();
+    fs::create_dir_all(&proj_b).unwrap();
+
+    let bases = PlatformEnvBases {
+        xdg_data_home: Some(shared_root.clone()),
+        local_app_data: Some(shared_root),
+        ..Default::default()
+    };
+    let id = PackageId::new("shared-pkg").unwrap();
+    let target = TargetTriple::current();
+
+    let build_pkg = |version: &str| {
+        let dir = tmp.path().join(format!("pkg-{version}"));
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::write(dir.join("bin/tool"), format!("#!/bin/sh\necho {version}\n")).unwrap();
+        fs::write(
+            dir.join("vpkg.toml"),
+            format!(
+                "schema_version = 1\n[package]\nid = \"shared-pkg\"\nversion = \"{version}\"\n[[install.bins]]\nsrc = \"bin/tool\"\n"
+            ),
+        )
+        .unwrap();
+        dir
+    };
+
+    let pkg_v1 = build_pkg("1.0.0");
+    let pkg_v2 = build_pkg("1.1.0");
+    let owner_a = slot_owner_key(InstallScope::Project, Some(&proj_a)).unwrap();
+    let owner_b = slot_owner_key(InstallScope::Project, Some(&proj_b)).unwrap();
+
+    let slot_v1 = PlatformRoots::version_dir_with_project(
+        InstallScope::Project,
+        target.os,
+        &bases,
+        &id,
+        "1.0.0",
+        None,
+        Some(&proj_a),
+    )
+    .unwrap();
+    let slot_v2 = PlatformRoots::version_dir_with_project(
+        InstallScope::Project,
+        target.os,
+        &bases,
+        &id,
+        "1.1.0",
+        None,
+        Some(&proj_a),
+    )
+    .unwrap();
+
+    let stage1 = tempdir().unwrap();
+    let prep1 = PrepareOptions {
+        scope: InstallScope::Project,
+        target: target.clone(),
+        ..Default::default()
+    };
+    let compiled1 = vaelget_installer::prepare_package(
+        PackageSource::ManifestFile(&pkg_v1.join("vpkg.toml")),
+        stage1.path(),
+        &prep1,
+    )
+    .unwrap();
+    let roots1 = PlatformRoots::resolve_versioned_with_project(
+        InstallScope::Project,
+        target.os,
+        &bases,
+        &id,
+        "1.0.0",
+        None,
+        Some(&proj_a),
+    )
+    .unwrap();
+    fs::create_dir_all(proj_a.join(".vael")).unwrap();
+    let mut store = StateStore::open(proj_a.join(".vael/state.db")).unwrap();
+    let mut iopts1 = compiled1.install_options(false, false);
+    iopts1.allow_identical_existing = true;
+    iopts1.shared_slot_dir = Some(slot_v1.clone());
+    iopts1.shared_slot_owner = Some(owner_a.clone());
+    vaelget_installer::execute_compiled_install(
+        &compiled1,
+        stage1.path(),
+        &roots1,
+        &mut store,
+        &iopts1,
+    )
+    .unwrap();
+    assert!(slot_v1.is_dir());
+
+    // Simulate another project (`proj_b`) sharing `slot_v1`: upgrade in `proj_a` must keep `slot_v1`.
+    register_slot_owner(&slot_v1, &owner_b).unwrap();
+
+    let stage2 = tempdir().unwrap();
+    let compiled2 = vaelget_installer::prepare_package(
+        PackageSource::ManifestFile(&pkg_v2.join("vpkg.toml")),
+        stage2.path(),
+        &prep1,
+    )
+    .unwrap();
+    let roots2 = PlatformRoots::resolve_versioned_with_project(
+        InstallScope::Project,
+        target.os,
+        &bases,
+        &id,
+        "1.1.0",
+        None,
+        Some(&proj_a),
+    )
+    .unwrap();
+    let mut iopts2 = compiled2.install_options(false, false);
+    iopts2.allow_identical_existing = true;
+    iopts2.shared_slot_dir = Some(slot_v2.clone());
+    iopts2.shared_slot_owner = Some(owner_a.clone());
+    upgrade_package_with_metadata(
+        &compiled2,
+        stage2.path(),
+        &roots2,
+        &mut store,
+        &iopts2,
+        &[],
+        true,
+    )
+    .unwrap();
+    assert!(slot_v2.is_dir());
+    assert!(
+        slot_v1.is_dir(),
+        "slot_v1 must remain while proj_b still owns it"
+    );
+
+    // Now test single-owner project upgrade (`proj_c` alone): old slot must be removed completely.
+    let proj_c = tmp.path().join("proj-c");
+    fs::create_dir_all(&proj_c).unwrap();
+    let single_id = PackageId::new("solo-pkg").unwrap();
+    let solo_v1_src = tmp.path().join("solo-v1");
+    let solo_v2_src = tmp.path().join("solo-v2");
+    for (dir, ver) in [(&solo_v1_src, "1.0.0"), (&solo_v2_src, "1.1.0")] {
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::write(dir.join("bin/solo"), ver).unwrap();
+        fs::write(
+            dir.join("vpkg.toml"),
+            format!(
+                "schema_version = 1\n[package]\nid = \"solo-pkg\"\nversion = \"{ver}\"\n[[install.bins]]\nsrc = \"bin/solo\"\n"
+            ),
+        )
+        .unwrap();
+    }
+    let owner_c = slot_owner_key(InstallScope::Project, Some(&proj_c)).unwrap();
+    let solo_slot1 = PlatformRoots::version_dir_with_project(
+        InstallScope::Project,
+        target.os,
+        &bases,
+        &single_id,
+        "1.0.0",
+        None,
+        Some(&proj_c),
+    )
+    .unwrap();
+    let solo_slot2 = PlatformRoots::version_dir_with_project(
+        InstallScope::Project,
+        target.os,
+        &bases,
+        &single_id,
+        "1.1.0",
+        None,
+        Some(&proj_c),
+    )
+    .unwrap();
+    fs::create_dir_all(proj_c.join(".vael")).unwrap();
+    let mut store_c = StateStore::open(proj_c.join(".vael/state.db")).unwrap();
+
+    let s1 = tempdir().unwrap();
+    let c1 = vaelget_installer::prepare_package(
+        PackageSource::ManifestFile(&solo_v1_src.join("vpkg.toml")),
+        s1.path(),
+        &prep1,
+    )
+    .unwrap();
+    let r1 = PlatformRoots::resolve_versioned_with_project(
+        InstallScope::Project,
+        target.os,
+        &bases,
+        &single_id,
+        "1.0.0",
+        None,
+        Some(&proj_c),
+    )
+    .unwrap();
+    let mut o1 = c1.install_options(false, false);
+    o1.allow_identical_existing = true;
+    o1.shared_slot_dir = Some(solo_slot1.clone());
+    o1.shared_slot_owner = Some(owner_c.clone());
+    vaelget_installer::execute_compiled_install(&c1, s1.path(), &r1, &mut store_c, &o1).unwrap();
+    assert!(solo_slot1.is_dir());
+
+    let s2 = tempdir().unwrap();
+    let c2 = vaelget_installer::prepare_package(
+        PackageSource::ManifestFile(&solo_v2_src.join("vpkg.toml")),
+        s2.path(),
+        &prep1,
+    )
+    .unwrap();
+    let r2 = PlatformRoots::resolve_versioned_with_project(
+        InstallScope::Project,
+        target.os,
+        &bases,
+        &single_id,
+        "1.1.0",
+        None,
+        Some(&proj_c),
+    )
+    .unwrap();
+    let mut o2 = c2.install_options(false, false);
+    o2.allow_identical_existing = true;
+    o2.shared_slot_dir = Some(solo_slot2.clone());
+    o2.shared_slot_owner = Some(owner_c);
+    upgrade_package_with_metadata(&c2, s2.path(), &r2, &mut store_c, &o2, &[], true).unwrap();
+
+    assert!(solo_slot2.is_dir());
+    assert!(
+        !solo_slot1.exists(),
+        "empty old slot {} should be removed when last owner upgrades",
+        solo_slot1.display()
+    );
+}
+
+#[test]
+fn windows_extension_resolution_handles_exe_cmd_and_bat_without_double_shims() {
+    let tmp = tempdir().unwrap();
+    let src = tmp.path().join("win-ext");
+    fs::create_dir_all(src.join("bin")).unwrap();
+    fs::write(src.join("bin/app.exe"), b"MZ-APP").unwrap();
+    fs::write(src.join("bin/helper.cmd"), b"@echo off\r\necho helper\r\n").unwrap();
+    fs::write(src.join("bin/legacy.bat"), b"@echo off\r\necho legacy\r\n").unwrap();
+    fs::write(
+        src.join("vpkg.toml"),
+        r#"
+[package]
+id = "win-ext"
+version = "1.0.0"
+
+[demands]
+services = true
+
+[install]
+bins = ["bin/app", "bin/helper", "bin/legacy"]
+
+[[install.services]]
+name = "legacy-svc"
+description = "Legacy batch service"
+exec = "bin:legacy"
+enable = false
+start_now = false
+trigger = { kind = "interval", seconds = 300 }
+"#,
+    )
+    .unwrap();
+
+    let mut target = TargetTriple::new(TargetOs::Windows, TargetArch::X86_64, None).unwrap();
+    target.abi = None;
+    let prep = PrepareOptions {
+        scope: InstallScope::User,
+        target: target.clone(),
+        features: FeatureFlags::default(),
+        ..PrepareOptions::default()
+    };
+    let staging = tempdir().unwrap();
+    let compiled = vaelget_installer::prepare_package(
+        PackageSource::ManifestFile(&src.join("vpkg.toml")),
+        staging.path(),
+        &prep,
+    )
+    .unwrap();
+    let bases = PlatformEnvBases {
+        home: Some(tmp.path().join("home")),
+        local_app_data: Some(tmp.path().join("localappdata")),
+        ..PlatformEnvBases::default()
+    };
+    let roots = PlatformRoots::resolve(
+        InstallScope::User,
+        TargetOs::Windows,
+        &bases,
+        &compiled.manifest.package.id,
+        Some(&tmp.path().join("sandbox")),
+    )
+    .unwrap();
+    let mut journal = MemoryJournal::default();
+    let mut opts = compiled.install_options(false, true);
+    opts.demands = compiled.manifest.demands.clone();
+    vaelget_installer::execute_compiled_install(
+        &compiled,
+        staging.path(),
+        &roots,
+        &mut journal,
+        &opts,
+    )
+    .unwrap();
+
+    let bin_dir = roots.get(SafeRoot::Bin);
+    assert!(bin_dir.join("app.exe").is_file());
+    assert!(bin_dir.join("helper.cmd").is_file());
+    assert!(bin_dir.join("legacy.bat").is_file());
+    assert!(!bin_dir.join("helper.cmd.cmd").exists());
+    assert!(!bin_dir.join("legacy.bat.cmd").exists());
+
+    // Launcher & service resolution finds .exe/.cmd/.bat natively.
+    assert_eq!(
+        vaelget_installer::desktop::resolve_launcher_exec(&roots, "bin:helper", TargetOs::Windows),
+        bin_dir.join("helper.cmd").to_string_lossy()
+    );
+    assert_eq!(
+        vaelget_installer::desktop::resolve_launcher_exec(&roots, "bin:legacy", TargetOs::Windows),
+        bin_dir.join("legacy.bat").to_string_lossy()
+    );
+}
+
+#[test]
+fn resolve_project_env_paths_returns_versioned_project_dirs_only() {
+    use vaelget_core::{InstalledPackage, InstalledVersion};
+
+    let sandbox = tempdir().unwrap();
+    let project = tempdir().unwrap();
+    let vael_home = sandbox.path().join("vael");
+    let version_dir = vael_home.join("installs/vpkg/demo-tool/1.2.3");
+    let inactive_dir = vael_home.join("installs/vpkg/demo-tool/0.9.0");
+
+    let mut journal = MemoryJournal::default();
+    journal
+        .record_version(
+            &InstalledVersion {
+                id: "demo-tool".to_owned(),
+                version: "1.2.3".to_owned(),
+                scope: InstallScope::Project,
+                kind: "package".to_owned(),
+                source: "test".to_owned(),
+                manifest_sha256: "0".repeat(64),
+                install_dir: version_dir.to_string_lossy().into_owned(),
+                bins: vec!["demo-tool".to_owned()],
+                active: true,
+                installed_at: "0".to_owned(),
+            },
+            &[],
+        )
+        .unwrap();
+    journal
+        .record_version(
+            &InstalledVersion {
+                id: "demo-tool".to_owned(),
+                version: "0.9.0".to_owned(),
+                scope: InstallScope::Project,
+                kind: "package".to_owned(),
+                source: "test".to_owned(),
+                manifest_sha256: "0".repeat(64),
+                install_dir: inactive_dir.to_string_lossy().into_owned(),
+                bins: vec!["demo-tool".to_owned()],
+                active: false,
+                installed_at: "0".to_owned(),
+            },
+            &[],
+        )
+        .unwrap();
+    // A user-scoped record must not leak into project paths.
+    journal
+        .record_install(
+            &InstalledPackage {
+                id: "user-tool".to_owned(),
+                scope: InstallScope::User,
+                version: "9.9.9".to_owned(),
+                kind: "package".to_owned(),
+                source: "test".to_owned(),
+                manifest_sha256: "0".repeat(64),
+                installed_at: "0".to_owned(),
+            },
+            &[],
+        )
+        .unwrap();
+
+    let bases = PlatformEnvBases::default();
+    let resolved = vaelget_installer::resolve_project_env_paths(
+        &journal,
+        TargetOs::Linux,
+        &bases,
+        Some(sandbox.path()),
+        Some(project.path()),
+    )
+    .unwrap();
+
+    assert_eq!(resolved.bin_dirs, vec![version_dir.join("bin")]);
+    assert_eq!(resolved.env_dirs, vec![version_dir.join("env")]);
+    assert!(
+        resolved
+            .bin_dirs
+            .iter()
+            .all(|d| !d.to_string_lossy().contains(".local/bin")),
+        "project paths must never include ~/.local/bin: {:?}",
+        resolved.bin_dirs
+    );
+}
+
+#[test]
+fn resolve_project_env_paths_rejects_outside_root_and_symlink_install_dirs() {
+    use vaelget_core::InstalledVersion;
+
+    let sandbox = tempdir().unwrap();
+    let project = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let bases = PlatformEnvBases::default();
+    let record = |install_dir: std::path::PathBuf| InstalledVersion {
+        id: "demo-tool".to_owned(),
+        version: "1.2.3".to_owned(),
+        scope: InstallScope::Project,
+        kind: "package".to_owned(),
+        source: "test".to_owned(),
+        manifest_sha256: "0".repeat(64),
+        install_dir: install_dir.to_string_lossy().into_owned(),
+        bins: vec!["demo-tool".to_owned()],
+        active: true,
+        installed_at: "0".to_owned(),
+    };
+
+    // Outside the canonical sandbox/store slot: fail closed.
+    let mut journal = MemoryJournal::default();
+    journal
+        .record_version(&record(outside.path().join("evil")), &[])
+        .unwrap();
+    assert!(
+        vaelget_installer::resolve_project_env_paths(
+            &journal,
+            TargetOs::Linux,
+            &bases,
+            Some(sandbox.path()),
+            Some(project.path()),
+        )
+        .is_err()
+    );
+
+    // Canonical slot whose `bin` is a symlink escaping the store: fail closed.
+    #[cfg(unix)]
+    {
+        let canonical = sandbox.path().join("vael/installs/vpkg/demo-tool/1.2.3");
+        fs::create_dir_all(&canonical).unwrap();
+        std::os::unix::fs::symlink(outside.path(), canonical.join("bin")).unwrap();
+        let mut journal = MemoryJournal::default();
+        journal
+            .record_version(&record(canonical.clone()), &[])
+            .unwrap();
+        assert!(
+            vaelget_installer::resolve_project_env_paths(
+                &journal,
+                TargetOs::Linux,
+                &bases,
+                Some(sandbox.path()),
+                Some(project.path()),
+            )
+            .is_err()
+        );
+        // Symlinked version slot itself also fails closed.
+        fs::remove_dir_all(&canonical).unwrap();
+        let link_parent = sandbox.path().join("vael/installs/vpkg/demo-tool");
+        fs::create_dir_all(&link_parent).unwrap();
+        std::os::unix::fs::symlink(outside.path(), link_parent.join("1.2.3")).unwrap();
+        let mut journal = MemoryJournal::default();
+        journal
+            .record_version(&record(link_parent.join("1.2.3")), &[])
+            .unwrap();
+        assert!(
+            vaelget_installer::resolve_project_env_paths(
+                &journal,
+                TargetOs::Linux,
+                &bases,
+                Some(sandbox.path()),
+                Some(project.path()),
+            )
+            .is_err()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_project_env_paths_rejects_intermediate_ancestor_symlink() {
+    use vaelget_core::InstalledVersion;
+
+    let sandbox = tempdir().unwrap();
+    let project = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    // Outside tree mimics the canonical layout with ordinary directories.
+    let outside_bin = outside.path().join("vpkg/demo-tool/1.2.3/bin");
+    let outside_env = outside.path().join("vpkg/demo-tool/1.2.3/env");
+    fs::create_dir_all(&outside_bin).unwrap();
+    fs::create_dir_all(&outside_env).unwrap();
+    // Intermediate ancestor `<sandbox>/vael/installs/vpkg` is a symlink.
+    let installs = sandbox.path().join("vael/installs");
+    fs::create_dir_all(&installs).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("vpkg"), installs.join("vpkg")).unwrap();
+
+    let canonical = sandbox.path().join("vael/installs/vpkg/demo-tool/1.2.3");
+    let mut journal = MemoryJournal::default();
+    journal
+        .record_version(
+            &InstalledVersion {
+                id: "demo-tool".to_owned(),
+                version: "1.2.3".to_owned(),
+                scope: InstallScope::Project,
+                kind: "package".to_owned(),
+                source: "test".to_owned(),
+                manifest_sha256: "0".repeat(64),
+                install_dir: canonical.to_string_lossy().into_owned(),
+                bins: vec!["demo-tool".to_owned()],
+                active: true,
+                installed_at: "0".to_owned(),
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(
+        vaelget_installer::resolve_project_env_paths(
+            &journal,
+            TargetOs::Linux,
+            &PlatformEnvBases::default(),
+            Some(sandbox.path()),
+            Some(project.path()),
+        )
+        .is_err(),
+        "intermediate ancestor symlink must fail closed"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_project_env_paths_rejects_installed_fallback_version_symlink() {
+    use vaelget_core::InstalledPackage;
+
+    let sandbox = tempdir().unwrap();
+    let project = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let outside_bin = outside.path().join("demo-tool/1.2.3/bin");
+    let outside_env = outside.path().join("demo-tool/1.2.3/env");
+    fs::create_dir_all(&outside_bin).unwrap();
+    fs::create_dir_all(&outside_env).unwrap();
+    // `<id>/<version>` itself is a symlink; only reachable via the
+    // installed-package fallback (no version record is registered).
+    let id_dir = sandbox.path().join("vael/installs/vpkg/demo-tool");
+    fs::create_dir_all(&id_dir).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("demo-tool/1.2.3"), id_dir.join("1.2.3"))
+        .unwrap();
+
+    let mut journal = MemoryJournal::default();
+    journal
+        .record_install(
+            &InstalledPackage {
+                id: "demo-tool".to_owned(),
+                scope: InstallScope::Project,
+                version: "1.2.3".to_owned(),
+                kind: "package".to_owned(),
+                source: "test".to_owned(),
+                manifest_sha256: "0".repeat(64),
+                installed_at: "0".to_owned(),
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(
+        vaelget_installer::resolve_project_env_paths(
+            &journal,
+            TargetOs::Linux,
+            &PlatformEnvBases::default(),
+            Some(sandbox.path()),
+            Some(project.path()),
+        )
+        .is_err(),
+        "installed-package fallback version symlink must fail closed"
+    );
+}
+
+#[test]
+fn project_upgrade_preserves_sibling_version_empty_managed_dirs() {
+    use vaelget_installer::upgrade_package_with_metadata;
+
+    let tmp = tempdir().unwrap();
+    let shared_root = tmp.path().join("vael");
+    let proj = tmp.path().join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let bases = PlatformEnvBases {
+        xdg_data_home: Some(shared_root.clone()),
+        local_app_data: Some(shared_root),
+        ..Default::default()
+    };
+    let id = PackageId::new("solo-pkg").unwrap();
+    let target = TargetTriple::current();
+    let build_pkg = |version: &str| {
+        let dir = tmp.path().join(format!("pkg-{version}"));
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::write(dir.join("bin/solo"), version.as_bytes()).unwrap();
+        fs::write(
+            dir.join("vpkg.toml"),
+            format!(
+                "schema_version = 1\n[package]\nid = \"solo-pkg\"\nversion = \"{version}\"\n[[install.bins]]\nsrc = \"bin/solo\"\n"
+            ),
+        )
+        .unwrap();
+        dir
+    };
+    let prep = PrepareOptions {
+        scope: InstallScope::Project,
+        target: target.clone(),
+        ..Default::default()
+    };
+    let owner = slot_owner_key_for_test(&proj);
+    let slot = |version: &str| {
+        PlatformRoots::version_dir_with_project(
+            InstallScope::Project,
+            target.os,
+            &bases,
+            &id,
+            version,
+            None,
+            Some(&proj),
+        )
+        .unwrap()
+    };
+    let slot_v1 = slot("1.0.0");
+    let slot_v2 = slot("1.1.0");
+    let sibling_slot = slot("0.9.0");
+
+    fs::create_dir_all(proj.join(".vael")).unwrap();
+    let mut store = StateStore::open(proj.join(".vael/state.db")).unwrap();
+    let s1 = tempdir().unwrap();
+    let c1 = vaelget_installer::prepare_package(
+        PackageSource::ManifestFile(&build_pkg("1.0.0").join("vpkg.toml")),
+        s1.path(),
+        &prep,
+    )
+    .unwrap();
+    let r1 = PlatformRoots::resolve_versioned_with_project(
+        InstallScope::Project,
+        target.os,
+        &bases,
+        &id,
+        "1.0.0",
+        None,
+        Some(&proj),
+    )
+    .unwrap();
+    let mut o1 = c1.install_options(false, false);
+    o1.allow_identical_existing = true;
+    o1.shared_slot_dir = Some(slot_v1.clone());
+    o1.shared_slot_owner = Some(owner.clone());
+    vaelget_installer::execute_compiled_install(&c1, s1.path(), &r1, &mut store, &o1).unwrap();
+
+    // Sibling version slot (neither old nor new) with empty managed dirs.
+    let sibling_env = sibling_slot.join("env");
+    let sibling_config = sibling_slot.join("config");
+    fs::create_dir_all(&sibling_env).unwrap();
+    fs::create_dir_all(&sibling_config).unwrap();
+
+    let s2 = tempdir().unwrap();
+    let c2 = vaelget_installer::prepare_package(
+        PackageSource::ManifestFile(&build_pkg("1.1.0").join("vpkg.toml")),
+        s2.path(),
+        &prep,
+    )
+    .unwrap();
+    let r2 = PlatformRoots::resolve_versioned_with_project(
+        InstallScope::Project,
+        target.os,
+        &bases,
+        &id,
+        "1.1.0",
+        None,
+        Some(&proj),
+    )
+    .unwrap();
+    let mut o2 = c2.install_options(false, false);
+    o2.allow_identical_existing = true;
+    o2.shared_slot_dir = Some(slot_v2.clone());
+    o2.shared_slot_owner = Some(owner);
+    upgrade_package_with_metadata(&c2, s2.path(), &r2, &mut store, &o2, &[], true).unwrap();
+
+    assert!(slot_v2.is_dir());
+    assert!(!slot_v1.exists(), "old slot should be removed on upgrade");
+    assert!(
+        sibling_env.is_dir(),
+        "sibling version empty env/ must survive upgrade cleanup"
+    );
+    assert!(
+        sibling_config.is_dir(),
+        "sibling version empty config/ must survive upgrade cleanup"
+    );
+}
+
+fn slot_owner_key_for_test(project: &std::path::Path) -> String {
+    vaelget_installer::slot_owner_key(InstallScope::Project, Some(project)).unwrap()
+}
+
+#[test]
+fn uninstalling_one_project_version_preserves_sibling_empty_managed_dirs() {
+    use vaelget_installer::{
+        install_binary_side_by_side_with_project, uninstall_version_with_project,
+    };
+
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let sandbox = temp.path().join("sandbox");
+    let bases = PlatformEnvBases::default();
+    let source = temp.path().join("tool-bin");
+    fs::write(&source, b"#!/bin/sh\necho hi\n").unwrap();
+    let id = PackageId::new("sibling-tool").unwrap();
+    let opts = PrepareOptions {
+        scope: InstallScope::Project,
+        ..Default::default()
+    };
+    let mut journal = MemoryJournal::default();
+    for version in ["1.0.0", "2.0.0"] {
+        install_binary_side_by_side_with_project(
+            &BinaryInstall {
+                path: &source,
+                id: id.clone(),
+                version,
+                bin_name: Some("sibling-tool"),
+            },
+            &bases,
+            Some(&sandbox),
+            Some(&project),
+            &mut journal,
+            &opts,
+            true,
+            false,
+        )
+        .unwrap();
+    }
+    let sibling_dir = sandbox.join("vael/installs/vpkg/sibling-tool/2.0.0");
+    let sibling_env = sibling_dir.join("env");
+    fs::create_dir_all(&sibling_env).unwrap();
+    let sibling_config = sibling_dir.join("config");
+    fs::create_dir_all(&sibling_config).unwrap();
+
+    uninstall_version_with_project(
+        &id,
+        "1.0.0",
+        InstallScope::Project,
+        TargetOs::current(),
+        &bases,
+        Some(&sandbox),
+        Some(&project),
+        &mut journal,
+    )
+    .unwrap();
+
+    assert!(
+        sibling_env.is_dir(),
+        "sibling version empty env/ must remain intact"
+    );
+    assert!(sibling_config.is_dir());
+    assert!(sibling_dir.join("bin/sibling-tool").is_file());
+    assert!(
+        !sandbox
+            .join("vael/installs/vpkg/sibling-tool/1.0.0")
+            .exists()
+    );
+}
+
+/// Exercise both APIs for ordinary, missing, oversized, and unsafe entries.
+#[cfg(any(unix, windows))]
+#[test]
+fn confined_list_and_read_from_anchor_round_trip_and_fail_closed() {
+    use std::path::Path;
+    use vaelget_installer::safety::{
+        list_dir_filenames_confined, list_dir_filenames_confined_from_anchor,
+        read_regular_file_confined, read_regular_file_confined_from_anchor,
+    };
+
+    let temp = tempdir().unwrap();
+    let anchor = temp.path().join("anchor");
+    let dir = anchor.join("nested").join("env");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("a.env"), b"KEY=value\n").unwrap();
+    fs::write(dir.join("b.json"), b"[]").unwrap();
+    fs::create_dir(dir.join("subdir")).unwrap();
+
+    for anchored in [false, true] {
+        let list = |path: &Path| {
+            if anchored {
+                list_dir_filenames_confined_from_anchor(&anchor, path)
+            } else {
+                list_dir_filenames_confined(path)
+            }
+        };
+        let read = |path: &Path, name, limit| {
+            if anchored {
+                read_regular_file_confined_from_anchor(&anchor, path, name, limit)
+            } else {
+                read_regular_file_confined(path, name, limit)
+            }
+        };
+        let mut names = list(&dir).unwrap().unwrap();
+        names.sort();
+        assert_eq!(names, ["a.env", "b.json", "subdir"]);
+        assert_eq!(
+            read(&dir, "a.env", b"KEY=value\n".len())
+                .unwrap()
+                .as_deref(),
+            Some(b"KEY=value\n".as_slice())
+        );
+        assert_eq!(
+            read(&dir, "b.json", 1024).unwrap().as_deref(),
+            Some(b"[]".as_slice())
+        );
+        assert!(read(&dir, "a.env", b"KEY=value\n".len() - 1).is_err());
+        assert!(read(&dir, "b.json", 0).is_err());
+        assert!(read(&dir, "subdir", 1024).is_err());
+        assert_eq!(read(&dir, "missing.env", 1024).unwrap(), None);
+        let missing_dir = anchor.join("missing").join("env");
+        assert_eq!(list(&missing_dir).unwrap(), None);
+        assert_eq!(read(&missing_dir, "a.env", 1024).unwrap(), None);
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "nested/a.env",
+            "a.env/extra",
+            "a.env/",
+        ] {
+            assert!(
+                read(&dir, bad, 1024).is_err(),
+                "filename {bad:?} must be refused"
+            );
+        }
+        #[cfg(windows)]
+        for bad in [
+            "..\\escape",
+            "nested\\a.env",
+            "\\a.env",
+            "a.env:stream",
+            "a.env.",
+        ] {
+            assert!(
+                read(&dir, bad, 1024).is_err(),
+                "filename {bad:?} must be refused"
+            );
+        }
+    }
+    // Portable containment: a directory outside the anchor is refused
+    // lexically by anchor verification before any listing or reading.
+    let outside = temp.path().join("outside").join("env");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret.env"), b"SECRET=1\n").unwrap();
+    for escaped in [
+        outside,
+        anchor.join("../outside/env"),
+        Path::new("relative/env").into(),
+    ] {
+        assert!(list_dir_filenames_confined_from_anchor(&anchor, &escaped).is_err());
+        assert!(
+            read_regular_file_confined_from_anchor(&anchor, &escaped, "secret.env", 1024).is_err()
+        );
+    }
+    // The anchor itself may be the directory.
+    assert!(
+        list_dir_filenames_confined_from_anchor(&dir, &dir)
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// Unix: a symlinked directory component at or below the anchor, and a
+/// symlinked file inside an otherwise real directory, are both refused, and
+/// listing never leaks the target's contents through the link.
+#[cfg(unix)]
+#[test]
+fn confined_list_and_read_reject_symlinks_from_anchor() {
+    use std::os::unix::fs::symlink;
+    use vaelget_installer::safety::{
+        list_dir_filenames_confined, list_dir_filenames_confined_from_anchor,
+        read_regular_file_confined, read_regular_file_confined_from_anchor,
+        verify_no_symlinks_from_anchor,
+    };
+
+    let temp = tempdir().unwrap();
+    let anchor = temp.path().join("anchor");
+    let real = anchor.join("real").join("env");
+    fs::create_dir_all(&real).unwrap();
+    fs::write(real.join("good.env"), b"KEY=value\n").unwrap();
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret.env"), b"SECRET=1\n").unwrap();
+
+    // Symlinked directory at the top of the anchored path.
+    let link = anchor.join("link");
+    symlink(anchor.join("real"), &link).unwrap();
+    let linked_dir = link.join("env");
+    assert!(verify_no_symlinks_from_anchor(&anchor, &linked_dir).is_err());
+    assert!(list_dir_filenames_confined(&linked_dir).is_err());
+    assert!(read_regular_file_confined(&linked_dir, "good.env", 1024).is_err());
+
+    // Symlinked intermediate directory below a real anchored directory.
+    let mid = anchor.join("mid");
+    fs::create_dir_all(&mid).unwrap();
+    symlink(&real, mid.join("env_link")).unwrap();
+    let via_mid = mid.join("env_link");
+    assert!(verify_no_symlinks_from_anchor(&anchor, &via_mid).is_err());
+    assert!(list_dir_filenames_confined(&via_mid).is_err());
+    assert!(read_regular_file_confined(&via_mid, "good.env", 1024).is_err());
+
+    // Symlinked anchor itself.
+    let anchor_link = temp.path().join("anchor-link");
+    symlink(&anchor, &anchor_link).unwrap();
+    assert!(verify_no_symlinks_from_anchor(&anchor_link, &anchor_link.join("real/env")).is_err());
+    for (base, path) in [
+        (&anchor, linked_dir),
+        (&anchor, via_mid),
+        (&anchor_link, anchor_link.join("real/env")),
+        (&anchor_link.join("real"), anchor_link.join("real/env")),
+    ] {
+        assert!(list_dir_filenames_confined_from_anchor(base, &path).is_err());
+        assert!(read_regular_file_confined_from_anchor(base, &path, "good.env", 1024).is_err());
+    }
+
+    // Symlinked files inside a real directory: names may list, reads refuse,
+    // both for a target inside the anchor and one escaping it.
+    symlink(real.join("good.env"), real.join("alias.env")).unwrap();
+    symlink(outside.join("secret.env"), real.join("escape.env")).unwrap();
+    verify_no_symlinks_from_anchor(&anchor, &real).unwrap();
+    let names = list_dir_filenames_confined(&real).unwrap().unwrap();
+    assert!(names.iter().any(|n| n == "escape.env"));
+    assert!(read_regular_file_confined(&real, "alias.env", 1024).is_err());
+    assert!(read_regular_file_confined(&real, "escape.env", 1024).is_err());
+    assert!(read_regular_file_confined_from_anchor(&anchor, &real, "escape.env", 1024).is_err());
+    // The real file still reads normally.
+    assert_eq!(
+        read_regular_file_confined(&real, "good.env", 1024)
+            .unwrap()
+            .as_deref(),
+        Some(b"KEY=value\n".as_slice())
+    );
+}
+
+/// Windows: a junction (reparse point) used as the anchored directory, as an
+/// intermediate component, or as the anchor must be rejected exactly like a
+/// symlink, and its target's contents must never be listed or read.
+#[cfg(windows)]
+#[test]
+fn confined_list_and_read_reject_windows_junctions_from_anchor() {
+    use std::process::Command;
+    use vaelget_installer::safety::{
+        list_dir_filenames_confined, list_dir_filenames_confined_from_anchor,
+        read_regular_file_confined, read_regular_file_confined_from_anchor,
+        verify_no_symlinks_from_anchor,
+    };
+
+    fn junction(target: &std::path::Path, link: &std::path::Path) {
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .expect("failed to run mklink");
+        assert!(status.success(), "mklink /J failed for {}", link.display());
+    }
+
+    let temp = tempdir().unwrap();
+    let anchor = temp.path().join("anchor");
+    let real = anchor.join("real").join("env");
+    fs::create_dir_all(&real).unwrap();
+    fs::write(real.join("good.env"), b"KEY=value\n").unwrap();
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(outside.join("env")).unwrap();
+    fs::write(outside.join("env").join("secret.env"), b"SECRET=1\n").unwrap();
+
+    // Junction standing in for the anchored directory itself.
+    let dir_link = anchor.join("dir-link");
+    junction(&outside.join("env"), &dir_link);
+    assert!(verify_no_symlinks_from_anchor(&anchor, &dir_link).is_err());
+
+    // Junction as an intermediate component under a real anchored directory.
+    let mid = anchor.join("mid");
+    fs::create_dir_all(&mid).unwrap();
+    junction(&anchor.join("real"), &mid.join("real-link"));
+    let via_junction = mid.join("real-link").join("env");
+    assert!(verify_no_symlinks_from_anchor(&anchor, &via_junction).is_err());
+
+    // Junction as the anchor itself.
+    let anchor_link = temp.path().join("anchor-link");
+    junction(&anchor, &anchor_link);
+    assert!(verify_no_symlinks_from_anchor(&anchor_link, &anchor_link.join("real/env")).is_err());
+    for (base, path, filename) in [
+        (&anchor, dir_link, "secret.env"),
+        (&anchor, via_junction, "good.env"),
+        (&anchor_link, anchor_link.join("real/env"), "good.env"),
+        (
+            &anchor_link.join("real"),
+            anchor_link.join("real/env"),
+            "good.env",
+        ),
+    ] {
+        assert!(list_dir_filenames_confined(&path).is_err());
+        assert!(list_dir_filenames_confined_from_anchor(base, &path).is_err());
+        assert!(read_regular_file_confined(&path, filename, 1024).is_err());
+        assert!(read_regular_file_confined_from_anchor(base, &path, filename, 1024).is_err());
+    }
+
+    // A junction swapped in as a file inside a real directory: listing the
+    // name is harmless, reading through it is refused.
+    junction(&outside.join("env"), &real.join("escape.env"));
+    let names = list_dir_filenames_confined_from_anchor(&anchor, &real)
+        .unwrap()
+        .unwrap();
+    assert!(names.iter().any(|n| n == "escape.env"));
+    assert!(read_regular_file_confined(&real, "escape.env", 1024).is_err());
+    assert!(read_regular_file_confined_from_anchor(&anchor, &real, "escape.env", 1024).is_err());
+    assert_eq!(
+        read_regular_file_confined(&real, "good.env", 1024)
+            .unwrap()
+            .as_deref(),
+        Some(b"KEY=value\n".as_slice())
+    );
 }

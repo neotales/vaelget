@@ -991,3 +991,304 @@ fn machine_profile_validates_schema_and_filters_targets() {
         assert_eq!(policy.parse::<RebootPolicy>().unwrap().to_string(), policy);
     }
 }
+
+#[test]
+fn machine_profile_concise_packages_and_scope_resolution() {
+    use vaelget_manifest::{
+        DesiredPackageSource, EnsureState, MachineParseOptions, MachineProfile, ManifestFormat,
+        ospm_provider_scopes,
+    };
+    // Provider scope tables.
+    assert_eq!(
+        ospm_provider_scopes("apt"),
+        (InstallScope::Global, &[InstallScope::Global][..])
+    );
+    assert_eq!(ospm_provider_scopes("scoop").1, &[InstallScope::User][..]);
+    assert_eq!(
+        ospm_provider_scopes("winget").1,
+        &[InstallScope::User, InstallScope::Global][..]
+    );
+    assert_eq!(ospm_provider_scopes("cargo").1.len(), 3);
+    assert_eq!(ospm_provider_scopes("unknown-thing").1.len(), 2);
+
+    // Concise list: bare, provider, @latest bare, vpkg:, and local path.
+    let raw = r#"{"packages":["ripgrep","cargo:rg@0.1.0","fd@latest","vpkg:bat@0.24.0","./tools/my-tool.vpkg"]}"#;
+    let p = MachineProfile::parse_section(
+        raw,
+        ManifestFormat::Json,
+        &MachineParseOptions::default()
+            .with_default_scope(InstallScope::Project)
+            .with_fallback_id("My Machine!"),
+    )
+    .unwrap();
+    assert_eq!(p.machine.id.as_str(), "my-machine");
+    assert_eq!(p.defaults.scope, InstallScope::Project);
+    let by_id = |id: &str| p.packages.iter().find(|x| x.id.as_str() == id).unwrap();
+    assert!(matches!(
+        by_id("ripgrep").source,
+        DesiredPackageSource::Vpkg {
+            package: None,
+            path: None,
+            ..
+        }
+    ));
+    assert!(
+        matches!(&by_id("rg").source, DesiredPackageSource::Ospm { provider, package } if provider.as_str()=="cargo" && package=="rg")
+    );
+    assert_eq!(by_id("rg").version.as_deref(), Some("0.1.0"));
+    assert_eq!(by_id("fd").ensure, EnsureState::Latest);
+    assert_eq!(by_id("fd").version, None);
+    assert!(
+        matches!(&by_id("bat").source, DesiredPackageSource::Vpkg { package: Some(pkg), .. } if pkg.as_str()=="bat")
+    );
+    assert!(
+        matches!(&by_id("my-tool").source, DesiredPackageSource::Vpkg { path: Some(path), .. } if path=="tools/my-tool.vpkg")
+    );
+
+    // Map form with special strings and provider shorthand value.
+    let raw = r#"{"packages":{"alpha":"","beta":"latest","gamma":"absent","delta":"*","epsilon":"1.2.3","zeta":"apt:curl@8.0"}}"#;
+    let p = MachineProfile::parse(raw, ManifestFormat::Json).unwrap();
+    let by_id = |id: &str| p.packages.iter().find(|x| x.id.as_str() == id).unwrap();
+    assert_eq!(by_id("beta").ensure, EnsureState::Latest);
+    assert_eq!(by_id("gamma").ensure, EnsureState::Absent);
+    assert_eq!(by_id("epsilon").version.as_deref(), Some("1.2.3"));
+    assert!(
+        matches!(&by_id("zeta").source, DesiredPackageSource::Ospm { provider, .. } if provider.as_str()=="apt")
+    );
+    // apt with no explicit scope resolves to Global regardless of default.
+    assert_eq!(
+        by_id("zeta")
+            .effective_scope(InstallScope::Project)
+            .unwrap(),
+        InstallScope::Global
+    );
+    assert_eq!(
+        by_id("alpha")
+            .effective_scope(InstallScope::Project)
+            .unwrap(),
+        InstallScope::Project
+    );
+
+    // Flat detailed form, registries map, camelCase defaults.
+    let raw = r#"{"schemaVersion":1,"defaults":{"scope":"project","rebootPolicy":"auto","allowMajorUpgrades":true},"registries":{"corp":"https://example.invalid/reg"},"packages":[{"provider":"cargo","package":"ripgrep","id":"rg","os":"linux","arch":["x86_64"]}]}"#;
+    let p = MachineProfile::parse(raw, ManifestFormat::Json).unwrap();
+    assert_eq!(p.defaults.scope, InstallScope::Project);
+    assert_eq!(p.registries[0].name, "corp");
+    assert_eq!(p.packages[0].id.as_str(), "rg");
+    assert!(p.packages[0].os.is_some() && p.packages[0].arch.is_some());
+
+    // Both source and flat fields fail closed; unknown detailed field fails closed.
+    for bad in [
+        r#"{"machine":{"id":"t"},"packages":[{"id":"a","source":{"type":"vpkg"},"provider":"cargo"}]}"#,
+        r#"{"machine":{"id":"t"},"packages":[{"id":"a","bogus":1}]}"#,
+        r#"{"machine":{"id":"t"},"packages":["../escape"]}"#,
+        r#"{"machine":{"id":"t"},"packages":["/abs/tool.vpkg"]}"#,
+    ] {
+        assert!(
+            MachineProfile::parse(bad, ManifestFormat::Json).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn machine_profile_section_extraction_and_provider_scope_validation() {
+    use vaelget_manifest::{MachineParseOptions, MachineProfile, ManifestFormat};
+
+    // Loose outer envelope: explicit vaelget section, foreign siblings ignored.
+    let raw = r#"{"name":"host","vaelget":{"machine":{"id":"ws"},"packages":["ripgrep"]},"tasks":[{"run":"x"}]}"#;
+    let p = MachineProfile::parse(raw, ManifestFormat::Json).unwrap();
+    assert_eq!(p.machine.id.as_str(), "ws");
+    assert_eq!(p.packages.len(), 1);
+
+    // Foreign siblings with packages: only packages extracted.
+    let raw = r#"{"tasks":[],"packages":["ripgrep"],"env":{}}"#;
+    let p = MachineProfile::parse(raw, ManifestFormat::Json).unwrap();
+    assert_eq!(p.machine.id.as_str(), "profile");
+    assert_eq!(p.packages[0].id.as_str(), "ripgrep");
+
+    // Explicit section path into nested deploy.packages (list).
+    let raw = r#"{"deploy":{"packages":[{"id":"a"}]}}"#;
+    let opts = MachineParseOptions::default().with_section("deploy.packages");
+    let p = MachineProfile::parse_section(raw, ManifestFormat::Json, &opts).unwrap();
+    assert_eq!(p.packages[0].id.as_str(), "a");
+    // Missing section fails closed.
+    let opts = MachineParseOptions::default().with_section("deploy.missing");
+    assert!(MachineProfile::parse_section(raw, ManifestFormat::Json, &opts).is_err());
+
+    // Package manifest collision and empty object fail closed.
+    assert!(MachineProfile::parse(r#"{"package":{"id":"x"}}"#, ManifestFormat::Json).is_err());
+    assert!(MachineProfile::parse(r#"{}"#, ManifestFormat::Json).is_err());
+    // Standalone typo at root fails closed.
+    assert!(
+        MachineProfile::parse(
+            r#"{"machine":{"id":"t"},"pakages":[]}"#,
+            ManifestFormat::Json
+        )
+        .is_err()
+    );
+
+    // Explicit invalid (provider, scope) fails during validate.
+    for (provider, scope) in [
+        ("apt", "user"),
+        ("apt", "project"),
+        ("scoop", "global"),
+        ("winget", "project"),
+        ("unknown-pm", "project"),
+    ] {
+        let raw = format!(
+            r#"{{"machine":{{"id":"t"}},"packages":[{{"id":"a","provider":"{provider}","package":"x","scope":"{scope}"}}]}}"#
+        );
+        let err = MachineProfile::parse(&raw, ManifestFormat::Json)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(provider) && err.contains(scope), "{err}");
+    }
+    // Valid explicit scopes pass.
+    for (provider, scope) in [
+        ("apt", "global"),
+        ("scoop", "user"),
+        ("winget", "user"),
+        ("cargo", "project"),
+    ] {
+        let raw = format!(
+            r#"{{"machine":{{"id":"t"}},"packages":[{{"id":"a","provider":"{provider}","package":"x","scope":"{scope}"}}]}}"#
+        );
+        assert!(
+            MachineProfile::parse(&raw, ManifestFormat::Json).is_ok(),
+            "{raw}"
+        );
+    }
+
+    // from_json_value applies bounds and section options.
+    let value: serde_json::Value = serde_json::json!({"packages": {"a": "latest"}});
+    let p = MachineProfile::from_json_value(&value, &MachineParseOptions::default()).unwrap();
+    assert_eq!(p.packages[0].id.as_str(), "a");
+
+    // TOML concise [[packages]] strings + [packages] map.
+    let toml = "packages=[\"ripgrep\", \"cargo:rg\"]\n[machine]\nid=\"ws\"\n";
+    let p = MachineProfile::parse(toml, ManifestFormat::Toml).unwrap();
+    assert_eq!(p.packages.len(), 2);
+
+    // TOML map form under [packages].
+    let toml = "[machine]\nid=\"ws\"\n[packages]\nripgrep=\"latest\"\nfd=\"^1.0\"\n";
+    let p = MachineProfile::parse(toml, ManifestFormat::Toml).unwrap();
+    assert_eq!(p.packages.len(), 2);
+    assert_eq!(p.packages[0].id.as_str(), "fd"); // serde_json maps are key-sorted
+
+    // YAML concise list + registries map + camelCase defaults.
+    let yaml = "machine:\n  id: ws\ndefaults:\n  rebootPolicy: auto\nregistries:\n  corp: https://example.invalid/r\npackages:\n  - ripgrep\n  - cargo:rg@0.1.0\n";
+    let p = MachineProfile::parse(yaml, ManifestFormat::Yaml).unwrap();
+    assert_eq!(p.packages.len(), 2);
+    assert_eq!(p.registries[0].name, "corp");
+    assert_eq!(p.defaults.reboot_policy.to_string(), "auto");
+}
+
+#[test]
+fn machine_profile_unit4_regressions() {
+    use vaelget_manifest::{DesiredPackageSource, MachineProfile, ManifestFormat};
+
+    // M1: standalone envelope keys must not be silently discarded.
+    assert!(
+        MachineProfile::parse(
+            r#"{"schema_version":2,"machine":{"id":"prod"},"defaults":{"scope":"global"},"pakages":[],"packages":["curl"]}"#,
+            ManifestFormat::Json
+        )
+        .is_err()
+    );
+    // Foreign host keys alone still extract only packages.
+    let host = MachineProfile::parse(
+        r#"{"env":{"A":"1"},"tasks":[],"packages":["curl"]}"#,
+        ManifestFormat::Json,
+    )
+    .unwrap();
+    assert_eq!(host.packages[0].id.as_str(), "curl");
+
+    // M3: conflicting aliases fail closed.
+    for raw in [
+        r#"{"schema_version":1,"schemaVersion":2,"machine":{"id":"t"},"packages":["a"]}"#,
+        r#"{"machine":{"id":"t"},"packages":["a"],"tools":["b"]}"#,
+        r#"{"packages":["a"],"tools":["b"]}"#,
+        r#"{"machine":{"id":"t"},"defaults":{"reboot_policy":"defer","rebootPolicy":"auto"},"packages":[]}"#,
+        r#"{"machine":{"id":"t"},"defaults":{"allow_major_upgrades":true,"allowMajorUpgrades":false},"packages":[]}"#,
+        r#"{"machine":{"id":"t"},"packages":[{"id":"a","scope":"user","target":"global"}]}"#,
+        r#"{"packages":{"a":{"scope":"user","target":"global"}}}"#,
+        r#"{"machine":{"id":"t"},"packages":[{"id":"a","depends_on":[],"dependsOn":[]}]}"#,
+        r#"{"machine":{"id":"t"},"packages":[{"id":"a","reboot_reason":"x","rebootReason":"y"}]}"#,
+        r#"{"machine":{"id":"t"},"packages":[{"id":"a","accept_demands":[],"acceptDemands":[]}]}"#,
+        r#"{"machine":{"id":"t"},"packages":[{"id":"a","side_by_side":true,"sideBySide":false}]}"#,
+    ] {
+        assert!(
+            MachineProfile::parse(raw, ManifestFormat::Json).is_err(),
+            "{raw}"
+        );
+    }
+
+    // M2: provider-qualified map keys preserve provider (string + object).
+    let p = MachineProfile::parse(
+        r#"{"packages":{"apt:curl":"latest","brew:jq":{"version":"1.7","os":"macos"},"vpkg:my-app":"1.0.0"}}"#,
+        ManifestFormat::Json,
+    )
+    .unwrap();
+    let by_id = |id: &str| p.packages.iter().find(|x| x.id.as_str() == id).unwrap();
+    assert!(
+        matches!(&by_id("curl").source, DesiredPackageSource::Ospm { provider, package } if provider.as_str()=="apt" && package=="curl")
+    );
+    assert!(matches!(
+        &by_id("jq").source,
+        DesiredPackageSource::Ospm { provider, package } if provider.as_str()=="brew" && package=="jq"
+    ));
+    assert_eq!(by_id("jq").version.as_deref(), Some("1.7"));
+    assert!(
+        matches!(&by_id("my-app").source, DesiredPackageSource::Vpkg { package: Some(pkg), .. } if pkg.as_str()=="my-app")
+    );
+    for raw in [
+        r#"{"packages":{"apt:curl":"brew:jq"}}"#,
+        r#"{"packages":{"apt:curl":"brew:curl"}}"#,
+        r#"{"packages":{"brew:jq":{"provider":"apt"}}}"#,
+        r#"{"packages":{"brew:jq":{"provider":"apt","package":"curl"}}}"#,
+        r#"{"packages":{"apt:curl":{"path":"../evil"}}}"#,
+        r#"{"packages":{"apt:curl":{"registry":"r"}}}"#,
+        r#"{"packages":{"apt:curl":{"source":{"type":"vpkg","package":"curl"}}}}"#,
+    ] {
+        assert!(
+            MachineProfile::parse(raw, ManifestFormat::Json).is_err(),
+            "{raw}"
+        );
+    }
+
+    // M4: OSPM flat entries reject path/registry.
+    for raw in [
+        r#"{"packages":[{"id":"curl","provider":"apt","path":"../evil","registry":"r"}]}"#,
+        r#"{"packages":[{"id":"curl","provider":"apt","path":"../evil"}]}"#,
+        r#"{"packages":[{"id":"curl","provider":"apt","registry":"r"}]}"#,
+        r#"{"packages":{"apt:curl":{"provider":"apt","path":"x"}}}"#,
+        // M4 nested/flat conflict: nested OSPM source plus any flat source field.
+        r#"{"packages":[{"id":"curl","source":{"type":"ospm","provider":"apt","package":"curl"},"path":"../evil"}]}"#,
+        r#"{"packages":[{"id":"curl","source":{"type":"ospm","provider":"apt","package":"curl"},"registry":"r"}]}"#,
+        r#"{"packages":[{"id":"curl","source":{"type":"ospm","provider":"apt","package":"curl"},"provider":"apt"}]}"#,
+        r#"{"packages":[{"id":"curl","source":{"type":"ospm","provider":"apt","package":"curl"},"package":"curl"}]}"#,
+        r#"{"packages":[{"id":"curl","source":{"type":"vpkg","package":"curl"},"provider":"vpkg"}]}"#,
+    ] {
+        assert!(
+            MachineProfile::parse(raw, ManifestFormat::Json).is_err(),
+            "{raw}"
+        );
+    }
+}
+
+#[test]
+fn script_paths_accept_vts_ts_mts_vjs_js_and_mjs() {
+    for (install_ext, uninstall_ext) in
+        [("vts", "vjs"), ("ts", "js"), ("mts", "mjs"), ("VTS", "VJS")]
+    {
+        let toml = format!(
+            "[package]\nid = \"script-ext-test\"\nversion = \"1.0.0\"\n[demands]\nscript = true\n[install]\nscript = \"scripts/install.{install_ext}\"\nuninstall_script = \"scripts/remove.{uninstall_ext}\"\n"
+        );
+        let parsed = VaelManifest::parse(&toml, ManifestFormat::Toml).unwrap();
+        assert_eq!(
+            parsed.install.script.as_deref(),
+            Some(format!("scripts/install.{install_ext}").as_str())
+        );
+    }
+}

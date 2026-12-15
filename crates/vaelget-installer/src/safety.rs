@@ -3,11 +3,25 @@
 #[cfg(not(unix))]
 use std::fs::OpenOptions;
 use std::fs::{self, File};
+#[cfg(any(unix, windows))]
+use std::io::Read;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use tempfile::NamedTempFile;
 use vaelget_core::{CoreError, Outcome, SourceRef, sha256_hex, validate_relative_path};
+
+pub(crate) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400 != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
 
 /// Normalize only macOS's root-volume system aliases, including missing descendants.
 #[cfg(unix)]
@@ -176,13 +190,7 @@ pub(crate) fn open_regular_nofollow(root: Option<&Path>, path: &Path) -> Outcome
         Err(error) => return Err(error.into()),
     };
     let meta = file.metadata()?;
-    let symlink = meta.file_type().is_symlink();
-    #[cfg(windows)]
-    let symlink = {
-        use std::os::windows::fs::MetadataExt;
-        symlink || meta.file_attributes() & 0x0400 != 0
-    };
-    if symlink {
+    if is_symlink_or_reparse(&meta) {
         return Err(CoreError::Installer("refusing symlink".into()));
     }
     if !meta.is_file() {
@@ -388,6 +396,370 @@ pub fn ensure_root_dir(root: &Path, created_dirs: &mut Vec<PathBuf>) -> Outcome<
     Ok(())
 }
 
+/// Verifies every existing component of `target` from the trusted `anchor`
+/// down to `target` is not a symlink or Windows reparse point (including
+/// `anchor` itself when it exists).
+///
+/// `anchor` must be trusted by the caller: a sandbox root, or the resolved
+/// `vael_data_home` outside a sandbox. Components above `anchor` are the
+/// caller's trust domain and are intentionally not walked. Missing trailing
+/// components stop the walk (nothing below a missing component can exist).
+pub fn verify_no_symlinks_from_anchor(anchor: &Path, target: &Path) -> Outcome<()> {
+    verify_no_symlinks_path(Some(anchor), target)
+}
+
+fn check_confined_dir(anchor: &Path, dir: &Path) -> Outcome<()> {
+    let relative = dir
+        .strip_prefix(anchor)
+        .map_err(|_| CoreError::Installer("directory escapes the trusted anchor".into()))?;
+    if !relative
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err(CoreError::Installer(
+            "unsafe confined directory component".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+#[cfg(windows)]
+fn windows_confined_dir(dir: &Path) -> Outcome<PathBuf> {
+    use std::path::Prefix;
+
+    if dir.components().any(|c| c == Component::ParentDir) {
+        return Err(CoreError::Installer(
+            "unsafe Windows directory component".into(),
+        ));
+    }
+    // Resolve a plain relative path once. A drive-relative or root-relative
+    // path has an implicit drive or working directory and is not supported.
+    let absolute = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        if dir.has_root() || matches!(dir.components().next(), Some(Component::Prefix(_))) {
+            return Err(CoreError::Installer(
+                "ambiguous Windows directory path".into(),
+            ));
+        }
+        std::env::current_dir()?.join(dir)
+    };
+    let mut components = absolute.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return Err(CoreError::Installer(
+            "missing Windows directory prefix".into(),
+        ));
+    };
+    if !matches!(
+        prefix.kind(),
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) | Prefix::UNC(..) | Prefix::VerbatimUNC(..)
+    ) || components.next() != Some(Component::RootDir)
+    {
+        return Err(CoreError::Installer(
+            "unsupported Windows directory prefix".into(),
+        ));
+    }
+    let mut path = PathBuf::from(prefix.as_os_str());
+    path.push(std::path::MAIN_SEPARATOR_STR);
+    for component in components {
+        let Component::Normal(name) = component else {
+            return Err(CoreError::Installer(
+                "unsafe Windows directory component".into(),
+            ));
+        };
+        // Reject spellings Windows can reinterpret (e.g. trailing dots and
+        // spaces, alternate streams, or an embedded verbatim separator).
+        validate_windows_confined_name(name)?;
+        path.push(name);
+    }
+    Ok(path)
+}
+
+#[cfg(windows)]
+fn validate_windows_confined_name(name: &std::ffi::OsStr) -> Outcome<()> {
+    if name.to_str().is_none_or(|name| {
+        name.ends_with(['.', ' '])
+            || name.contains(['/', '\\', ':', '\0'])
+            || vaelget_core::path_safety::is_windows_reserved_device(
+                name.split('.').next().unwrap_or(name).trim_end_matches(' '),
+            )
+    }) {
+        return Err(CoreError::Installer("unsafe Windows path component".into()));
+    }
+    Ok(())
+}
+
+/// Pins each directory below the drive/share root, including any directories
+/// above a caller's anchor. A pathname-only check above the anchor would
+/// leave those ancestors replaceable while opening the descendants.
+#[cfg(windows)]
+fn pin_directory_chain_from_root_windows(dir: &Path) -> Outcome<Option<Vec<File>>> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+
+    let mut pinned = Vec::new();
+    for component in dir
+        .ancestors()
+        .filter(|path| path.parent().is_some())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        let file = match OpenOptions::new()
+            .read(true)
+            // Omit FILE_SHARE_DELETE so checked directories cannot be renamed
+            // or replaced while resolving paths through them.
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(component)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let meta = file.metadata()?;
+        if !meta.is_dir() || is_symlink_or_reparse(&meta) {
+            return Err(CoreError::Installer(
+                "refusing non-directory, symlink, or reparse point in confined directory path"
+                    .into(),
+            ));
+        }
+        pinned.push(file);
+    }
+    Ok(Some(pinned))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn confined_directory_pins_block_renaming_an_ancestor_until_released() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const DELETE: u32 = 0x0001_0000;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+
+    let temp = tempfile::tempdir().unwrap();
+    let ancestor = temp.path().join("ancestor");
+    let dir = ancestor.join("anchor").join("env");
+    let replacement = temp.path().join("renamed");
+    fs::create_dir_all(&dir).unwrap();
+    let pinned = pin_directory_chain_from_root_windows(&windows_confined_dir(&dir).unwrap())
+        .unwrap()
+        .unwrap();
+    // Check that the ancestor itself denies DELETE access, not just that
+    // open handles to its descendants happen to interfere with renaming it.
+    let open_for_delete = || {
+        OpenOptions::new()
+            .access_mode(DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&ancestor)
+    };
+    assert_eq!(
+        open_for_delete().unwrap_err().raw_os_error(),
+        Some(ERROR_SHARING_VIOLATION)
+    );
+    assert!(fs::rename(&ancestor, &replacement).is_err());
+    drop(pinned);
+    drop(open_for_delete().unwrap());
+    fs::rename(ancestor, &replacement).unwrap();
+    assert!(replacement.join("anchor").join("env").is_dir());
+}
+
+/// Like [`read_regular_file_confined`], but also requires `dir` to be
+/// lexically at or beneath `anchor` without parent traversal.
+pub fn read_regular_file_confined_from_anchor(
+    anchor: &Path,
+    dir: &Path,
+    filename: &str,
+    max_bytes: usize,
+) -> Outcome<Option<Vec<u8>>> {
+    check_confined_dir(anchor, dir)?;
+    read_regular_file_confined(dir, filename, max_bytes)
+}
+
+/// Reads at most `max_bytes` from the regular file `filename` directly inside
+/// `dir`, without following symlinks, or returns `None` if `dir` or the file
+/// does not exist.
+///
+/// Unix walks the directory chain with `openat(O_DIRECTORY | O_NOFOLLOW)`
+/// and opens the file relative to the pinned directory descriptor.
+/// Windows opens each directory below the drive/share root with
+/// `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`, rejecting
+/// reparse points (including junctions) on the opened handles. It holds
+/// those handles without `FILE_SHARE_DELETE` through the no-reparse file
+/// open and bounded read. Other platforms return an unsupported error.
+///
+/// `filename` must be a single normal component. Non-regular files and
+/// content larger than `max_bytes` are rejected.
+pub fn read_regular_file_confined(
+    dir: &Path,
+    filename: &str,
+    max_bytes: usize,
+) -> Outcome<Option<Vec<u8>>> {
+    #[cfg(any(unix, windows))]
+    validate_single_filename(filename)?;
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, openat};
+
+        let dir_path = normalize_unix_system_root(dir);
+        let Some(dir_fd) = open_directory_nofollow(&dir_path, false)? else {
+            return Ok(None);
+        };
+        let file = match openat(
+            &dir_fd,
+            filename,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => File::from(fd),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                return Err(CoreError::Installer(
+                    "refusing symlink in confined file read".into(),
+                ));
+            }
+            Err(error) => return Err(std::io::Error::from(error).into()),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(CoreError::Installer("refusing non-regular file".into()));
+        }
+        read_bounded(file, max_bytes).map(Some)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = windows_confined_dir(dir)?;
+        let Some(_pinned) = pin_directory_chain_from_root_windows(&dir)? else {
+            return Ok(None);
+        };
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dir.join(filename))
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file() || is_symlink_or_reparse(&meta) {
+            return Err(CoreError::Installer(
+                "refusing non-regular file, symlink, or reparse point in confined file read".into(),
+            ));
+        }
+        read_bounded(file, max_bytes).map(Some)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (dir, filename, max_bytes);
+        Err(CoreError::Installer(
+            "confined no-follow file reads are unsupported on this platform".into(),
+        ))
+    }
+}
+
+/// Like [`list_dir_filenames_confined`], but also requires `dir` to be
+/// lexically at or beneath `anchor` without parent traversal.
+pub fn list_dir_filenames_confined_from_anchor(
+    anchor: &Path,
+    dir: &Path,
+) -> Outcome<Option<Vec<String>>> {
+    check_confined_dir(anchor, dir)?;
+    list_dir_filenames_confined(dir)
+}
+
+/// Lists the entry names directly inside `dir` without following symlinks, or
+/// returns `None` if `dir` does not exist.
+///
+/// Unix walks the directory chain with `openat(O_DIRECTORY | O_NOFOLLOW)`
+/// and lists through the pinned directory descriptor. Windows opens each
+/// directory below the drive/share root with `FILE_FLAG_BACKUP_SEMANTICS |
+/// FILE_FLAG_OPEN_REPARSE_POINT`, rejects reparse points (including
+/// junctions), and holds the handles without `FILE_SHARE_DELETE` throughout
+/// `read_dir` and iteration. Other platforms return an unsupported error.
+///
+/// The result contains names only; use [`read_regular_file_confined`] to
+/// validate and read a named file.
+pub fn list_dir_filenames_confined(dir: &Path) -> Outcome<Option<Vec<String>>> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::Dir;
+
+        let dir_path = normalize_unix_system_root(dir);
+        let Some(dir_fd) = open_directory_nofollow(&dir_path, false)? else {
+            return Ok(None);
+        };
+        let mut names = Vec::new();
+        for entry in Dir::read_from(&dir_fd).map_err(std::io::Error::from)? {
+            let entry = entry.map_err(std::io::Error::from)?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name != "." && name != ".." {
+                names.push(name);
+            }
+        }
+        Ok(Some(names))
+    }
+    #[cfg(windows)]
+    {
+        let dir = windows_confined_dir(dir)?;
+        let Some(_pinned) = pin_directory_chain_from_root_windows(&dir)? else {
+            return Ok(None);
+        };
+        match fs::read_dir(dir) {
+            Ok(entries) => {
+                let mut names = Vec::new();
+                for entry in entries {
+                    names.push(entry?.file_name().to_string_lossy().into_owned());
+                }
+                Ok(Some(names))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(CoreError::Io(e)),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
+        Err(CoreError::Installer(
+            "confined no-follow directory listing is unsupported on this platform".into(),
+        ))
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn validate_single_filename(filename: &str) -> Outcome<()> {
+    let name = std::ffi::OsStr::new(filename);
+    let mut parts = Path::new(name).components();
+    if parts.next() != Some(Component::Normal(name)) || parts.next().is_some() {
+        return Err(CoreError::Installer("refusing unsafe file name".into()));
+    }
+    #[cfg(windows)]
+    validate_windows_confined_name(name)?;
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+fn read_bounded(mut file: File, max_bytes: usize) -> Outcome<Vec<u8>> {
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(max_bytes.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(CoreError::Installer(format!(
+            "confined file exceeds {max_bytes} bytes"
+        )));
+    }
+    Ok(bytes)
+}
+
 /// Resolves `root / rel`, safely creating parent directories inside `root` and
 /// verifying that an existing target is not a symlink.
 pub fn resolve_contained_file(
@@ -417,8 +789,8 @@ pub fn resolve_contained_file(
     Ok(dest)
 }
 
-/// Verifies that `target` has no symlink at the leaf or in any ancestor directory
-/// beneath `root` (or on `target` itself when `root` is `None`).
+/// Checks for symlinks and Windows reparse points at `target` and its ancestors
+/// through `root` (or only at `target` when `root` is `None`).
 pub fn verify_no_symlinks_path(root: Option<&Path>, target: &Path) -> Outcome<()> {
     if let Some(base) = root {
         let Ok(rel) = target.strip_prefix(base) else {
@@ -430,7 +802,7 @@ pub fn verify_no_symlinks_path(root: Option<&Path>, target: &Path) -> Outcome<()
         };
         let mut cur = base.to_path_buf();
         if let Ok(meta) = fs::symlink_metadata(&cur)
-            && meta.file_type().is_symlink()
+            && is_symlink_or_reparse(&meta)
         {
             return Err(CoreError::Installer(format!(
                 "refusing symlink root {}",
@@ -441,7 +813,7 @@ pub fn verify_no_symlinks_path(root: Option<&Path>, target: &Path) -> Outcome<()
             cur.push(comp);
             match fs::symlink_metadata(&cur) {
                 Ok(meta) => {
-                    if meta.file_type().is_symlink() {
+                    if is_symlink_or_reparse(&meta) {
                         return Err(CoreError::Installer(format!(
                             "refusing to traverse symlink at {}",
                             cur.display()
@@ -456,7 +828,7 @@ pub fn verify_no_symlinks_path(root: Option<&Path>, target: &Path) -> Outcome<()
     }
 
     if let Ok(meta) = fs::symlink_metadata(target)
-        && meta.file_type().is_symlink()
+        && is_symlink_or_reparse(&meta)
     {
         return Err(CoreError::Installer(format!(
             "refusing symlink target {}",

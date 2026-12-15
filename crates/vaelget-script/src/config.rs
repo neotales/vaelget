@@ -1,6 +1,6 @@
 //! TypeScript/JavaScript `defineConfig` manifest configuration evaluator.
 //!
-//! Evaluates `vpkg.ts`, `vpkg.vts`, `vpkg.mts`, `vpkg.js`, or `vpkg.mjs` strictly
+//! Evaluates `vpkg.vts`, `vpkg.ts`, `vpkg.mts`, `vpkg.vjs`, `vpkg.js`, or `vpkg.mjs` strictly
 //! inside an isolated `VirtualFs` QuickJS runtime (`vaeljs-lite-core`) with zero
 //! host filesystem, network, process, or environment authority, returning a validated
 //! [`VaelManifest`] ready for transformation into TOML, YAML, JSON, or direct packing.
@@ -13,10 +13,12 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use vaelget_core::{CoreError, Outcome, validate_relative_path};
-use vaelget_manifest::{MachineProfile, ManifestFormat, PackageKind, VaelManifest};
+use vaelget_manifest::{
+    MachineParseOptions, MachineProfile, ManifestFormat, PackageKind, VaelManifest,
+};
 use vaeljs_lite_core::{HostError, HostModule, HostValue, Runtime, RuntimeOptions};
 
-use crate::{BoundedWriter, ScriptOptions, read_buffer};
+use crate::{BoundedWriter, ScriptOptions, read_buffer, rewrite_vael_import_specifiers};
 
 const CONFIG_SDK_JS: &str = include_str!("config_sdk.js");
 
@@ -24,7 +26,9 @@ const CONFIG_SDK_JS: &str = include_str!("config_sdk.js");
 pub const CONFIG_TYPES_DTS: &str = include_str!("vaelget.d.ts");
 
 /// Precedence-ordered manifest configuration script filenames auto-discovered in a directory.
-pub const CONFIG_FILENAMES: &[&str] = &["vpkg.vts", "vpkg.ts", "vpkg.mts", "vpkg.js", "vpkg.mjs"];
+pub const CONFIG_FILENAMES: &[&str] = &[
+    "vpkg.vts", "vpkg.ts", "vpkg.mts", "vpkg.vjs", "vpkg.js", "vpkg.mjs",
+];
 
 const MAX_CONFIG_SCRIPT_BYTES: usize = 1024 * 1024;
 const MAX_CONFIG_HELPER_FILES: usize = 64;
@@ -119,12 +123,12 @@ pub struct EvaluatedConfig {
 }
 
 /// Returns `true` if `path` uses a Vaelget TypeScript/JavaScript config extension
-/// (`.vts`, `.ts`, `.mts`, `.js`, `.mjs`).
+/// (`.vts`, `.ts`, `.mts`, `.vjs`, `.js`, `.mjs`).
 pub fn is_config_script_path(path: &Path) -> bool {
     path.extension()
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
-        .is_some_and(|ext| matches!(ext.as_str(), "vts" | "ts" | "mts" | "js" | "mjs"))
+        .is_some_and(|ext| matches!(ext.as_str(), "vts" | "ts" | "mts" | "vjs" | "js" | "mjs"))
 }
 
 /// Searches `dir` in [`CONFIG_FILENAMES`] order and returns the first real regular file found.
@@ -141,7 +145,7 @@ pub fn find_config_script_in_dir(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Evaluates a manifest config script file (`vpkg.ts`, `vpkg.vts`, `vpkg.mts`, `vpkg.js`, `vpkg.mjs`)
+/// Evaluates a manifest config script file (`vpkg.vts`, `vpkg.ts`, `vpkg.mts`, `vpkg.vjs`, `vpkg.js`, `vpkg.mjs`)
 /// inside a sandboxed `VirtualFs`, requiring a single manifest result (`defineConfig`).
 pub fn eval_config_file(
     config_path: &Path,
@@ -207,6 +211,74 @@ pub fn eval_machine_config_source(
     )?)
 }
 
+/// Evaluates a host-config script file and extracts a machine/packages section.
+///
+/// The script is evaluated hermetically in a `VirtualFs`. When
+/// `parse_options.section` names a section, a matching named export is
+/// preferred, otherwise the section is traversed inside the default/config
+/// export. Without a section, the default/config export (or a named
+/// `vaelget`/`packages`/`tools` export) is used. Factory exports are called
+/// with the evaluation context (`ctx.vars`, `ctx.dirFiles`).
+pub fn eval_machine_section_file(
+    config_path: &Path,
+    vars: BTreeMap<String, String>,
+    parse_options: &MachineParseOptions,
+    options: &ScriptOptions,
+) -> Outcome<MachineProfile> {
+    let loaded = load_config_script_file(config_path, vars)?;
+    eval_machine_section_source(
+        &loaded.filename,
+        &loaded.source,
+        &loaded.helpers,
+        &loaded.context,
+        parse_options,
+        options,
+    )
+}
+
+/// Evaluates host-config script bytes and extracts a machine/packages section.
+///
+/// See [`eval_machine_section_file`] for the export-resolution rules.
+pub fn eval_machine_section_source(
+    filename: &str,
+    source: &[u8],
+    helper_files: &BTreeMap<String, Vec<u8>>,
+    context: &ConfigEvalContext,
+    parse_options: &MachineParseOptions,
+    options: &ScriptOptions,
+) -> Outcome<MachineProfile> {
+    let (raw_json, _stdout, _stderr) =
+        eval_script_raw_json(filename, source, helper_files, context, options, |entry| {
+            render_machine_section_runner_js(entry, parse_options.section.as_deref())
+        })?;
+    let mut root: Value = serde_json::from_str(&raw_json)
+        .map_err(|e| CoreError::Manifest(format!("generated config is invalid JSON: {e}")))?;
+    if let Some(obj) = root.as_object_mut() {
+        obj.remove("__vaelgetKind");
+        // Unwrap `definePackages(...)` assigned to a `packages` export:
+        // `{ packages: { __vaelgetKind: "machine_profile", packages: inner } }`.
+        let inner = obj
+            .get("packages")
+            .and_then(Value::as_object)
+            .filter(|packages| {
+                packages
+                    .get("__vaelgetKind")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| kind == "machine_profile")
+                    && packages.contains_key("packages")
+            })
+            .and_then(|packages| packages.get("packages").cloned());
+        if let Some(inner) = inner {
+            obj.insert("packages".to_owned(), inner);
+        }
+    }
+    // The JS runner has already traversed the requested section, so the
+    // section path must not be applied a second time by the Rust parser.
+    let mut inner_options = parse_options.clone();
+    inner_options.section = None;
+    MachineProfile::from_json_value(&root, &inner_options)
+}
+
 fn into_machine_profile(out: EvaluatedConfigOutput) -> Outcome<MachineProfile> {
     match out.kind {
         ConfigOutputKind::MachineProfile(profile) => Ok(*profile),
@@ -223,6 +295,29 @@ pub fn eval_config_output_file(
     vars: BTreeMap<String, String>,
     options: &ScriptOptions,
 ) -> Outcome<EvaluatedConfigOutput> {
+    let loaded = load_config_script_file(config_path, vars)?;
+    eval_config_output_source(
+        &loaded.filename,
+        &loaded.source,
+        &loaded.helpers,
+        &loaded.context,
+        options,
+    )
+}
+
+/// A loaded config script plus sibling helpers and its evaluation context.
+struct LoadedConfigScript {
+    filename: String,
+    source: Vec<u8>,
+    helpers: BTreeMap<String, Vec<u8>>,
+    context: ConfigEvalContext,
+}
+
+/// Loads a config script file plus sibling helpers and builds its evaluation context.
+fn load_config_script_file(
+    config_path: &Path,
+    vars: BTreeMap<String, String>,
+) -> Outcome<LoadedConfigScript> {
     let meta = fs::symlink_metadata(config_path)?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(CoreError::Manifest(format!(
@@ -240,14 +335,15 @@ pub fn eval_config_output_file(
     let filename = config_path
         .file_name()
         .and_then(|s| s.to_str())
-        .ok_or_else(|| CoreError::Manifest("invalid config filename".to_owned()))?;
+        .ok_or_else(|| CoreError::Manifest("invalid config filename".to_owned()))?
+        .to_owned();
 
     let mut helpers = BTreeMap::new();
     let mut dir_files = BTreeSet::new();
     if let Some(parent) = config_path.parent()
         && parent.is_dir()
     {
-        collect_helper_scripts(parent, parent, filename, 0, &mut helpers)?;
+        collect_helper_scripts(parent, parent, &filename, 0, &mut helpers)?;
         for sub in ["bin", "files", "scripts", "dist", "targets"] {
             if dir_files.len() >= MAX_DIR_FILES {
                 break;
@@ -266,7 +362,12 @@ pub fn eval_config_output_file(
         vars,
         dir_files: dir_files.into_iter().collect(),
     };
-    eval_config_output_source(filename, &source, &helpers, &ctx, options)
+    Ok(LoadedConfigScript {
+        filename,
+        source,
+        helpers,
+        context: ctx,
+    })
 }
 
 /// Evaluates manifest or multi-package bundle config script bytes in a hermetic `VirtualFs`
@@ -278,6 +379,72 @@ pub fn eval_config_output_source(
     context: &ConfigEvalContext,
     options: &ScriptOptions,
 ) -> Outcome<EvaluatedConfigOutput> {
+    let (raw_json, stdout, stderr) = eval_script_raw_json(
+        filename,
+        source,
+        helper_files,
+        context,
+        options,
+        render_config_runner_js,
+    )?;
+    let mut root: Value = serde_json::from_str(&raw_json)
+        .map_err(|e| CoreError::Manifest(format!("generated config is invalid JSON: {e}")))?;
+
+    let obj = root.as_object();
+    let kind_tag = obj
+        .and_then(|o| o.get("__vaelgetKind"))
+        .and_then(Value::as_str);
+    let is_bundle = kind_tag == Some("bundle")
+        || obj.is_some_and(|o| {
+            o.get("package").is_none()
+                && o.get("packages")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_object)
+                    .is_some_and(|first| first.contains_key("manifest"))
+        });
+    let is_machine = kind_tag == Some("machine_profile")
+        || obj.is_some_and(|o| {
+            o.get("package").is_none()
+                && !is_bundle
+                && (o.contains_key("vaelget")
+                    || o.contains_key("machine")
+                    || o.contains_key("packages")
+                    || o.contains_key("tools"))
+        });
+
+    let kind = if is_machine {
+        normalize_machine_json(&mut root)?;
+        ConfigOutputKind::MachineProfile(Box::new(MachineProfile::from_json_value(
+            &root,
+            &MachineParseOptions::default(),
+        )?))
+    } else if is_bundle {
+        ConfigOutputKind::Bundle(Box::new(parse_bundle_json(&mut root)?))
+    } else {
+        ConfigOutputKind::Single(Box::new(parse_manifest_value(root)?))
+    };
+
+    Ok(EvaluatedConfigOutput {
+        kind,
+        stdout,
+        stderr,
+    })
+}
+
+/// Runs a config script in the hermetic `VirtualFs` runtime and returns its submitted JSON,
+/// captured stdout, and captured stderr. `make_runner` builds the runner JS for the entry path.
+fn eval_script_raw_json<F>(
+    filename: &str,
+    source: &[u8],
+    helper_files: &BTreeMap<String, Vec<u8>>,
+    context: &ConfigEvalContext,
+    options: &ScriptOptions,
+    make_runner: F,
+) -> Outcome<(String, String, String)>
+where
+    F: FnOnce(&str) -> String,
+{
     if source.len() > MAX_CONFIG_SCRIPT_BYTES {
         return Err(CoreError::Manifest(
             "config script exceeds 1 MiB size limit".to_owned(),
@@ -326,13 +493,19 @@ pub fn eval_config_output_source(
                     "config helper {rel} exceeds 1 MiB size limit"
                 )));
             }
-            vfs.insert(format!("/cfg/{mapped}"), bytes.clone());
+            vfs.insert(
+                format!("/cfg/{mapped}"),
+                rewrite_vael_import_specifiers(bytes),
+            );
         }
     }
     let entry_specifier = format!("/cfg/{entry_vfs_rel}");
-    vfs.insert(entry_specifier.clone(), source.to_vec());
+    vfs.insert(
+        entry_specifier.clone(),
+        rewrite_vael_import_specifiers(source),
+    );
 
-    let runner_js = render_config_runner_js(&entry_specifier);
+    let runner_js = make_runner(&entry_specifier);
     vfs.insert(
         "/vaelget/config_runner.js".to_owned(),
         runner_js.into_bytes(),
@@ -355,8 +528,10 @@ pub fn eval_config_output_source(
 
     if let Err(err) = runtime.run_virtual_file("/vaelget/config_runner.js") {
         let stderr = read_buffer(&stderr_buf);
+        let err_text = err.to_string();
+        let hint = foreign_module_hint(&err_text, source, helper_files);
         return Err(CoreError::Script(format!(
-            "config evaluation failed: {err}{}",
+            "config evaluation failed: {err_text}{hint}{}",
             if stderr.is_empty() {
                 String::new()
             } else {
@@ -373,33 +548,39 @@ pub fn eval_config_output_source(
             CoreError::Script("config script did not submit a configuration object".to_owned())
         })?;
 
-    let mut root: Value = serde_json::from_str(&raw_json)
-        .map_err(|e| CoreError::Manifest(format!("generated config is invalid JSON: {e}")))?;
+    Ok((raw_json, read_buffer(&stdout_buf), read_buffer(&stderr_buf)))
+}
 
-    let is_machine = root.get("__vaelgetKind").and_then(Value::as_str) == Some("machine_profile");
-    let is_bundle = root.as_object().is_some_and(|obj| {
-        obj.get("__vaelgetKind").and_then(Value::as_str) == Some("bundle")
-            || (obj.get("packages").is_some() && obj.get("package").is_none())
-    });
-
-    let kind = if is_machine {
-        normalize_machine_json(&mut root)?;
-        let json = serde_json::to_string(&root).map_err(|e| CoreError::Manifest(e.to_string()))?;
-        ConfigOutputKind::MachineProfile(Box::new(MachineProfile::parse(
-            &json,
-            ManifestFormat::Json,
-        )?))
-    } else if is_bundle {
-        ConfigOutputKind::Bundle(Box::new(parse_bundle_json(&mut root)?))
-    } else {
-        ConfigOutputKind::Single(Box::new(parse_manifest_value(root)?))
+/// Returns an actionable hint when a failure looks like an unresolved foreign
+/// (host-only) module import outside `vaelget:*` and local helpers.
+fn foreign_module_hint(
+    err_text: &str,
+    source: &[u8],
+    helper_files: &BTreeMap<String, Vec<u8>>,
+) -> String {
+    let lower = err_text.to_ascii_lowercase();
+    let looks_unresolved = lower.contains("vael:")
+        || lower.contains("node:")
+        || lower.contains("cannot find module")
+        || lower.contains("failed to resolve")
+        || lower.contains("unknown module")
+        || lower.contains("module not found")
+        || lower.contains("no such module")
+        || lower.contains("could not resolve");
+    let has_foreign_spec = |bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes);
+        text.contains("\"vael:")
+            || text.contains("'vael:")
+            || text.contains("\"node:")
+            || text.contains("'node:")
     };
-
-    Ok(EvaluatedConfigOutput {
-        kind,
-        stdout: read_buffer(&stdout_buf),
-        stderr: read_buffer(&stderr_buf),
-    })
+    let foreign_in_source =
+        has_foreign_spec(source) || helper_files.values().any(|b| has_foreign_spec(b));
+    if looks_unresolved && (foreign_in_source || lower.contains("vael:")) {
+        " (host-specific modules are unavailable in standalone vget; pass evaluated JSON to MachineProfile::from_json_value or export pure config data)".to_owned()
+    } else {
+        String::new()
+    }
 }
 
 fn normalize_machine_json(root: &mut Value) -> Outcome<()> {
@@ -611,11 +792,13 @@ fn normalize_config_vfs_rel(raw: &str) -> Outcome<String> {
     let rel_buf = validate_relative_path(raw)?;
     let norm = rel_buf.to_string_lossy().replace('\\', "/");
     let lower = norm.to_ascii_lowercase();
-    if let Some(stem) = lower.strip_suffix(".vts") {
+    if lower.ends_with(".vts") {
         let orig_len = norm.len();
-        let mapped = format!("{}.ts", &norm[..orig_len - 4]);
-        let _ = stem;
-        return Ok(mapped);
+        return Ok(format!("{}.ts", &norm[..orig_len - 4]));
+    }
+    if lower.ends_with(".vjs") {
+        let orig_len = norm.len();
+        return Ok(format!("{}.js", &norm[..orig_len - 4]));
     }
     if lower.ends_with(".ts")
         || lower.ends_with(".mts")
@@ -625,7 +808,7 @@ fn normalize_config_vfs_rel(raw: &str) -> Outcome<String> {
         return Ok(norm);
     }
     Err(CoreError::Manifest(format!(
-        "unsupported config script extension: {raw:?} (expected .vts, .ts, .mts, .js, or .mjs)"
+        "unsupported config script extension: {raw:?} (expected .vts, .ts, .mts, .vjs, .js, or .mjs)"
     )))
 }
 
@@ -731,12 +914,13 @@ fn render_config_runner_js(entry_specifier: &str) -> String {
     let escaped = entry_specifier.replace('\\', "\\\\").replace('"', "\\\"");
     format!(
         r#"import {{ getConfigContextJson, submitConfigJson }} from "vaelget:config-internal";
-import {{ defineConfig, defineBundle, defineTargetMatrix, defineMachineConfig }} from "vaelget:config";
+import {{ defineConfig, defineBundle, defineTargetMatrix, defineMachineConfig, definePackages }} from "vaelget:config";
 
 globalThis.defineConfig = defineConfig;
 globalThis.defineBundle = defineBundle;
 globalThis.defineTargetMatrix = defineTargetMatrix;
 globalThis.defineMachineConfig = defineMachineConfig;
+globalThis.definePackages = definePackages;
 
 const ctx = JSON.parse(getConfigContextJson());
 const pkgMod = await import("{escaped}");
@@ -746,6 +930,9 @@ if (typeof value === "function") {{
   value = await value(ctx);
 }}
 
+if (Array.isArray(value)) {{
+  value = {{ packages: value }};
+}}
 if (value === null || typeof value !== "object" || Array.isArray(value)) {{
   throw new TypeError(
     "vpkg config must export default (or named `config`) as a manifest/bundle object or factory function"
@@ -753,6 +940,109 @@ if (value === null || typeof value !== "object" || Array.isArray(value)) {{
 }}
 
 submitConfigJson(JSON.stringify(value));
+"#
+    )
+}
+
+/// Renders the section-mode runner: resolves named/default exports (calling
+/// factories with `ctx`), traverses the requested section if any, and submits
+/// a root object suitable for `MachineProfile::from_json_value` with the
+/// section already consumed.
+fn render_machine_section_runner_js(entry_specifier: &str, section: Option<&str>) -> String {
+    let escaped = entry_specifier.replace('\\', "\\\\").replace('"', "\\\"");
+    let section_json = serde_json::to_string(&section).unwrap_or_else(|_| "null".to_owned());
+    format!(
+        r#"import {{ getConfigContextJson, submitConfigJson }} from "vaelget:config-internal";
+import {{ defineConfig, defineBundle, defineTargetMatrix, defineMachineConfig, definePackages }} from "vaelget:config";
+
+globalThis.defineConfig = defineConfig;
+globalThis.defineBundle = defineBundle;
+globalThis.defineTargetMatrix = defineTargetMatrix;
+globalThis.defineMachineConfig = defineMachineConfig;
+globalThis.definePackages = definePackages;
+
+const ctx = JSON.parse(getConfigContextJson());
+const pkgMod = await import("{escaped}");
+const sectionPath = {section_json};
+
+async function resolveValue(v) {{
+  return typeof v === "function" ? await v(ctx) : v;
+}}
+
+function stripKind(v) {{
+  if (v !== null && typeof v === "object" && !Array.isArray(v) && "__vaelgetKind" in v) {{
+    const {{ __vaelgetKind, ...rest }} = v;
+    return rest;
+  }}
+  return v;
+}}
+
+function wrapFinal(key, v) {{
+  const isMachinePackages = v !== null && typeof v === "object" && !Array.isArray(v)
+    && v.__vaelgetKind === "machine_profile" && "packages" in v;
+  v = stripKind(v);
+  if ((key === "packages" || key === "tools") && isMachinePackages) {{
+    v = v.packages;
+  }}
+  if (key === "packages" || key === "tools") {{
+    return key === "packages" ? {{ packages: v }} : {{ tools: v }};
+  }}
+  if (key === "vaelget") return {{ vaelget: v }};
+  if (Array.isArray(v)) return {{ packages: v }};
+  return v;
+}}
+
+function traverse(value, segments) {{
+  let cur = value;
+  for (const seg of segments) {{
+    if (cur === null || typeof cur !== "object" || !(seg in cur)) {{
+      throw new Error("section not found: " + seg);
+    }}
+    cur = cur[seg];
+  }}
+  return cur;
+}}
+
+let root;
+if (sectionPath !== null && sectionPath !== "") {{
+  const segments = String(sectionPath).split(".");
+  if (segments.some((seg) => seg === "")) throw new Error("section path contains an empty segment");
+  const first = segments[0];
+  const rest = segments.slice(1);
+  if (first in pkgMod) {{
+    const exported = await resolveValue(pkgMod[first]);
+    const finalValue = traverse(exported, rest);
+    root = wrapFinal(rest.length ? segments[segments.length - 1] : first, finalValue);
+  }} else {{
+    let base = pkgMod.default !== undefined ? pkgMod.default : pkgMod.config;
+    if (base === undefined) throw new Error("section '" + sectionPath + "' not found: no default/config export");
+    base = await resolveValue(base);
+    const finalValue = traverse(base, segments);
+    root = wrapFinal(segments[segments.length - 1], finalValue);
+  }}
+}} else {{
+  let value = pkgMod.default !== undefined ? pkgMod.default : pkgMod.config;
+  if (value !== undefined) {{
+    value = await resolveValue(value);
+    root = wrapFinal(null, value);
+  }} else {{
+    let found = false;
+    for (const key of ["vaelget", "packages", "tools"]) {{
+      if (key in pkgMod) {{
+        const v = await resolveValue(pkgMod[key]);
+        root = wrapFinal(key, v);
+        found = true;
+        break;
+      }}
+    }}
+    if (!found) throw new Error("host config must export default/config or a named vaelget/packages/tools export");
+  }}
+}}
+
+if (root === null || typeof root !== "object") {{
+  throw new TypeError("host config section must evaluate to an object or packages array");
+}}
+submitConfigJson(JSON.stringify(stripKind(root)));
 "#
     )
 }

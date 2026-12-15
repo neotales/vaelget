@@ -473,3 +473,198 @@ package = "concrete"
         assert_eq!(alias.dependencies.len(), 2);
     }
 }
+
+#[test]
+fn show_optional_and_latest_compatible_version_optional_handle_absent_packages() {
+    let tmp = tempdir().unwrap();
+    init_registry(tmp.path(), "test", None).unwrap();
+    publish(tmp.path(), "present", "1.0.0", "");
+    publish(tmp.path(), "present", "1.2.0", "");
+
+    let client = RegistryClient::open(tmp.path().to_str().unwrap()).unwrap();
+    let missing = PackageId::new("missing-local-only").unwrap();
+    let present = PackageId::new("present").unwrap();
+
+    assert!(client.show_optional(&missing).unwrap().is_none());
+    assert!(
+        client
+            .latest_compatible_version_optional(&missing, "1.0.0", true)
+            .unwrap()
+            .is_none()
+    );
+    assert!(client.show_optional(&present).unwrap().is_some());
+    assert_eq!(
+        client
+            .latest_compatible_version_optional(&present, "1.0.0", false)
+            .unwrap()
+            .map(|v| v.version)
+            .as_deref(),
+        Some("1.2.0")
+    );
+}
+
+#[test]
+fn v2_flat_feed_layout_signing_tamper_detection_and_o_deps_resolution() {
+    use vaelget_core::SigningKeyPair;
+    use vaelget_registry::{
+        FeedDescriptor, PublishStatus, index_shard_rel_path, publish_manifest_value_idempotent,
+        publish_vpkg_idempotent, sign_feed,
+    };
+
+    let tmp = tempdir().unwrap();
+    let reg_dir = tmp.path().join("feed");
+    init_registry(&reg_dir, "corp-feed", Some("https://feeds.example.invalid")).unwrap();
+
+    // Build and sign a .vpkg artifact.
+    let key = SigningKeyPair::generate().unwrap();
+    let other_key = SigningKeyPair::generate().unwrap();
+    let pkg_src = tmp.path().join("widget");
+    fs::create_dir_all(pkg_src.join("bin")).unwrap();
+    fs::write(pkg_src.join("bin/widget"), b"#!/bin/sh\necho widget\n").unwrap();
+    fs::write(
+        pkg_src.join("vpkg.yaml"),
+        "schema_version: 1\npackage:\n  id: widget-tool\n  name: Widget Tool\n  version: 1.0.0\ninstall:\n  bin: bin/widget\n",
+    )
+    .unwrap();
+    let vpkg_path = tmp.path().join("widget-tool-1.0.0.vpkg");
+    pack(&pkg_src, &vpkg_path).unwrap();
+
+    // Idempotent publish writes Tier 0/1/2/3 layout, and second call is Unchanged.
+    assert!(
+        publish_vpkg_idempotent(&reg_dir, &vpkg_path, false)
+            .unwrap()
+            .was_published()
+    );
+    assert!(matches!(
+        publish_vpkg_idempotent(&reg_dir, &vpkg_path, false).unwrap(),
+        PublishStatus::Unchanged(_)
+    ));
+
+    // Same version with changed content fails closed without --force, succeeds with --force.
+    let pkg2_vpkg_src = tmp.path().join("widget2");
+    fs::create_dir_all(pkg2_vpkg_src.join("bin")).unwrap();
+    fs::write(
+        pkg2_vpkg_src.join("bin/widget"),
+        b"#!/bin/sh\necho mutated\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg2_vpkg_src.join("vpkg.yaml"),
+        "schema_version: 1\npackage:\n  id: widget-tool\n  name: Widget Tool\n  version: 1.0.0\ninstall:\n  bin: bin/widget\n",
+    )
+    .unwrap();
+    let vpkg2 = tmp.path().join("widget-mutated.vpkg");
+    pack(&pkg2_vpkg_src, &vpkg2).unwrap();
+    assert!(publish_vpkg_idempotent(&reg_dir, &vpkg2, false).is_err());
+    assert!(
+        publish_vpkg_idempotent(&reg_dir, &vpkg2, true)
+            .unwrap()
+            .was_published()
+    );
+
+    // Also publish a dependency + meta package idempotently.
+    let meta = manifest("alias-widget", "1.0.0", &dep("widget-tool", "^1.0"));
+    assert!(
+        publish_manifest_value_idempotent(&reg_dir, &meta, false)
+            .unwrap()
+            .was_published()
+    );
+    assert!(
+        !publish_manifest_value_idempotent(&reg_dir, &meta, false)
+            .unwrap()
+            .was_published()
+    );
+
+    // Verify Cargo 2-level sharding + canonical JSON Tier 3 manifest exist.
+    let widget_id = id("widget-tool");
+    let shard_rel = index_shard_rel_path(&widget_id);
+    assert_eq!(shard_rel, "index/wi/dg/widget-tool.ndjson");
+    assert!(reg_dir.join(&shard_rel).is_file());
+    assert!(
+        reg_dir
+            .join("packages/widget-tool/1.0.0/manifest.json")
+            .is_file()
+    );
+    assert!(reg_dir.join("catalog.ndjson.zst").is_file());
+
+    // Sign the feed and verify with trusted key.
+    let desc = sign_feed(&reg_dir, &key, Some(3600)).unwrap();
+    assert!(desc.expires_at.is_some());
+    assert!(reg_dir.join("feed.json.sig").is_file());
+
+    let client = RegistryClient::open(reg_dir.to_str().unwrap()).unwrap();
+    let report = client
+        .verify_feed(std::slice::from_ref(&key.public_key()), true)
+        .unwrap();
+    assert!(report.signature_verified);
+    assert_eq!(report.package_count, 2);
+    client
+        .verify_client_trust(std::slice::from_ref(&key.public_key()), true)
+        .unwrap();
+
+    // Untrusted key or cross-domain package signature must fail closed.
+    assert!(
+        client
+            .verify_feed(std::slice::from_ref(&other_key.public_key()), true)
+            .is_err()
+    );
+    let saved_feed_sig = fs::read(reg_dir.join("feed.json.sig")).unwrap();
+    let pkg_sig = key
+        .sign_bytes(&fs::read(reg_dir.join("feed.json")).unwrap())
+        .unwrap();
+    fs::write(
+        reg_dir.join("feed.json.sig"),
+        serde_json::to_vec(&pkg_sig).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        client
+            .verify_feed(std::slice::from_ref(&key.public_key()), true)
+            .is_err()
+    );
+    fs::write(reg_dir.join("feed.json.sig"), &saved_feed_sig).unwrap();
+
+    // Removing catalog.ndjson.zst still allows O(deps) dependency resolution!
+    let saved_catalog = fs::read(reg_dir.join("catalog.ndjson.zst")).unwrap();
+    fs::remove_file(reg_dir.join("catalog.ndjson.zst")).unwrap();
+    let resolved = client
+        .resolve_dependency_graph(&id("alias-widget"), None, &linux(), &BTreeMap::new())
+        .unwrap();
+    assert_eq!(
+        resolved
+            .install_order
+            .iter()
+            .map(|n| n.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["widget-tool", "alias-widget"]
+    );
+    fs::write(reg_dir.join("catalog.ndjson.zst"), &saved_catalog).unwrap();
+
+    // Tampering a shard without updating catalog index_sha256 fails verify_feed.
+    let saved_shard = fs::read(reg_dir.join(&shard_rel)).unwrap();
+    fs::write(reg_dir.join(&shard_rel), b"{}\n").unwrap();
+    assert!(
+        client
+            .verify_feed(std::slice::from_ref(&key.public_key()), true)
+            .is_err()
+    );
+    fs::write(reg_dir.join(&shard_rel), saved_shard).unwrap();
+
+    // Expired signed feed fails closed.
+    let mut expired: FeedDescriptor =
+        serde_json::from_slice(&fs::read(reg_dir.join("feed.json")).unwrap()).unwrap();
+    expired.expires_at = Some("2020-01-01T00:00:00Z".to_owned());
+    let expired_bytes = serde_json::to_vec_pretty(&expired).unwrap();
+    fs::write(reg_dir.join("feed.json"), &expired_bytes).unwrap();
+    let exp_env = key.sign_feed_bytes(&expired_bytes).unwrap();
+    fs::write(
+        reg_dir.join("feed.json.sig"),
+        serde_json::to_vec(&vaelget_core::FeedSignatureFile::from_single(exp_env)).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        client
+            .verify_client_trust(std::slice::from_ref(&key.public_key()), true)
+            .is_err()
+    );
+}

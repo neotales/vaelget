@@ -77,7 +77,7 @@ const V4_INDEX_DDL: &str =
 const V5_TABLE_DDL: &[(&str, &str)] = &[
     (
         "dsc_runs",
-        "CREATE TABLE dsc_runs(run_id TEXT NOT NULL PRIMARY KEY,profile_id TEXT NOT NULL,profile_sha256 TEXT NOT NULL,profile_path TEXT,status TEXT NOT NULL,reboot_policy TEXT NOT NULL,reboot_reason TEXT,started_at TEXT NOT NULL,updated_at TEXT NOT NULL,boot_id TEXT,resume_scope TEXT,target_triple TEXT NOT NULL)",
+        "CREATE TABLE dsc_runs(run_id TEXT NOT NULL PRIMARY KEY,profile_id TEXT NOT NULL,profile_sha256 TEXT NOT NULL,profile_path TEXT,status TEXT NOT NULL,reboot_policy TEXT NOT NULL,reboot_reason TEXT,started_at TEXT NOT NULL,updated_at TEXT NOT NULL,boot_id TEXT,resume_scope TEXT,target_triple TEXT NOT NULL,profile_section TEXT)",
     ),
     (
         "dsc_run_steps",
@@ -85,6 +85,10 @@ const V5_TABLE_DDL: &[(&str, &str)] = &[
     ),
 ];
 const V5_INDEX_DDL: &str = "CREATE INDEX idx_dsc_run_steps_run ON dsc_run_steps(run_id,seq)";
+
+/// Original v5 `dsc_runs` DDL before `profile_section` was added; existing
+/// v5 databases with this exact DDL are migrated by adding the column.
+const V5_DSC_RUNS_DDL_BEFORE_PROFILE_SECTION: &str = "CREATE TABLE dsc_runs(run_id TEXT NOT NULL PRIMARY KEY,profile_id TEXT NOT NULL,profile_sha256 TEXT NOT NULL,profile_path TEXT,status TEXT NOT NULL,reboot_policy TEXT NOT NULL,reboot_reason TEXT,started_at TEXT NOT NULL,updated_at TEXT NOT NULL,boot_id TEXT,resume_scope TEXT,target_triple TEXT NOT NULL)";
 
 const V1_SCHEMA_MIGRATIONS_DDL: &str =
     "CREATE TABLE schema_migrations(version INTEGER NOT NULL PRIMARY KEY CHECK(version=1))";
@@ -218,6 +222,9 @@ pub struct DscRunRecord {
     pub resume_scope: Option<String>,
     /// Target platform selected when the run was planned.
     pub target_triple: String,
+    /// Section of the profile used for this run, recovered on manual resume.
+    #[serde(default)]
+    pub profile_section: Option<String>,
 }
 
 /// Persisted checkpoint for one step of a machine configuration run.
@@ -283,7 +290,7 @@ impl StateStore {
             .transaction()
             .map_err(|e| store_error(e, "could not begin DSC run"))?;
         tx.execute(
-            "INSERT INTO dsc_runs VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            "INSERT INTO dsc_runs(run_id,profile_id,profile_sha256,profile_path,status,reboot_policy,reboot_reason,started_at,updated_at,boot_id,resume_scope,target_triple,profile_section) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             rusqlite::params![
                 run.run_id,
                 run.profile_id,
@@ -296,7 +303,8 @@ impl StateStore {
                 run.updated_at,
                 run.boot_id,
                 run.resume_scope,
-                run.target_triple
+                run.target_triple,
+                run.profile_section
             ],
         )
         .map_err(|e| store_error(e, "could not create DSC run"))?;
@@ -1491,6 +1499,7 @@ fn read_dsc_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<DscRunRecord> {
         boot_id: row.get(9)?,
         resume_scope: row.get(10)?,
         target_triple: row.get(11)?,
+        profile_section: row.get(12)?,
     })
 }
 
@@ -1795,6 +1804,22 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
         tx.execute("INSERT INTO schema_migrations(version) VALUES(5)", [])
             .map_err(|e| store_error(e, "could not record v5 migration"))?;
     }
+    if version == Some(5) {
+        // Idempotently add profile_section to pre-existing v5 databases.
+        let mut stmt = tx
+            .prepare("PRAGMA table_info(dsc_runs)")
+            .map_err(|e| store_error(e, "could not inspect dsc_runs columns"))?;
+        let columns: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| store_error(e, "could not read dsc_runs columns"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| store_error(e, "could not decode dsc_runs columns"))?;
+        drop(stmt);
+        if !columns.iter().any(|c| c == "profile_section") {
+            tx.execute("ALTER TABLE dsc_runs ADD COLUMN profile_section TEXT", [])
+                .map_err(|e| store_error(e, "could not add profile_section column"))?;
+        }
+    }
     tx.commit()
         .map_err(|e| store_error(e, "could not commit schema validation"))
 }
@@ -1813,6 +1838,16 @@ fn validate_table_set(
             if actual != Some(V1_SCHEMA_MIGRATIONS_DDL) {
                 return Err(schema_invalid("v1 schema_migrations DDL mismatch"));
             }
+        } else if *name == "dsc_runs"
+            && (actual == Some(V5_DSC_RUNS_DDL_BEFORE_PROFILE_SECTION)
+                || actual.is_some_and(|sql| {
+                    sql.starts_with("CREATE TABLE dsc_runs(")
+                        && sql.contains("profile_section TEXT")
+                }))
+        {
+            // Pre-profile_section v5 database (or its ALTER TABLE result);
+            // migrated/verified by column presence below.
+            continue;
         } else if actual != Some(*expected_sql) {
             return Err(schema_invalid("table DDL mismatch in state db"));
         }
