@@ -6,7 +6,14 @@ pub mod archive;
 pub mod desktop;
 pub mod download;
 pub mod dsc;
-pub mod env;
+/// Managed environment resolution, now maintained by `vaelget-env` and
+/// re-exported here so existing `vaelget_installer::env::*` callers keep compiling.
+pub mod env {
+    pub use vaelget_env::env::{
+        ResolvedEnv, ResolvedEnvOp, resolve_project_env, resolve_project_env_with_env,
+        resolve_scope_env, resolve_scope_env_with_env,
+    };
+}
 pub mod permissions;
 pub mod pipeline;
 pub mod process_kill;
@@ -42,10 +49,6 @@ use vaelget_manifest::{
 };
 
 pub use crate::dsc::*;
-pub use crate::env::{
-    ResolvedEnv, ResolvedEnvOp, resolve_project_env, resolve_project_env_with_env,
-    resolve_scope_env, resolve_scope_env_with_env,
-};
 pub use crate::pipeline::{
     BinaryInstall, CompiledPackage, PackageSource, PrepareOptions, compile_actions,
     compile_actions_with_capabilities, execute_compiled_install,
@@ -53,11 +56,15 @@ pub use crate::pipeline::{
     install_package, plan_package, prepare_binary, prepare_package,
 };
 pub use crate::side_by_side::{
-    ProjectEnvPaths, SideBySideInstallReport, activate_version, activate_version_with_project,
+    SideBySideInstallReport, activate_version, activate_version_with_project,
     commit_compiled_side_by_side, commit_compiled_side_by_side_with_project,
     install_binary_side_by_side, install_binary_side_by_side_with_project, install_side_by_side,
-    resolve_project_env_paths, strip_dir_from_path, uninstall_version,
-    uninstall_version_with_project,
+    strip_dir_from_path, uninstall_version, uninstall_version_with_project,
+};
+pub use vaelget_env::{ProjectEnvPaths, resolve_project_env_paths};
+pub use vaelget_env::{
+    ResolvedEnv, ResolvedEnvOp, resolve_project_env, resolve_project_env_with_env,
+    resolve_scope_env, resolve_scope_env_with_env,
 };
 
 /// Returns the stable ownership identity used to reference-count a shared install slot.
@@ -112,7 +119,6 @@ use crate::desktop::{
     render_file_extension_with_scope, render_launcher_files_with_exec, render_mime_handler_desktop,
     resolve_launcher_exec,
 };
-use crate::env::{ManagedEnvRecord, join_target_os_path};
 use crate::permissions::{
     PermissionRequest, PermissionSnapshot, apply_permissions, restore_permission_snapshot,
 };
@@ -134,6 +140,7 @@ use crate::xdg::{
     XdgRefreshRecord, mark_desktop_shortcut_trusted, refresh_desktop_database, refresh_font_cache,
     refresh_icon_cache, refresh_mime_database, register_xdg_mime_default, replay_xdg_refresh,
 };
+use vaelget_env::{ManagedEnvRecord, join_target_os_path};
 
 const OWNERS_FILE: &str = ".vaelget-owners.json";
 

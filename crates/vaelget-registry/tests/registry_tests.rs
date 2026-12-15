@@ -668,3 +668,18 @@ fn v2_flat_feed_layout_signing_tamper_detection_and_o_deps_resolution() {
             .is_err()
     );
 }
+
+#[cfg(not(feature = "network"))]
+#[test]
+fn https_registry_without_network_feature_is_unsupported() {
+    let client = RegistryClient::open("https://example.invalid/registry").unwrap();
+    let err = client.feed_descriptor_optional().unwrap_err();
+    assert!(
+        matches!(err, CoreError::Unsupported(msg) if msg.contains("network")),
+        "expected Unsupported(network) error, got {err:?}"
+    );
+    assert!(matches!(
+        client.search("anything"),
+        Err(CoreError::Unsupported(_))
+    ));
+}

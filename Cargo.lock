@@ -3667,6 +3667,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "vaelget-env"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "vaelget-config",
+ "vaelget-core",
+]
+
+[[package]]
 name = "vaelget-installer"
 version = "0.1.0"
 dependencies = [
@@ -3682,6 +3694,7 @@ dependencies = [
  "ureq 3.6.0",
  "vaelget-config",
  "vaelget-core",
+ "vaelget-env",
  "vaelget-manifest",
  "vaelget-script",
  "vaelget-state",
