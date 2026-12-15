@@ -6,9 +6,11 @@ use std::io::{Cursor, Read};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use vaelget_core::{
     CoreError, FeedSignatureFile, Outcome, PackageId, SigningKeyPair, TargetTriple, sha256_hex,
+    validate_relative_path,
 };
 use vaelget_manifest::{PackageKind, VaelManifest};
 
@@ -109,13 +111,13 @@ pub struct FlatIndexVersion {
     pub version: String,
     /// Package kind (`package`, `meta`, or `external`).
     pub kind: PackageKind,
-    /// SHA-256 digest of the `.vpkg` archive (or canonical `manifest.json` for `meta`/`external`).
+    /// SHA-256 digest of the `.vpkg` archive (or canonical manifest JSON for `meta`/`external`).
     pub sha256: String,
-    /// Relative artifact path inside the registry.
+    /// Relative artifact path inside the registry (for example `packages/<shard>/<id>/<id>-<ver>.vpkg`).
     pub artifact: String,
-    /// Relative path to the canonical Tier-3 `manifest.json`.
+    /// Relative path to the canonical Tier-3 manifest (`packages/<shard>/<id>/vpkg.<version>.json`).
     pub manifest: String,
-    /// Lowercase hex SHA-256 digest of the Tier-3 `manifest.json`.
+    /// Lowercase hex SHA-256 digest of the Tier-3 manifest JSON.
     pub manifest_sha256: String,
     /// Optional relative path to the detached `.vpkg.sig` file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -186,6 +188,89 @@ pub fn index_shard_rel_path(id: &PackageId) -> String {
         3 => format!("index/3/{}/{s}.ndjson", &s[..1]),
         _ => format!("index/{}/{}/{s}.ndjson", &s[..2], &s[2..4]),
     }
+}
+
+/// Computes the 27-bucket Tier-3 shard (`"a"`..=`"z"`, or `"0"` for digits and other leading bytes)
+/// for `id`.
+pub fn package_shard(id: &PackageId) -> String {
+    match id.as_str().as_bytes().first() {
+        Some(byte) if byte.is_ascii_lowercase() => char::from(*byte).to_string(),
+        _ => "0".to_owned(),
+    }
+}
+
+fn validate_version_for_path(version: &str) -> Outcome<()> {
+    if version.is_empty()
+        || version.contains('/')
+        || version.contains('\\')
+        || version.contains('\0')
+        || version.split('/').any(|segment| segment == "..")
+        || Version::parse(version).is_err()
+    {
+        return Err(CoreError::Registry(format!(
+            "invalid package version for registry path: {version:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn validated_package_path(rel: String, label: &str) -> Outcome<String> {
+    validate_relative_path(&rel)
+        .map_err(|error| CoreError::Registry(format!("invalid Tier-3 {label} path: {error}")))?;
+    Ok(rel)
+}
+
+/// Computes the Tier-3 canonical manifest path for `id` and `version`
+/// (`packages/<shard>/<id>/vpkg.<version>.json`).
+///
+/// Returns `Err(CoreError::Registry(_))` if `version` is not a valid SemVer
+/// string or would produce an unsafe relative path.
+pub fn package_manifest_rel_path(id: &PackageId, version: &str) -> Outcome<String> {
+    validate_version_for_path(version)?;
+    validated_package_path(
+        format!(
+            "packages/{}/{}/vpkg.{version}.json",
+            package_shard(id),
+            id.as_str()
+        ),
+        "manifest",
+    )
+}
+
+/// Computes the Tier-3 `.vpkg` archive path for `id` and `version`
+/// (`packages/<shard>/<id>/<id>-<version>.vpkg`).
+///
+/// Returns `Err(CoreError::Registry(_))` if `version` is not a valid SemVer
+/// string or would produce an unsafe relative path.
+pub fn package_vpkg_rel_path(id: &PackageId, version: &str) -> Outcome<String> {
+    validate_version_for_path(version)?;
+    validated_package_path(
+        format!(
+            "packages/{}/{}/{}-{version}.vpkg",
+            package_shard(id),
+            id.as_str(),
+            id.as_str()
+        ),
+        "archive",
+    )
+}
+
+/// Computes the Tier-3 detached `.vpkg.sig` path for `id` and `version`
+/// (`packages/<shard>/<id>/<id>-<version>.vpkg.sig`).
+///
+/// Returns `Err(CoreError::Registry(_))` if `version` is not a valid SemVer
+/// string or would produce an unsafe relative path.
+pub fn package_sig_rel_path(id: &PackageId, version: &str) -> Outcome<String> {
+    validate_version_for_path(version)?;
+    validated_package_path(
+        format!(
+            "packages/{}/{}/{}-{version}.vpkg.sig",
+            package_shard(id),
+            id.as_str(),
+            id.as_str()
+        ),
+        "signature",
+    )
 }
 
 /// Collects sorted target triples explicitly declared in a [`VaelManifest`].

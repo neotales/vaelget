@@ -8,7 +8,8 @@ use tempfile::tempdir;
 use vaelget_core::{CoreError, PackageId, TargetArch, TargetOs, TargetTriple};
 use vaelget_manifest::{ManifestFormat, VaelManifest};
 use vaelget_registry::{
-    RegistryClient, ResolvedArtifact, init_registry, publish_manifest, publish_manifest_value,
+    RegistryClient, ResolvedArtifact, init_registry, package_manifest_rel_path, package_shard,
+    package_sig_rel_path, package_vpkg_rel_path, publish_manifest, publish_manifest_value,
     publish_vpkg,
 };
 use vaelget_vpkg::pack;
@@ -582,7 +583,12 @@ fn v2_flat_feed_layout_signing_tamper_detection_and_o_deps_resolution() {
     assert!(reg_dir.join(&shard_rel).is_file());
     assert!(
         reg_dir
-            .join("packages/widget-tool/1.0.0/manifest.json")
+            .join("packages/w/widget-tool/vpkg.1.0.0.json")
+            .is_file()
+    );
+    assert!(
+        reg_dir
+            .join("packages/w/widget-tool/widget-tool-1.0.0.vpkg")
             .is_file()
     );
     assert!(reg_dir.join("catalog.ndjson.zst").is_file());
@@ -1136,6 +1142,405 @@ fn set_package_latest_rolls_back_partial_writes_on_failure() {
             vaelget_core::sha256_hex(&catalog_before)
         );
     }
+}
+
+#[test]
+fn tier3_package_shard_and_rel_paths_follow_27_bucket_rule() {
+    for (raw, expected) in [
+        ("a", "a"),
+        ("age", "a"),
+        ("a1-tool", "a"),
+        ("zoxide", "z"),
+        ("0x", "0"),
+        ("7zip", "0"),
+        ("1password", "0"),
+        ("_internal", "0"),
+    ] {
+        assert_eq!(package_shard(&id(raw)), expected, "shard for {raw}");
+    }
+
+    let age = id("age");
+    assert_eq!(
+        package_manifest_rel_path(&age, "1.2.3").unwrap(),
+        "packages/a/age/vpkg.1.2.3.json"
+    );
+    assert_eq!(
+        package_vpkg_rel_path(&age, "1.2.3").unwrap(),
+        "packages/a/age/age-1.2.3.vpkg"
+    );
+    assert_eq!(
+        package_sig_rel_path(&age, "1.2.3").unwrap(),
+        "packages/a/age/age-1.2.3.vpkg.sig"
+    );
+
+    let zip = id("7zip");
+    assert_eq!(
+        package_manifest_rel_path(&zip, "0.1.0").unwrap(),
+        "packages/0/7zip/vpkg.0.1.0.json"
+    );
+    assert_eq!(
+        package_vpkg_rel_path(&zip, "0.1.0").unwrap(),
+        "packages/0/7zip/7zip-0.1.0.vpkg"
+    );
+    assert_eq!(
+        package_sig_rel_path(&zip, "0.1.0").unwrap(),
+        "packages/0/7zip/7zip-0.1.0.vpkg.sig"
+    );
+}
+
+#[test]
+fn tier3_rel_path_helpers_reject_invalid_and_traversal_versions() {
+    let pkg = id("age");
+    for version in [
+        "../evil",
+        "1.0.0/../../etc/passwd",
+        "1.0.0\\evil",
+        "",
+        "not-semver",
+    ] {
+        for result in [
+            package_manifest_rel_path(&pkg, version),
+            package_vpkg_rel_path(&pkg, version),
+            package_sig_rel_path(&pkg, version),
+        ] {
+            assert!(
+                matches!(result, Err(CoreError::Registry(_))),
+                "version {version:?} should be rejected, got {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn publishing_multiple_versions_shares_package_directory_without_collision() {
+    let tmp = tempdir().unwrap();
+    let reg_dir = tmp.path().join("registry");
+    init_registry(&reg_dir, "test", None).unwrap();
+    let pkg_id = "multi-tool";
+    for version in ["1.0.0", "2.0.0"] {
+        let src = tmp.path().join(format!("{pkg_id}-{version}"));
+        fs::create_dir_all(src.join("bin")).unwrap();
+        fs::write(
+            src.join("bin/multi-tool"),
+            format!("multi-tool-{version}\n"),
+        )
+        .unwrap();
+        fs::write(
+            src.join("vpkg.toml"),
+            format!(
+                "schema_version = 1\n[package]\nid = \"{pkg_id}\"\nname = \"Multi Tool\"\nversion = \"{version}\"\nkind = \"package\"\n\n[[install.bins]]\nsrc = \"bin/multi-tool\"\n"
+            ),
+        )
+        .unwrap();
+        let vpkg = tmp.path().join(format!("{pkg_id}-{version}.vpkg"));
+        pack(&src, &vpkg).unwrap();
+        publish_vpkg(&reg_dir, &vpkg, false).unwrap();
+    }
+
+    let dir = reg_dir.join("packages/m/multi-tool");
+    for version in ["1.0.0", "2.0.0"] {
+        assert!(dir.join(format!("vpkg.{version}.json")).is_file());
+        assert!(dir.join(format!("{pkg_id}-{version}.vpkg")).is_file());
+    }
+    assert!(!reg_dir.join("packages/multi-tool").exists());
+
+    let client = RegistryClient::open(reg_dir.to_str().unwrap()).unwrap();
+    client.verify_feed(&[], false).unwrap();
+    let pkg = id(pkg_id);
+    for (req, expected) in [(None, "2.0.0"), (Some("=1.0.0"), "1.0.0")] {
+        match client.resolve(&pkg, req, &linux()).unwrap() {
+            ResolvedArtifact::Vpkg {
+                version, location, ..
+            } => {
+                assert_eq!(version, expected);
+                assert!(
+                    location.ends_with(&format!("packages/m/{pkg_id}/{pkg_id}-{expected}.vpkg")),
+                    "unexpected artifact location: {location}"
+                );
+            }
+            other => panic!("expected Vpkg, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn legacy_tier3_package_paths_remain_readable_and_verifiable() {
+    use vaelget_registry::FeedDescriptor;
+    use vaelget_registry::feed::{
+        decode_catalog_zst, decode_ndjson_versions, encode_catalog_zst, encode_ndjson_versions,
+    };
+
+    let tmp = tempdir().unwrap();
+    let reg_dir = tmp.path().join("registry");
+    init_registry(&reg_dir, "test", None).unwrap();
+    let pkg_id = "legacy-tool";
+    let version = "1.0.0";
+    let src = tmp.path().join("legacy-src");
+    fs::create_dir_all(src.join("bin")).unwrap();
+    fs::write(src.join("bin/legacy-tool"), b"#!/bin/sh\necho legacy\n").unwrap();
+    fs::write(
+        src.join("vpkg.toml"),
+        format!(
+            "schema_version = 1\n[package]\nid = \"{pkg_id}\"\nname = \"Legacy Tool\"\nversion = \"{version}\"\nkind = \"package\"\n\n[[install.bins]]\nsrc = \"bin/legacy-tool\"\n"
+        ),
+    )
+    .unwrap();
+    let vpkg = tmp.path().join("legacy-tool-1.0.0.vpkg");
+    pack(&src, &vpkg).unwrap();
+    publish_vpkg(&reg_dir, &vpkg, false).unwrap();
+
+    let pkg = id(pkg_id);
+    let legacy_dir = reg_dir.join(format!("packages/{pkg_id}/{version}"));
+    fs::create_dir_all(&legacy_dir).unwrap();
+    let new_manifest = package_manifest_rel_path(&pkg, version).unwrap();
+    let new_vpkg = package_vpkg_rel_path(&pkg, version).unwrap();
+    let legacy_manifest = format!("packages/{pkg_id}/{version}/manifest.json");
+    let legacy_vpkg = format!("packages/{pkg_id}/{version}/{pkg_id}-{version}.vpkg");
+    fs::rename(reg_dir.join(&new_manifest), reg_dir.join(&legacy_manifest)).unwrap();
+    fs::rename(reg_dir.join(&new_vpkg), reg_dir.join(&legacy_vpkg)).unwrap();
+    if let Some(parent) = reg_dir.join(&new_manifest).parent() {
+        let _ = fs::remove_dir(parent);
+    }
+
+    // Rewrite the shard to point at legacy Tier-3 paths and re-bind catalog + feed digests.
+    let shard_rel = vaelget_registry::index_shard_rel_path(&pkg);
+    let mut versions =
+        decode_ndjson_versions(&fs::read_to_string(reg_dir.join(&shard_rel)).unwrap()).unwrap();
+    assert_eq!(versions.len(), 1);
+    versions[0].manifest = legacy_manifest;
+    versions[0].artifact = legacy_vpkg.clone();
+    versions[0].sig = None;
+    let shard_bytes = encode_ndjson_versions(&versions).unwrap();
+    fs::write(reg_dir.join(&shard_rel), &shard_bytes).unwrap();
+
+    let mut catalog =
+        decode_catalog_zst(&fs::read(reg_dir.join("catalog.ndjson.zst")).unwrap()).unwrap();
+    catalog[0].index_sha256 = vaelget_core::sha256_hex(&shard_bytes);
+    let catalog_bytes = encode_catalog_zst(&catalog).unwrap();
+    fs::write(reg_dir.join("catalog.ndjson.zst"), &catalog_bytes).unwrap();
+    let feed_path = reg_dir.join("feed.json");
+    let mut feed: FeedDescriptor = serde_json::from_slice(&fs::read(&feed_path).unwrap()).unwrap();
+    feed.flat.as_mut().unwrap().catalog_sha256 = vaelget_core::sha256_hex(&catalog_bytes);
+    fs::write(&feed_path, serde_json::to_vec_pretty(&feed).unwrap()).unwrap();
+
+    let client = RegistryClient::open(reg_dir.to_str().unwrap()).unwrap();
+    client.verify_feed(&[], false).unwrap();
+    match client.resolve(&pkg, None, &linux()).unwrap() {
+        ResolvedArtifact::Vpkg {
+            version: resolved_version,
+            location,
+            manifest,
+            ..
+        } => {
+            assert_eq!(resolved_version, version);
+            assert!(
+                location.ends_with(&legacy_vpkg),
+                "unexpected location: {location}"
+            );
+            assert_eq!(manifest.package.id, pkg);
+        }
+        other => panic!("expected Vpkg, got {other:?}"),
+    }
+}
+
+fn rewrite_v2_feed_shard_and_digests(
+    reg_dir: &Path,
+    pkg: &PackageId,
+    versions: &[vaelget_registry::FlatIndexVersion],
+) {
+    use vaelget_registry::FeedDescriptor;
+    use vaelget_registry::feed::{decode_catalog_zst, encode_catalog_zst, encode_ndjson_versions};
+
+    let shard_rel = vaelget_registry::index_shard_rel_path(pkg);
+    let shard_bytes = encode_ndjson_versions(versions).unwrap();
+    fs::write(reg_dir.join(&shard_rel), &shard_bytes).unwrap();
+
+    let mut catalog =
+        decode_catalog_zst(&fs::read(reg_dir.join("catalog.ndjson.zst")).unwrap()).unwrap();
+    let pos = catalog.iter().position(|e| &e.id == pkg).unwrap();
+    catalog[pos].index_sha256 = vaelget_core::sha256_hex(&shard_bytes);
+    let catalog_bytes = encode_catalog_zst(&catalog).unwrap();
+    fs::write(reg_dir.join("catalog.ndjson.zst"), &catalog_bytes).unwrap();
+
+    let feed_path = reg_dir.join("feed.json");
+    let mut feed: FeedDescriptor = serde_json::from_slice(&fs::read(&feed_path).unwrap()).unwrap();
+    feed.flat.as_mut().unwrap().catalog_sha256 = vaelget_core::sha256_hex(&catalog_bytes);
+    fs::write(&feed_path, serde_json::to_vec_pretty(&feed).unwrap()).unwrap();
+}
+
+fn sign_vpkg_for_test(key: &vaelget_core::SigningKeyPair, vpkg: &Path, sig_path: &Path) {
+    let envelope = key.sign_bytes(&fs::read(vpkg).unwrap()).unwrap();
+    fs::write(sig_path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+}
+
+#[test]
+fn legacy_signed_v2_entry_reindexes_idempotently_and_rejects_changed_signature() {
+    use vaelget_core::SigningKeyPair;
+    use vaelget_registry::feed::decode_ndjson_versions;
+    use vaelget_registry::{PublishStatus, publish_vpkg_idempotent};
+
+    let tmp = tempdir().unwrap();
+    let reg_dir = tmp.path().join("registry");
+    init_registry(&reg_dir, "test", None).unwrap();
+    let pkg_id = "legacy-signed";
+    let version = "1.0.0";
+    let src = tmp.path().join("legacy-signed-src");
+    fs::create_dir_all(src.join("bin")).unwrap();
+    fs::write(src.join("bin/legacy-signed"), b"#!/bin/sh\necho signed\n").unwrap();
+    fs::write(
+        src.join("vpkg.toml"),
+        format!(
+            "schema_version = 1\n[package]\nid = \"{pkg_id}\"\nname = \"Legacy Signed\"\nversion = \"{version}\"\nkind = \"package\"\n\n[[install.bins]]\nsrc = \"bin/legacy-signed\"\n"
+        ),
+    )
+    .unwrap();
+    let vpkg = tmp.path().join(format!("{pkg_id}-{version}.vpkg"));
+    pack(&src, &vpkg).unwrap();
+    let key = SigningKeyPair::generate().unwrap();
+    let sig_path = tmp.path().join(format!("{pkg_id}-{version}.vpkg.sig"));
+    sign_vpkg_for_test(&key, &vpkg, &sig_path);
+
+    assert!(
+        publish_vpkg_idempotent(&reg_dir, &vpkg, false)
+            .unwrap()
+            .was_published()
+    );
+
+    let pkg = id(pkg_id);
+    let legacy_dir = reg_dir.join(format!("packages/{pkg_id}/{version}"));
+    fs::create_dir_all(&legacy_dir).unwrap();
+    let new_manifest = package_manifest_rel_path(&pkg, version).unwrap();
+    let new_vpkg = package_vpkg_rel_path(&pkg, version).unwrap();
+    let new_sig = package_sig_rel_path(&pkg, version).unwrap();
+    let legacy_manifest = format!("packages/{pkg_id}/{version}/manifest.json");
+    let legacy_vpkg = format!("packages/{pkg_id}/{version}/{pkg_id}-{version}.vpkg");
+    let legacy_sig = format!("packages/{pkg_id}/{version}/{pkg_id}-{version}.vpkg.sig");
+    fs::rename(reg_dir.join(&new_manifest), reg_dir.join(&legacy_manifest)).unwrap();
+    fs::rename(reg_dir.join(&new_vpkg), reg_dir.join(&legacy_vpkg)).unwrap();
+    fs::rename(reg_dir.join(&new_sig), reg_dir.join(&legacy_sig)).unwrap();
+    if let Some(parent) = reg_dir.join(&new_manifest).parent() {
+        let _ = fs::remove_dir(parent);
+    }
+
+    let shard_rel = vaelget_registry::index_shard_rel_path(&pkg);
+    let mut versions =
+        decode_ndjson_versions(&fs::read_to_string(reg_dir.join(&shard_rel)).unwrap()).unwrap();
+    versions[0].manifest = legacy_manifest;
+    versions[0].artifact = legacy_vpkg.clone();
+    versions[0].sig = Some(legacy_sig);
+    rewrite_v2_feed_shard_and_digests(&reg_dir, &pkg, &versions);
+
+    match publish_vpkg_idempotent(&reg_dir, &vpkg, false).unwrap() {
+        PublishStatus::Unchanged(entry) => assert_eq!(entry.artifact, legacy_vpkg),
+        other => panic!("expected Unchanged, got {other:?}"),
+    }
+
+    // A different valid signature must fail closed instead of reporting unchanged content.
+    let other_key = SigningKeyPair::generate().unwrap();
+    sign_vpkg_for_test(&other_key, &vpkg, &sig_path);
+    let err = publish_vpkg_idempotent(&reg_dir, &vpkg, false).unwrap_err();
+    assert!(
+        matches!(err, CoreError::Registry(_)),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn legacy_standalone_manifest_reindexes_unchanged_with_legacy_artifact_path() {
+    use vaelget_registry::feed::decode_ndjson_versions;
+    use vaelget_registry::{PublishStatus, publish_manifest_value_idempotent};
+
+    let tmp = tempdir().unwrap();
+    let reg_dir = tmp.path().join("registry");
+    init_registry(&reg_dir, "test", None).unwrap();
+    let pkg_id = "legacy-manifest";
+    let version = "2.0.0";
+    let manifest = external_manifest(pkg_id, version);
+    assert!(
+        publish_manifest_value_idempotent(&reg_dir, &manifest, false)
+            .unwrap()
+            .was_published()
+    );
+
+    let pkg = id(pkg_id);
+    let legacy_dir = reg_dir.join(format!("packages/{pkg_id}/{version}"));
+    fs::create_dir_all(&legacy_dir).unwrap();
+    let new_manifest = package_manifest_rel_path(&pkg, version).unwrap();
+    let legacy_manifest = format!("packages/{pkg_id}/{version}/manifest.json");
+    fs::rename(reg_dir.join(&new_manifest), reg_dir.join(&legacy_manifest)).unwrap();
+    if let Some(parent) = reg_dir.join(&new_manifest).parent() {
+        let _ = fs::remove_dir(parent);
+    }
+
+    let shard_rel = vaelget_registry::index_shard_rel_path(&pkg);
+    let mut versions =
+        decode_ndjson_versions(&fs::read_to_string(reg_dir.join(&shard_rel)).unwrap()).unwrap();
+    versions[0].manifest = legacy_manifest.clone();
+    versions[0].artifact = legacy_manifest.clone();
+    versions[0].sig = None;
+    rewrite_v2_feed_shard_and_digests(&reg_dir, &pkg, &versions);
+
+    match publish_manifest_value_idempotent(&reg_dir, &manifest, false).unwrap() {
+        PublishStatus::Unchanged(entry) => assert_eq!(entry.artifact, legacy_manifest),
+        other => panic!("expected Unchanged, got {other:?}"),
+    }
+    assert!(reg_dir.join(&legacy_manifest).is_file());
+}
+
+#[test]
+fn legacy_archive_reindexes_unchanged_with_legacy_artifact_path() {
+    use vaelget_registry::feed::decode_ndjson_versions;
+    use vaelget_registry::{PublishStatus, publish_vpkg_idempotent};
+
+    let tmp = tempdir().unwrap();
+    let reg_dir = tmp.path().join("registry");
+    init_registry(&reg_dir, "test", None).unwrap();
+    let pkg_id = "legacy-archive";
+    let version = "1.0.0";
+    let src = tmp.path().join("legacy-archive-src");
+    fs::create_dir_all(src.join("bin")).unwrap();
+    fs::write(src.join("bin/legacy-archive"), b"#!/bin/sh\necho archive\n").unwrap();
+    fs::write(
+        src.join("vpkg.toml"),
+        format!(
+            "schema_version = 1\n[package]\nid = \"{pkg_id}\"\nname = \"Legacy Archive\"\nversion = \"{version}\"\nkind = \"package\"\n\n[[install.bins]]\nsrc = \"bin/legacy-archive\"\n"
+        ),
+    )
+    .unwrap();
+    let vpkg = tmp.path().join(format!("{pkg_id}-{version}.vpkg"));
+    pack(&src, &vpkg).unwrap();
+    assert!(
+        publish_vpkg_idempotent(&reg_dir, &vpkg, false)
+            .unwrap()
+            .was_published()
+    );
+
+    let pkg = id(pkg_id);
+    let legacy_dir = reg_dir.join(format!("packages/{pkg_id}/{version}"));
+    fs::create_dir_all(&legacy_dir).unwrap();
+    let new_manifest = package_manifest_rel_path(&pkg, version).unwrap();
+    let new_vpkg = package_vpkg_rel_path(&pkg, version).unwrap();
+    let legacy_manifest = format!("packages/{pkg_id}/{version}/manifest.json");
+    let legacy_vpkg = format!("packages/{pkg_id}/{version}/{pkg_id}-{version}.vpkg");
+    fs::rename(reg_dir.join(&new_manifest), reg_dir.join(&legacy_manifest)).unwrap();
+    fs::rename(reg_dir.join(&new_vpkg), reg_dir.join(&legacy_vpkg)).unwrap();
+    if let Some(parent) = reg_dir.join(&new_manifest).parent() {
+        let _ = fs::remove_dir(parent);
+    }
+
+    let shard_rel = vaelget_registry::index_shard_rel_path(&pkg);
+    let mut versions =
+        decode_ndjson_versions(&fs::read_to_string(reg_dir.join(&shard_rel)).unwrap()).unwrap();
+    versions[0].manifest = legacy_manifest;
+    versions[0].artifact = legacy_vpkg.clone();
+    versions[0].sig = None;
+    rewrite_v2_feed_shard_and_digests(&reg_dir, &pkg, &versions);
+
+    match publish_vpkg_idempotent(&reg_dir, &vpkg, false).unwrap() {
+        PublishStatus::Unchanged(entry) => assert_eq!(entry.artifact, legacy_vpkg),
+        other => panic!("expected Unchanged, got {other:?}"),
+    }
+    assert!(reg_dir.join(&legacy_vpkg).is_file());
 }
 
 #[cfg(not(feature = "network"))]

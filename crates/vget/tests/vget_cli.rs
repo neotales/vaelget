@@ -564,7 +564,7 @@ fn rewritten_old_registry_manifest_cannot_hide_new_demands() {
     f.publish("tool", "1.0.0", &[], "");
     f.ok(&["-y", "install", "tool"]);
     f.publish("tool", "1.1.0", &[], "reboot_required = true");
-    let manifest_path = f.registry.join("packages/tool/1.0.0/manifest.json");
+    let manifest_path = f.registry.join("packages/t/tool/vpkg.1.0.0.json");
     let text = fs::read_to_string(&manifest_path).unwrap();
     let mut doc: serde_json::Value = serde_json::from_str(&text).unwrap();
     doc["install"]["reboot_required"] = serde_json::json!(true);
@@ -908,7 +908,7 @@ fn registry_manifest_mismatch_is_rejected_before_installation() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let manifest_json = registry.join("packages/scope-fixture/1.0.0/manifest.json");
+    let manifest_json = registry.join("packages/s/scope-fixture/vpkg.1.0.0.json");
     let text = fs::read_to_string(&manifest_json).unwrap();
     assert!(text.contains("Scope fixture"));
     fs::write(
@@ -3318,12 +3318,12 @@ fn registry_index_crawls_examples_with_cron_idempotency_and_signed_feed_verifica
     assert!(feed_dir.join("index/va/el/vael-cli.ndjson").is_file());
     assert!(
         feed_dir
-            .join("packages/vael-cli/1.0.0/manifest.json")
+            .join("packages/v/vael-cli/vpkg.1.0.0.json")
             .is_file()
     );
     assert!(
         feed_dir
-            .join("packages/vael-cli-linux-x86_64/1.0.0/vael-cli-linux-x86_64-1.0.0.vpkg.sig")
+            .join("packages/v/vael-cli-linux-x86_64/vael-cli-linux-x86_64-1.0.0.vpkg.sig")
             .is_file()
     );
 
@@ -3474,7 +3474,7 @@ export default defineConfig({
     )
     .unwrap();
 
-    // Package B: `vpkg.yaml` consolidated into canonical `vpkg.json` inside `.vpkg` + `manifest.json`.
+    // Package B: `vpkg.yaml` consolidated into canonical `vpkg.json` inside `.vpkg` + `vpkg.<ver>.json`.
     let pkg_b = curated.join("beta");
     fs::create_dir_all(pkg_b.join("bin")).unwrap();
     fs::write(pkg_b.join("bin/beta"), b"#!/bin/sh\necho beta\n").unwrap();
@@ -3509,21 +3509,15 @@ export default defineConfig({
         String::from_utf8_lossy(&out.stderr)
     );
 
-    assert!(
-        feed.join("packages/alpha-vts/2.0.0/manifest.json")
-            .is_file()
-    );
-    assert!(!feed.join("packages/stale-toml").exists());
-    assert!(
-        feed.join("packages/beta-yaml/1.3.0/manifest.json")
-            .is_file()
-    );
-    assert!(feed.join("packages/ext-yaml/3.1.0/manifest.json").is_file());
+    assert!(feed.join("packages/a/alpha-vts/vpkg.2.0.0.json").is_file());
+    assert!(!feed.join("packages/s/stale-toml").exists());
+    assert!(feed.join("packages/b/beta-yaml/vpkg.1.3.0.json").is_file());
+    assert!(feed.join("packages/e/ext-yaml/vpkg.3.1.0.json").is_file());
 
     // Confirm packed `.vpkg` embeds canonical `vpkg.json`.
     let inspect_out = Command::new(vget_bin())
         .args(["inspect", "--json"])
-        .arg(feed.join("packages/beta-yaml/1.3.0/beta-yaml-1.3.0.vpkg"))
+        .arg(feed.join("packages/b/beta-yaml/beta-yaml-1.3.0.vpkg"))
         .output()
         .unwrap();
     assert!(inspect_out.status.success());
