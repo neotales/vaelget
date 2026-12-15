@@ -4724,6 +4724,375 @@ fn install_and_uninstall_duplicate_targets_succeed_once() {
 }
 
 #[test]
+fn external_releases_vts_validates_indexes_resolves_and_pins_latest() {
+    let tmp = tempdir().unwrap();
+    let curated = tmp.path().join("curated");
+    let pkg_dir = curated.join("mux-tool");
+    let feed = tmp.path().join("feed");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    fs::write(
+        pkg_dir.join("vpkg.vts"),
+        r#"
+import { defineExternalReleases, sourceMatrix } from "vaelget:config";
+
+export default defineExternalReleases({
+  package: {
+    id: "mux-tool",
+    name: "Mux Tool",
+    description: "Multi-version external tool",
+    license: "MIT",
+    tags: ["cli"],
+  },
+  latest: "1.0.0",
+  releases: {
+    "1.0.0": { sha: "a".repeat(64) },
+    "2.0.0": { sha: "b".repeat(64) },
+  },
+  sources: (rel, version) => sourceMatrix(
+    {
+      "linux-x86_64": {
+        url: `https://example.com/v${version}/mux-tool-linux.tar.gz`,
+        sha256: rel.sha,
+      },
+      "windows-x86_64": {
+        asset: `mux-tool-${version}-windows.zip`,
+        sha256: rel.sha,
+      },
+    },
+    {
+      github: { repo: "acme/mux-tool", tag: `v${version}` },
+      format: (target) => (target.os === "windows" ? "zip" : "tar.gz"),
+      stripComponents: 1,
+      verifyBin: "mux-tool",
+      omitAbi: ["musl"],
+    },
+  ),
+  install: { bin: "mux-tool" },
+});
+"#,
+    )
+    .unwrap();
+
+    // 1. `vget validate` accepts the external-release bundle and prints a clean summary.
+    let validate = Command::new(vget_bin())
+        .arg("validate")
+        .arg(&pkg_dir)
+        .output()
+        .unwrap();
+    assert!(
+        validate.status.success(),
+        "validate failed: {}",
+        String::from_utf8_lossy(&validate.stderr)
+    );
+    let validate_stdout = String::from_utf8_lossy(&validate.stdout);
+    assert!(
+        validate_stdout.contains("valid external releases: mux-tool (2 version(s), latest=1.0.0)"),
+        "unexpected validate output: {validate_stdout}"
+    );
+    let validate_json = Command::new(vget_bin())
+        .arg("validate")
+        .arg(&pkg_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(validate_json.status.success());
+    let vjson: serde_json::Value = serde_json::from_slice(&validate_json.stdout).unwrap();
+    assert_eq!(vjson["kind"], "external_releases");
+    assert_eq!(vjson["package_id"], "mux-tool");
+    assert_eq!(vjson["latest"], "1.0.0");
+    assert_eq!(vjson["packages"].as_array().unwrap().len(), 2);
+
+    // 2. `vget registry index` publishes both versions and pins latest = 1.0.0.
+    let index = Command::new(vget_bin())
+        .args(["registry", "index"])
+        .arg(&curated)
+        .arg("--out")
+        .arg(&feed)
+        .args(["--name", "external-feed", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        index.status.success(),
+        "registry index failed: {}",
+        String::from_utf8_lossy(&index.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&index.stdout).unwrap();
+    assert_eq!(report["indexed"].as_array().unwrap().len(), 2);
+    assert!(feed.join("index/mu/x-/mux-tool.ndjson").is_file());
+
+    // 3. Feed verification passes.
+    let verify = Command::new(vget_bin())
+        .args(["registry", "verify"])
+        .arg(&feed)
+        .output()
+        .unwrap();
+    assert!(
+        verify.status.success(),
+        "registry verify failed: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+
+    // 4. `registry show` lists both versions; `search` reflects pinned latest.
+    let show = Command::new(vget_bin())
+        .arg("--registry")
+        .arg(&feed)
+        .args(["registry", "show", "mux-tool", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        show.status.success(),
+        "registry show failed: {}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let show_json: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    let versions: Vec<&str> = show_json["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["version"].as_str().unwrap())
+        .collect();
+    assert_eq!(versions, vec!["1.0.0", "2.0.0"]);
+    let search = Command::new(vget_bin())
+        .arg("--registry")
+        .arg(&feed)
+        .args(["registry", "search", "mux-tool", "--json"])
+        .output()
+        .unwrap();
+    assert!(search.status.success());
+    let hits: serde_json::Value = serde_json::from_slice(&search.stdout).unwrap();
+    assert_eq!(hits.as_array().unwrap().len(), 1);
+    assert_eq!(hits[0]["latest_version"], "1.0.0");
+
+    // 5. `registry resolve` uses explicit latest by default, and exact reqs still work.
+    let resolve_default = Command::new(vget_bin())
+        .arg("--registry")
+        .arg(&feed)
+        .args([
+            "--os", "linux", "--arch", "x86_64", "registry", "resolve", "mux-tool", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        resolve_default.status.success(),
+        "resolve default failed: {}",
+        String::from_utf8_lossy(&resolve_default.stderr)
+    );
+    let resolved_default: serde_json::Value =
+        serde_json::from_slice(&resolve_default.stdout).unwrap();
+    assert_eq!(resolved_default["version"], "1.0.0");
+    let resolve_exact = Command::new(vget_bin())
+        .arg("--registry")
+        .arg(&feed)
+        .args([
+            "--os",
+            "linux",
+            "--arch",
+            "x86_64",
+            "registry",
+            "resolve",
+            "mux-tool",
+            "--version",
+            "=2.0.0",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        resolve_exact.status.success(),
+        "resolve exact failed: {}",
+        String::from_utf8_lossy(&resolve_exact.stderr)
+    );
+    let resolved_exact: serde_json::Value = serde_json::from_slice(&resolve_exact.stdout).unwrap();
+    assert_eq!(resolved_exact["version"], "2.0.0");
+
+    // 6. `registry set-latest` switches latest to 2.0.0; re-running is idempotent.
+    let set_latest = Command::new(vget_bin())
+        .args(["registry", "set-latest"])
+        .arg(&feed)
+        .args(["mux-tool", "2.0.0", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        set_latest.status.success(),
+        "set-latest failed: {}",
+        String::from_utf8_lossy(&set_latest.stderr)
+    );
+    let set_json: serde_json::Value = serde_json::from_slice(&set_latest.stdout).unwrap();
+    assert_eq!(set_json["changed"], true);
+    let set_again = Command::new(vget_bin())
+        .args(["registry", "set-latest"])
+        .arg(&feed)
+        .args(["mux-tool", "2.0.0", "--json"])
+        .output()
+        .unwrap();
+    assert!(set_again.status.success());
+    let set_again_json: serde_json::Value = serde_json::from_slice(&set_again.stdout).unwrap();
+    assert_eq!(set_again_json["changed"], false);
+
+    let resolve_after = Command::new(vget_bin())
+        .arg("--registry")
+        .arg(&feed)
+        .args([
+            "--os", "linux", "--arch", "x86_64", "registry", "resolve", "mux-tool", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(resolve_after.status.success());
+    let resolved_after: serde_json::Value = serde_json::from_slice(&resolve_after.stdout).unwrap();
+    assert_eq!(resolved_after["version"], "2.0.0");
+
+    // Feed remains verifiable after pinning.
+    let verify_after = Command::new(vget_bin())
+        .args(["registry", "verify"])
+        .arg(&feed)
+        .output()
+        .unwrap();
+    assert!(
+        verify_after.status.success(),
+        "verify after set-latest failed: {}",
+        String::from_utf8_lossy(&verify_after.stderr)
+    );
+}
+
+#[test]
+fn registry_index_reports_latest_only_update_without_republishing() {
+    let tmp = tempdir().unwrap();
+    let curated = tmp.path().join("curated");
+    let pkg_dir = curated.join("mux-tool");
+    let feed = tmp.path().join("feed");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    let write_config = |latest: &str| {
+        let src = r#"
+import { defineExternalReleases, sourceMatrix } from "vaelget:config";
+
+export default defineExternalReleases({
+  package: { id: "mux-tool", name: "Mux Tool", license: "MIT" },
+  latest: "__LATEST__",
+  releases: {
+    "1.0.0": { sha: "a".repeat(64) },
+    "2.0.0": { sha: "b".repeat(64) },
+  },
+  sources: (rel, version) => sourceMatrix(
+    {
+      "linux-x86_64": {
+        url: `https://example.com/v${version}/mux-tool-linux.tar.gz`,
+        sha256: rel.sha,
+      },
+    },
+    { format: "tar.gz", verifyBin: "mux-tool" },
+  ),
+  install: { bin: "mux-tool" },
+});
+"#
+        .replace("__LATEST__", latest);
+        fs::write(pkg_dir.join("vpkg.vts"), src).unwrap();
+    };
+    let run_index = || {
+        Command::new(vget_bin())
+            .args(["registry", "index"])
+            .arg(&curated)
+            .arg("--out")
+            .arg(&feed)
+            .args(["--name", "latest-feed", "--json"])
+            .output()
+            .unwrap()
+    };
+
+    write_config("1.0.0");
+    let first = run_index();
+    assert!(
+        first.status.success(),
+        "first index failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_json: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(first_json["indexed"].as_array().unwrap().len(), 2);
+    assert_eq!(first_json["latest_updated"].as_array().unwrap().len(), 1);
+    assert_eq!(first_json["latest_updated"][0]["id"], "mux-tool");
+    assert_eq!(first_json["latest_updated"][0]["latest"], "1.0.0");
+    let first_snapshot = first_json["snapshot_version"].as_u64().unwrap();
+
+    // Change only the bundle `latest`; packages stay idempotently unchanged.
+    write_config("2.0.0");
+    let second = run_index();
+    assert!(
+        second.status.success(),
+        "second index failed: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let second_json: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(second_json["indexed"].as_array().unwrap().len(), 0);
+    assert_eq!(second_json["unchanged"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        second_json["latest_updated"],
+        serde_json::json!([{ "id": "mux-tool", "latest": "2.0.0" }])
+    );
+    let second_snapshot = second_json["snapshot_version"].as_u64().unwrap();
+    assert!(
+        second_snapshot > first_snapshot,
+        "snapshot_version did not bump: {first_snapshot} -> {second_snapshot}"
+    );
+}
+
+#[test]
+fn validate_rejects_multi_id_bundle_with_latest() {
+    let tmp = tempdir().unwrap();
+    let pkg_dir = tmp.path().join("multi");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    fs::write(
+        pkg_dir.join("vpkg.vts"),
+        r#"
+import { defineBundle } from "vaelget:config";
+
+export default defineBundle({
+  packages: [
+    { manifest: { package: { id: "one", version: "1.0.0", kind: "external" }, sources: [{ os: "linux", arch: "x86_64", url: "https://example.com/1", sha256: "a".repeat(64), format: "tar.gz" }] } },
+    { manifest: { package: { id: "two", version: "1.0.0", kind: "external" }, sources: [{ os: "linux", arch: "x86_64", url: "https://example.com/2", sha256: "b".repeat(64), format: "tar.gz" }] } },
+  ],
+  latest: "1.0.0",
+});
+"#,
+    )
+    .unwrap();
+    for args in [vec!["validate"], vec!["validate", "--json"]] {
+        let validate = Command::new(vget_bin())
+            .args(&args)
+            .arg(&pkg_dir)
+            .output()
+            .unwrap();
+        assert!(
+            !validate.status.success(),
+            "{args:?} unexpectedly succeeded: {}",
+            String::from_utf8_lossy(&validate.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&validate.stderr);
+        assert!(
+            stderr.contains("single package id"),
+            "{args:?} unexpected stderr: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn registry_install_without_version_honors_explicit_latest_pin() {
+    let f = DependencyFixture::new();
+    f.publish("pin-install", "1.0.0", &[], "");
+    f.publish("pin-install", "2.0.0", &[], "");
+    assert!(
+        Command::new(vget_bin())
+            .args(["registry", "set-latest"])
+            .arg(&f.registry)
+            .args(["pin-install", "1.0.0"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    f.ok(&["-y", "install", "pin-install"]);
+    let installed = fs::read_to_string(f.root.join("user/bin/pin-install")).unwrap();
+    assert_eq!(installed, "pin-install-1.0.0");
+}
+
+#[test]
 fn uninstall_prevalidates_targets_before_removing_anything() {
     let f = DependencyFixture::new();
     f.publish("alpha", "1.0.0", &[], "");

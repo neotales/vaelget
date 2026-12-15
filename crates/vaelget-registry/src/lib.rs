@@ -17,9 +17,9 @@ pub mod feed;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-#[cfg(feature = "network")]
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "network")]
 use std::time::Duration;
 
@@ -231,6 +231,8 @@ struct GraphSolver<'a> {
     installed: &'a BTreeMap<PackageId, String>,
     index_cache: BTreeMap<PackageId, Option<PackageIndex>>,
     root: Option<PackageId>,
+    root_version_unspecified: bool,
+    root_catalog_latest: Option<String>,
     local_root: Option<PackageId>,
     steps: usize,
 }
@@ -299,6 +301,36 @@ impl GraphSolver<'_> {
             .filter(|(v, _)| req.matches(v))
             .collect();
         candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        if self.root_version_unspecified
+            && self.root.as_ref() == Some(&item.id)
+            && let Some(latest) = self.root_catalog_latest.as_deref()
+        {
+            let Some(latest_entry) = index.versions.iter().find(|v| v.version == latest) else {
+                return Err(CoreError::Registry(format!(
+                    "catalog latest version {latest} for {} is missing from package index",
+                    item.id
+                )));
+            };
+            if latest_entry.yanked {
+                return Err(CoreError::Registry(format!(
+                    "catalog latest version {latest} for {} is yanked",
+                    item.id
+                )));
+            }
+            if let Err(error) = Version::parse(&latest_entry.version) {
+                return Err(CoreError::Registry(format!(
+                    "catalog latest version {latest} for {} is not valid SemVer: {error}",
+                    item.id
+                )));
+            }
+            if let Some(pos) = candidates
+                .iter()
+                .position(|(_, entry)| entry.version == latest)
+            {
+                let candidate = candidates.remove(pos);
+                candidates.insert(0, candidate);
+            }
+        }
         if self.root.as_ref() != Some(&item.id)
             && let Some(installed) = self.installed.get(&item.id)
             && let Some(pos) = candidates
@@ -569,6 +601,667 @@ pub fn publish_manifest_value_idempotent(
 ) -> Outcome<PublishStatus> {
     let prepared = prepare_manifest_publish(manifest)?;
     upsert_registry(root, prepared, force, true)
+}
+
+/// Explicitly sets or pins the catalog `latest` version for `id` in a v2 flat feed.
+///
+/// Verifies that `root` is a v2 flat-feed registry (`feed.json` + `catalog.ndjson.zst` +
+/// `index/<shard>/<id>.ndjson`), that `version` exists in the package's shard index, and that
+/// `version` is not yanked. If the catalog `latest` (and a legacy `registry.toml` summary when
+/// present) already equals `version`, returns `Ok(false)` without bumping `snapshot_version`.
+/// Otherwise rewrites `catalog.ndjson.zst`, updates `feed.json` (`catalog_sha256`,
+/// `snapshot_version += 1`, `generated_at`), updates any matching legacy `registry.toml`
+/// summary's `latest_version`, and returns `Ok(true)`.
+///
+/// Plain `publish_*` operations continue to advance `latest` to the highest non-yanked SemVer
+/// version by default; call `set_package_latest` after publishing (and before feed signing) to
+/// pin an explicit `latest` version.
+pub fn set_package_latest(root: &Path, id: &PackageId, version: &str) -> Outcome<bool> {
+    let root_fs = RegistryFs::open(root)?;
+    let feed_rel = Path::new("feed.json");
+    let Some(feed_bytes) = root_fs.read_optional(feed_rel, "feed.json")? else {
+        return Err(CoreError::Registry(format!(
+            "not a v2 flat feed (missing feed.json): {}",
+            root.display()
+        )));
+    };
+    let mut feed: FeedDescriptor = serde_json::from_slice(&feed_bytes)
+        .map_err(|e| CoreError::Registry(format!("failed to parse feed.json: {e}")))?;
+    if feed.schema_version != 2 {
+        return Err(CoreError::Registry(
+            "unsupported feed schema_version".to_owned(),
+        ));
+    }
+    let flat_catalog = {
+        let flat = feed
+            .flat
+            .as_ref()
+            .ok_or_else(|| CoreError::Registry("feed.json missing [flat] section".to_owned()))?;
+        validate_relative_path(&flat.catalog)?;
+        flat.catalog.clone()
+    };
+
+    let shard_rel = index_shard_rel_path(id);
+    let Some(shard_bytes) = root_fs.read_optional(Path::new(&shard_rel), "package shard")? else {
+        return Err(CoreError::Registry(format!(
+            "missing package shard {shard_rel} for {}",
+            id.as_str()
+        )));
+    };
+    let shard_raw = std::str::from_utf8(&shard_bytes).map_err(|_| {
+        CoreError::Registry(format!("package shard {shard_rel} is not valid UTF-8"))
+    })?;
+    let versions = decode_ndjson_versions(shard_raw)?;
+    let Some(version_entry) = versions.iter().find(|entry| entry.version == version) else {
+        return Err(CoreError::Registry(format!(
+            "version {version} of {} is not present in {shard_rel}",
+            id.as_str()
+        )));
+    };
+    if version_entry.yanked {
+        return Err(CoreError::Registry(format!(
+            "version {version} of {} is yanked and cannot be selected as latest",
+            id.as_str()
+        )));
+    }
+
+    let catalog_rel = Path::new(&flat_catalog);
+    let Some(catalog_bytes) = root_fs.read_optional(catalog_rel, "catalog")? else {
+        return Err(CoreError::Registry(format!(
+            "missing catalog {flat_catalog}"
+        )));
+    };
+    let flat_sha = feed
+        .flat
+        .as_ref()
+        .map(|flat| flat.catalog_sha256.clone())
+        .unwrap_or_default();
+    let actual_catalog_sha = sha256_hex(&catalog_bytes);
+    if actual_catalog_sha != flat_sha {
+        return Err(CoreError::Registry(format!(
+            "catalog sha256 mismatch: expected {flat_sha}, got {actual_catalog_sha}"
+        )));
+    }
+    let mut catalog_entries = decode_catalog_zst(&catalog_bytes)?;
+    let catalog_entry = catalog_entries
+        .iter_mut()
+        .find(|entry| entry.id == *id)
+        .ok_or_else(|| {
+            CoreError::Registry(format!(
+                "missing catalog entry for {} in {flat_catalog}",
+                id.as_str()
+            ))
+        })?;
+
+    let legacy_rel = Path::new("registry.toml");
+    let legacy_original = root_fs.read_optional(legacy_rel, "registry.toml")?;
+    let mut new_legacy_bytes = None;
+    if let Some(legacy_bytes) = legacy_original.as_ref() {
+        let legacy_raw = std::str::from_utf8(legacy_bytes)
+            .map_err(|_| CoreError::Registry("registry.toml is not valid UTF-8".to_owned()))?;
+        let mut legacy: RegistryMetadata = toml::from_str(legacy_raw)
+            .map_err(|e| CoreError::Registry(format!("failed to parse registry.toml: {e}")))?;
+        if let Some(summary) = legacy.packages.iter_mut().find(|summary| summary.id == *id)
+            && summary.latest_version != version
+        {
+            summary.latest_version = version.to_owned();
+            let legacy_toml = toml::to_string_pretty(&legacy)
+                .map_err(|e| CoreError::Registry(format!("failed to serialize TOML: {e}")))?;
+            new_legacy_bytes = Some(legacy_toml.into_bytes());
+        }
+    }
+    let legacy_needs_update = new_legacy_bytes.is_some();
+
+    if catalog_entry.latest == version && !legacy_needs_update {
+        return Ok(false);
+    }
+
+    catalog_entry.latest = version.to_owned();
+    let new_catalog_bytes = encode_catalog_zst(&catalog_entries)?;
+    let new_catalog_sha = sha256_hex(&new_catalog_bytes);
+
+    if let Some(flat) = feed.flat.as_mut() {
+        flat.catalog_sha256 = new_catalog_sha;
+    }
+    feed.snapshot_version = feed.snapshot_version.saturating_add(1);
+    feed.generated_at = now_rfc3339_utc();
+    let feed_json = serde_json::to_vec_pretty(&feed)
+        .map_err(|e| CoreError::Registry(format!("failed to serialize feed.json: {e}")))?;
+
+    root_fs.write_atomic(catalog_rel, "catalog", &new_catalog_bytes)?;
+    if let Err(error) = root_fs.write_atomic(feed_rel, "feed.json", &feed_json) {
+        let rollback = root_fs.write_atomic(catalog_rel, "catalog", &catalog_bytes);
+        return Err(with_rollback_failures(error, [("catalog", rollback)]));
+    }
+    if let Some(legacy_bytes) = new_legacy_bytes
+        && let Err(error) = root_fs.write_atomic(legacy_rel, "registry.toml", &legacy_bytes)
+    {
+        let feed_rollback = root_fs.write_atomic(feed_rel, "feed.json", &feed_bytes);
+        let catalog_rollback = root_fs.write_atomic(catalog_rel, "catalog", &catalog_bytes);
+        return Err(with_rollback_failures(
+            error,
+            [("feed.json", feed_rollback), ("catalog", catalog_rollback)],
+        ));
+    }
+    Ok(true)
+}
+
+static NEXT_TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn relative_path_components(rel: &Path, label: &str) -> Outcome<Vec<std::ffi::OsString>> {
+    let components: Vec<_> = rel.components().collect();
+    if components.is_empty() {
+        return Err(CoreError::Registry(format!(
+            "{label} path must not be empty"
+        )));
+    }
+    let mut parts = Vec::with_capacity(components.len());
+    for component in components {
+        let std::path::Component::Normal(part) = component else {
+            return Err(CoreError::Registry(format!(
+                "{label} path must be a normalized relative path"
+            )));
+        };
+        parts.push(part.to_os_string());
+    }
+    Ok(parts)
+}
+
+fn with_rollback_failures<const N: usize>(
+    primary: CoreError,
+    rollbacks: [(&str, Outcome<()>); N],
+) -> CoreError {
+    let failures: Vec<String> = rollbacks
+        .into_iter()
+        .filter_map(|(label, result)| result.err().map(|error| format!("{label}: {error}")))
+        .collect();
+    if failures.is_empty() {
+        primary
+    } else {
+        CoreError::Registry(format!(
+            "{primary}; rollback failed for {}",
+            failures.join("; ")
+        ))
+    }
+}
+
+struct RegistryFs {
+    #[cfg(unix)]
+    root: std::os::fd::OwnedFd,
+    #[cfg(not(unix))]
+    root: PathBuf,
+}
+
+#[cfg(unix)]
+fn normalize_unix_system_root(path: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    for (alias, actual) in [
+        ("/var", "/private/var"),
+        ("/tmp", "/private/tmp"),
+        ("/etc", "/private/etc"),
+    ] {
+        if let Ok(rest) = path.strip_prefix(alias) {
+            return Path::new(actual).join(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(unix)]
+fn root_open_error(error: rustix::io::Errno, symlink_message: &str) -> CoreError {
+    match error {
+        rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => {
+            CoreError::Registry(symlink_message.to_owned())
+        }
+        _ => CoreError::Registry(format!(
+            "cannot inspect registry root: {}",
+            std::io::Error::from(error).kind()
+        )),
+    }
+}
+
+#[cfg(unix)]
+impl RegistryFs {
+    fn open(root: &Path) -> Outcome<Self> {
+        use rustix::fs::{CWD, Mode, OFlags, openat};
+
+        let path = normalize_unix_system_root(root);
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut dir = openat(
+            CWD,
+            if path.is_absolute() { "/" } else { "." },
+            flags,
+            Mode::empty(),
+        )
+        .map_err(|error| root_open_error(error, "refusing symlink in registry root path"))?;
+        for component in path.components() {
+            let name = match component {
+                std::path::Component::RootDir | std::path::Component::CurDir => continue,
+                std::path::Component::Normal(name) => name,
+                _ => {
+                    return Err(CoreError::Registry(
+                        "registry root contains an unsafe path component".to_owned(),
+                    ));
+                }
+            };
+            dir = openat(&dir, name, flags, Mode::empty()).map_err(|error| {
+                root_open_error(
+                    error,
+                    "refusing symlink or non-directory in registry root path",
+                )
+            })?;
+        }
+        Ok(Self { root: dir })
+    }
+
+    fn open_relative_dir(
+        root: &std::os::fd::OwnedFd,
+        parts: &[std::ffi::OsString],
+        label: &str,
+    ) -> Outcome<Option<std::os::fd::OwnedFd>> {
+        use rustix::fs::{Mode, OFlags, openat};
+
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut current = root.try_clone().map_err(|error| {
+            CoreError::Registry(format!("cannot pin registry root: {}", error.kind()))
+        })?;
+        for part in parts {
+            match openat(&current, part.as_os_str(), flags, Mode::empty()) {
+                Ok(next) => current = next,
+                Err(rustix::io::Errno::NOENT) => return Ok(None),
+                Err(rustix::io::Errno::LOOP) => {
+                    return Err(CoreError::Registry(format!(
+                        "refusing to follow symlink at {label}"
+                    )));
+                }
+                Err(rustix::io::Errno::NOTDIR) => {
+                    return Err(CoreError::Registry(format!(
+                        "{label} parent is not a directory"
+                    )));
+                }
+                Err(error) => {
+                    return Err(CoreError::Registry(format!(
+                        "cannot inspect {label}: {}",
+                        std::io::Error::from(error).kind()
+                    )));
+                }
+            }
+        }
+        Ok(Some(current))
+    }
+
+    fn read_optional(&self, rel: &Path, label: &str) -> Outcome<Option<Vec<u8>>> {
+        use rustix::fs::{Mode, OFlags, openat};
+
+        let parts = relative_path_components(rel, label)?;
+        let (dirs, leaf) = parts.split_at(parts.len() - 1);
+        let Some(parent) = Self::open_relative_dir(&self.root, dirs, label)? else {
+            return Ok(None);
+        };
+        let fd = match openat(
+            &parent,
+            leaf[0].as_os_str(),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                return Err(CoreError::Registry(format!(
+                    "refusing to follow symlink at {label}"
+                )));
+            }
+            Err(error) => {
+                return Err(CoreError::Registry(format!(
+                    "cannot inspect {label}: {}",
+                    std::io::Error::from(error).kind()
+                )));
+            }
+        };
+        let mut file = std::fs::File::from(fd);
+        let meta = file.metadata().map_err(|error| {
+            CoreError::Registry(format!("cannot inspect {label}: {}", error.kind()))
+        })?;
+        if !meta.is_file() {
+            return Err(CoreError::Registry(format!(
+                "{label} is not a regular file"
+            )));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(|error| {
+            CoreError::Registry(format!("failed to read {label}: {}", error.kind()))
+        })?;
+        Ok(Some(bytes))
+    }
+
+    fn write_atomic(&self, rel: &Path, label: &str, bytes: &[u8]) -> Outcome<()> {
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, renameat, statat, unlinkat};
+
+        let parts = relative_path_components(rel, label)?;
+        let (dirs, leaf_parts) = parts.split_at(parts.len() - 1);
+        let leaf = &leaf_parts[0];
+        let Some(parent) = Self::open_relative_dir(&self.root, dirs, label)? else {
+            return Err(CoreError::Registry(format!(
+                "missing parent directory for {label}"
+            )));
+        };
+        match statat(&parent, leaf.as_os_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => match FileType::from_raw_mode(stat.st_mode) {
+                FileType::RegularFile => {}
+                FileType::Symlink => {
+                    return Err(CoreError::Registry(format!(
+                        "refusing to follow symlink at {label}"
+                    )));
+                }
+                _ => {
+                    return Err(CoreError::Registry(format!(
+                        "{label} is not a regular file"
+                    )));
+                }
+            },
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => {
+                return Err(CoreError::Registry(format!(
+                    "cannot inspect {label}: {}",
+                    std::io::Error::from(error).kind()
+                )));
+            }
+        }
+
+        let file_name = leaf.to_string_lossy();
+        let mut temp_name = None;
+        let mut temp_fd = None;
+        for _ in 0..128 {
+            let counter = NEXT_TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = format!(".{file_name}.tmp-{}-{counter}", std::process::id());
+            match openat(
+                &parent,
+                candidate.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o644),
+            ) {
+                Ok(fd) => {
+                    temp_name = Some(candidate);
+                    temp_fd = Some(fd);
+                    break;
+                }
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(error) => {
+                    return Err(CoreError::Registry(format!(
+                        "failed to create temp file for {label}: {}",
+                        std::io::Error::from(error).kind()
+                    )));
+                }
+            }
+        }
+        let Some(temp_name) = temp_name else {
+            return Err(CoreError::Registry(format!(
+                "failed to allocate unique temp file for {label}"
+            )));
+        };
+        let mut temp_file =
+            std::fs::File::from(temp_fd.expect("temp path and file are created together"));
+        let write_result = (|| -> std::io::Result<()> {
+            temp_file.write_all(bytes)?;
+            temp_file.sync_all()?;
+            Ok(())
+        })();
+        drop(temp_file);
+        if let Err(error) = write_result {
+            let _ = unlinkat(&parent, temp_name.as_str(), AtFlags::empty());
+            return Err(CoreError::Registry(format!(
+                "failed to write temp file for {label}: {error}"
+            )));
+        }
+        if let Err(error) = renameat(&parent, temp_name.as_str(), &parent, leaf.as_os_str()) {
+            let _ = unlinkat(&parent, temp_name.as_str(), AtFlags::empty());
+            return Err(CoreError::Registry(format!(
+                "failed to replace {label}: {}",
+                std::io::Error::from(error).kind()
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(unix))]
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400 != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+#[cfg(not(unix))]
+impl RegistryFs {
+    fn open(root: &Path) -> Outcome<Self> {
+        for ancestor in root.ancestors() {
+            match fs::symlink_metadata(ancestor) {
+                Ok(meta) => {
+                    if is_symlink_or_reparse(&meta) {
+                        return Err(CoreError::Registry(
+                            "refusing to use symlinked registry root".to_owned(),
+                        ));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(CoreError::Registry(format!(
+                        "cannot inspect registry root: {}",
+                        error.kind()
+                    )));
+                }
+            }
+        }
+        let root_meta = fs::symlink_metadata(root).map_err(|error| {
+            CoreError::Registry(format!("cannot inspect registry root: {}", error.kind()))
+        })?;
+        if is_symlink_or_reparse(&root_meta) {
+            return Err(CoreError::Registry(
+                "refusing to use symlinked registry root".to_owned(),
+            ));
+        }
+        if !root_meta.is_dir() {
+            return Err(CoreError::Registry(
+                "registry root is not a directory".to_owned(),
+            ));
+        }
+        Ok(Self {
+            root: root.to_path_buf(),
+        })
+    }
+
+    fn read_optional(&self, rel: &Path, label: &str) -> Outcome<Option<Vec<u8>>> {
+        let parts = relative_path_components(rel, label)?;
+        let mut current = self.root.clone();
+        for (index, part) in parts.iter().enumerate() {
+            current.push(part);
+            let is_final = index + 1 == parts.len();
+            match fs::symlink_metadata(&current) {
+                Ok(meta) => {
+                    if is_symlink_or_reparse(&meta) {
+                        return Err(CoreError::Registry(format!(
+                            "refusing to follow symlink at {label}"
+                        )));
+                    }
+                    if is_final {
+                        if !meta.is_file() {
+                            return Err(CoreError::Registry(format!(
+                                "{label} is not a regular file"
+                            )));
+                        }
+                    } else if !meta.is_dir() {
+                        return Err(CoreError::Registry(format!(
+                            "{label} parent is not a directory"
+                        )));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => {
+                    return Err(CoreError::Registry(format!(
+                        "cannot inspect {label}: {}",
+                        error.kind()
+                    )));
+                }
+            }
+        }
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x0020_0000);
+        }
+        let mut file = match options.open(&current) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(CoreError::Registry(format!(
+                    "failed to read {label}: {}",
+                    error.kind()
+                )));
+            }
+        };
+        let meta = file.metadata().map_err(|error| {
+            CoreError::Registry(format!("cannot inspect {label}: {}", error.kind()))
+        })?;
+        if is_symlink_or_reparse(&meta) {
+            return Err(CoreError::Registry(format!(
+                "refusing to follow symlink at {label}"
+            )));
+        }
+        if !meta.is_file() {
+            return Err(CoreError::Registry(format!(
+                "{label} is not a regular file"
+            )));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(|error| {
+            CoreError::Registry(format!("failed to read {label}: {}", error.kind()))
+        })?;
+        Ok(Some(bytes))
+    }
+
+    fn write_atomic(&self, rel: &Path, label: &str, bytes: &[u8]) -> Outcome<()> {
+        let parts = relative_path_components(rel, label)?;
+        let (dirs, leaf_parts) = parts.split_at(parts.len() - 1);
+        let leaf = &leaf_parts[0];
+        let mut parent = self.root.clone();
+        for part in dirs {
+            parent.push(part);
+            match fs::symlink_metadata(&parent) {
+                Ok(meta) => {
+                    if is_symlink_or_reparse(&meta) {
+                        return Err(CoreError::Registry(format!(
+                            "refusing to follow symlink at {label}"
+                        )));
+                    }
+                    if !meta.is_dir() {
+                        return Err(CoreError::Registry(format!(
+                            "{label} parent is not a directory"
+                        )));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(CoreError::Registry(format!(
+                        "missing parent directory for {label}"
+                    )));
+                }
+                Err(error) => {
+                    return Err(CoreError::Registry(format!(
+                        "cannot inspect {label}: {}",
+                        error.kind()
+                    )));
+                }
+            }
+        }
+        let final_path = parent.join(leaf);
+        match fs::symlink_metadata(&final_path) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(CoreError::Registry(format!(
+                        "refusing to follow symlink at {label}"
+                    )));
+                }
+                if !meta.is_file() {
+                    return Err(CoreError::Registry(format!(
+                        "{label} is not a regular file"
+                    )));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(CoreError::Registry(format!(
+                    "cannot inspect {label}: {}",
+                    error.kind()
+                )));
+            }
+        }
+        let file_name = leaf.to_string_lossy();
+        let mut temp_path = None;
+        let mut temp_file = None;
+        for _ in 0..128 {
+            let counter = NEXT_TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate =
+                parent.join(format!(".{file_name}.tmp-{}-{counter}", std::process::id()));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    temp_path = Some(candidate);
+                    temp_file = Some(file);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(CoreError::Registry(format!(
+                        "failed to create temp file for {label}: {}",
+                        error.kind()
+                    )));
+                }
+            }
+        }
+        let Some(temp_path) = temp_path else {
+            return Err(CoreError::Registry(format!(
+                "failed to allocate unique temp file for {label}"
+            )));
+        };
+        let mut temp_file = temp_file.expect("temp path and file are created together");
+        let write_result = (|| -> std::io::Result<()> {
+            temp_file.write_all(bytes)?;
+            temp_file.sync_all()?;
+            Ok(())
+        })();
+        drop(temp_file);
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&temp_path);
+            return Err(CoreError::Registry(format!(
+                "failed to write temp file for {label}: {error}"
+            )));
+        }
+        if let Ok(meta) = fs::symlink_metadata(&final_path)
+            && is_symlink_or_reparse(&meta)
+        {
+            let _ = fs::remove_file(&temp_path);
+            return Err(CoreError::Registry(format!(
+                "refusing to follow symlink at {label}"
+            )));
+        }
+        if let Err(error) = fs::rename(&temp_path, &final_path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(CoreError::Registry(format!(
+                "failed to replace {label}: {error}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 fn upsert_registry(
@@ -936,6 +1629,11 @@ impl RegistryClient {
         installed: &BTreeMap<PackageId, String>,
     ) -> Outcome<DependencyResolution> {
         let mut state = SolverState::default();
+        let root_version_unspecified = matches!(root, Some((_, None)));
+        let root_catalog_latest = match root {
+            Some((id, None)) => self.catalog_entry_latest_optional(id)?,
+            _ => None,
+        };
         if let Some((id, req)) = root {
             state.pending.push(PendingDependency {
                 id: id.clone(),
@@ -960,6 +1658,8 @@ impl RegistryClient {
             installed,
             index_cache: BTreeMap::new(),
             root: root.map(|(id, _)| id.clone()),
+            root_version_unspecified,
+            root_catalog_latest,
             local_root: local.map(|m| m.package.id.clone()),
             steps: 0,
         };
@@ -1148,9 +1848,28 @@ impl RegistryClient {
             let shard_text = std::str::from_utf8(&shard_bytes).map_err(|_| {
                 CoreError::Registry(format!("shard {shard_rel} is not valid UTF-8"))
             })?;
-            for ver in decode_ndjson_versions(shard_text)? {
+            let shard_versions = decode_ndjson_versions(shard_text)?;
+            for ver in &shard_versions {
                 validate_relative_path(&ver.artifact)?;
                 validate_relative_path(&ver.manifest)?;
+            }
+            let latest_entry = shard_versions
+                .iter()
+                .find(|ver| ver.version == entry.latest);
+            match latest_entry {
+                None => {
+                    return Err(CoreError::Registry(format!(
+                        "catalog latest version {} for {} is missing from shard {shard_rel}",
+                        entry.latest, entry.id
+                    )));
+                }
+                Some(ver) if ver.yanked => {
+                    return Err(CoreError::Registry(format!(
+                        "catalog latest version {} for {} is yanked in shard {shard_rel}",
+                        entry.latest, entry.id
+                    )));
+                }
+                Some(_) => {}
             }
         }
 
@@ -1375,6 +2094,41 @@ impl RegistryClient {
         self.resolve_inner(id, version_req, target, &mut visited, 0)
     }
 
+    fn catalog_entry_latest_optional(&self, id: &PackageId) -> Outcome<Option<String>> {
+        let Some(feed) = self.feed_descriptor_optional()? else {
+            return Ok(None);
+        };
+        let Some(flat) = feed.flat.as_ref() else {
+            return Ok(None);
+        };
+        validate_relative_path(&flat.catalog)?;
+        let Some(catalog_bytes) = self.fetch_bytes_optional(&flat.catalog)? else {
+            return Err(CoreError::Registry(format!(
+                "missing catalog {}",
+                flat.catalog
+            )));
+        };
+        let actual = sha256_hex(&catalog_bytes);
+        if actual != flat.catalog_sha256 {
+            return Err(CoreError::Registry(format!(
+                "catalog sha256 mismatch: expected {}, got {actual}",
+                flat.catalog_sha256
+            )));
+        }
+        let entries = decode_catalog_zst(&catalog_bytes)?;
+        let entry = entries
+            .into_iter()
+            .find(|entry| entry.id == *id)
+            .ok_or_else(|| {
+                CoreError::Registry(format!(
+                    "missing catalog entry for {} in {}",
+                    id.as_str(),
+                    flat.catalog
+                ))
+            })?;
+        Ok(Some(entry.latest))
+    }
+
     fn resolve_inner(
         &self,
         id: &PackageId,
@@ -1410,26 +2164,51 @@ impl RegistryClient {
             None => None,
         };
 
-        let selected = idx
-            .versions
-            .iter()
-            .rev()
-            .find(|v| {
-                if v.yanked {
-                    return false;
-                }
-                let Ok(ver) = Version::parse(&v.version) else {
-                    return false;
+        let catalog_latest = if req.is_none() {
+            self.catalog_entry_latest_optional(id)?
+        } else {
+            None
+        };
+        let selected = match catalog_latest.as_deref() {
+            Some(latest) => {
+                let Some(entry) = idx.versions.iter().find(|v| v.version == latest) else {
+                    return Err(CoreError::Registry(format!(
+                        "catalog latest version {latest} for {id} is missing from package index"
+                    )));
                 };
-                req.as_ref().is_none_or(|r| r.matches(&ver))
-            })
-            .ok_or_else(|| {
-                CoreError::Registry(format!(
-                    "no matching non-yanked version found for {} ({})",
-                    id,
-                    version_req.unwrap_or("*")
-                ))
-            })?;
+                if entry.yanked {
+                    return Err(CoreError::Registry(format!(
+                        "catalog latest version {latest} for {id} is yanked"
+                    )));
+                }
+                if let Err(error) = Version::parse(&entry.version) {
+                    return Err(CoreError::Registry(format!(
+                        "catalog latest version {latest} for {id} is not valid SemVer: {error}"
+                    )));
+                }
+                entry
+            }
+            None => idx
+                .versions
+                .iter()
+                .rev()
+                .find(|v| {
+                    if v.yanked {
+                        return false;
+                    }
+                    let Ok(ver) = Version::parse(&v.version) else {
+                        return false;
+                    };
+                    req.as_ref().is_none_or(|r| r.matches(&ver))
+                })
+                .ok_or_else(|| {
+                    CoreError::Registry(format!(
+                        "no matching non-yanked version found for {} ({})",
+                        id,
+                        version_req.unwrap_or("*")
+                    ))
+                })?,
+        };
 
         validate_relative_path(&selected.artifact)?;
         let manifest = VaelManifest::parse(&selected.manifest_toml, ManifestFormat::Toml)?;

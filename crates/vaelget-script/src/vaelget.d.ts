@@ -551,7 +551,127 @@ export interface BundlePackageConfig {
 export interface VaelBundleConfig {
   packages: BundlePackageConfig[];
   meta?: VaelManifestConfig;
+  latest?: string;
 }
+
+export interface SourceMatrixTargetInfo {
+  readonly target: string;
+  readonly os: TargetOs | string;
+  readonly arch: TargetArch | string;
+  readonly abi?: string;
+}
+
+export interface SourceMatrixEntry {
+  target?: string;
+  os?: TargetOs | string;
+  arch?: TargetArch | string;
+  abi?: string;
+  url?: string;
+  asset?: string;
+  sha256?: string;
+  sha512?: string;
+  blake3?: string;
+  format?: ArchiveFormat;
+  strip_components?: number;
+  stripComponents?: number;
+  verify_bin?: string;
+  verifyBin?: string;
+  allow_relative_symlinks?: boolean;
+  allowRelativeSymlinks?: boolean;
+  extract?: boolean;
+  members?: string[];
+  github?: GithubReleaseRefConfig;
+  [key: string]: unknown;
+}
+
+export interface SourceMatrixGithubOptions {
+  repo: string;
+  tag: string;
+  asset?: string;
+}
+
+export interface SourceMatrixOptions {
+  github?:
+    | { repo: string; tag: string }
+    | ((
+        target: SourceMatrixTargetInfo,
+        entry: SourceMatrixEntry,
+      ) => SourceMatrixGithubOptions | undefined);
+  url?:
+    | string
+    | ((target: SourceMatrixTargetInfo, entry: SourceMatrixEntry) => string | undefined);
+  format?:
+    | ArchiveFormat
+    | ((target: SourceMatrixTargetInfo, entry: SourceMatrixEntry) => ArchiveFormat | string | undefined);
+  stripComponents?:
+    | number
+    | ((target: SourceMatrixTargetInfo, entry: SourceMatrixEntry) => number | undefined);
+  strip_components?:
+    | number
+    | ((target: SourceMatrixTargetInfo, entry: SourceMatrixEntry) => number | undefined);
+  verifyBin?:
+    | string
+    | ((target: SourceMatrixTargetInfo, entry: SourceMatrixEntry) => string | undefined);
+  verify_bin?:
+    | string
+    | ((target: SourceMatrixTargetInfo, entry: SourceMatrixEntry) => string | undefined);
+  extract?:
+    | boolean
+    | ((target: SourceMatrixTargetInfo, entry: SourceMatrixEntry) => boolean | undefined);
+  allowRelativeSymlinks?:
+    | boolean
+    | ((target: SourceMatrixTargetInfo, entry: SourceMatrixEntry) => boolean | undefined);
+  allow_relative_symlinks?:
+    | boolean
+    | ((target: SourceMatrixTargetInfo, entry: SourceMatrixEntry) => boolean | undefined);
+  omitAbi?: string[];
+  defaultArchiveFormat?: boolean;
+  map?: (
+    source: ExternalSourceConfig,
+    target: SourceMatrixTargetInfo,
+    entry: SourceMatrixEntry,
+  ) => ExternalSourceConfig;
+}
+
+export type SourceMatrixOptionsFactory = (
+  target: SourceMatrixTargetInfo,
+  entry: SourceMatrixEntry,
+) => Partial<ExternalSourceConfig> | SourceMatrixOptions | undefined;
+
+export function sourceMatrix(
+  entries: Record<string, SourceMatrixEntry> | SourceMatrixEntry[],
+  options?: SourceMatrixOptions | SourceMatrixOptionsFactory,
+): ExternalSourceConfig[];
+
+export type ExternalReleaseData = Record<string, unknown>;
+
+export interface ExternalReleasesConfig {
+  schemaVersion?: 1;
+  schema_version?: 1;
+  package: Omit<PackageMetadataConfig, "version" | "kind">;
+  latest?: string;
+  demands?:
+    | ManifestDemandsConfig
+    | ((rel: ExternalReleaseData, version: string) => ManifestDemandsConfig);
+  releases:
+    | Record<string, ExternalReleaseData>
+    | Array<ExternalReleaseData & { version: string }>;
+  sources: (rel: ExternalReleaseData, version: string) => ExternalSourceConfig[];
+  install?:
+    | InstallSpecConfig
+    | ((rel: ExternalReleaseData, version: string) => InstallSpecConfig);
+  dependencies?:
+    | DependencySpecConfig[]
+    | ((rel: ExternalReleaseData, version: string) => DependencySpecConfig[]);
+}
+
+export type ExternalReleasesFactory<T extends ExternalReleasesConfig = ExternalReleasesConfig> = (
+  ctx: ConfigEvalContext,
+) => T | Promise<T>;
+
+export function defineExternalReleases<T extends ExternalReleasesConfig>(
+  spec: T | ExternalReleasesFactory<T>,
+): VaelBundleConfig | ExternalReleasesFactory<T>;
 
 export type BundleFactory<T extends VaelBundleConfig = VaelBundleConfig> = (
   ctx: ConfigEvalContext,
@@ -795,6 +915,13 @@ declare module "vaelget:config" {
   export function defineTargetMatrix<T extends TargetMatrixConfig>(
     spec: T | TargetMatrixFactory<T>,
   ): VaelBundleConfig | TargetMatrixFactory<T>;
+  export function defineExternalReleases<T extends ExternalReleasesConfig>(
+    spec: T | ExternalReleasesFactory<T>,
+  ): VaelBundleConfig | ExternalReleasesFactory<T>;
+  export function sourceMatrix(
+    entries: Record<string, SourceMatrixEntry> | SourceMatrixEntry[],
+    options?: SourceMatrixOptions | SourceMatrixOptionsFactory,
+  ): ExternalSourceConfig[];
   export function matrix<Axes extends Record<string, readonly unknown[]>>(
     axes: Axes,
   ): Array<{ [K in keyof Axes]: Axes[K][number] }>;
@@ -811,6 +938,8 @@ declare module "vaelget:config" {
     REBOOT: typeof REBOOT;
     defineBundle: typeof defineBundle;
     defineTargetMatrix: typeof defineTargetMatrix;
+    defineExternalReleases: typeof defineExternalReleases;
+    sourceMatrix: typeof sourceMatrix;
     matrix: typeof matrix;
     OS: typeof OS;
     ARCH: typeof ARCH;
@@ -836,4 +965,11 @@ declare global {
   function defineTargetMatrix<T extends TargetMatrixConfig>(
     spec: T | TargetMatrixFactory<T>,
   ): VaelBundleConfig | TargetMatrixFactory<T>;
+  function defineExternalReleases<T extends ExternalReleasesConfig>(
+    spec: T | ExternalReleasesFactory<T>,
+  ): VaelBundleConfig | ExternalReleasesFactory<T>;
+  function sourceMatrix(
+    entries: Record<string, SourceMatrixEntry> | SourceMatrixEntry[],
+    options?: SourceMatrixOptions | SourceMatrixOptionsFactory,
+  ): ExternalSourceConfig[];
 }

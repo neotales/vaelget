@@ -28,6 +28,9 @@ vaelget-manifest = { workspace = true }
 vaelget-vpkg = { workspace = true }
 zstd = "0.14"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "fs"] }
+
 [dev-dependencies]
 tempfile = "3"
 

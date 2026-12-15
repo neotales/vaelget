@@ -383,10 +383,23 @@ export default defineBundle((ctx) => {
             ] });"#,
         ),
         (
-            "meta manifest inside packages[]",
+            "file mapping on meta manifest inside packages[]",
             r#"export default defineBundle({ packages: [
-                { manifest: { package: { id: "m", version: "1.0.0", kind: "meta" }, targets: [{ os: "linux", arch: "x86_64", package: "x" }] } }
+                { binDir: "bin", manifest: { package: { id: "m", version: "1.0.0", kind: "meta" }, targets: [{ os: "linux", arch: "x86_64", package: "x" }] } }
             ] });"#,
+        ),
+        (
+            "file mapping on external manifest inside packages[]",
+            r#"export default defineBundle({ packages: [
+                { files: [{ src: "files/x" }], manifest: { package: { id: "e", version: "1.0.0", kind: "external" }, sources: [{ os: "linux", arch: "x86_64", url: "https://example.com/x", sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }] } }
+            ] });"#,
+        ),
+        (
+            "latest version not present in bundle",
+            r#"export default defineBundle({
+                packages: [{ manifest: { package: { id: "p", version: "1.0.0" } } }],
+                latest: "9.9.9"
+            });"#,
         ),
         (
             "package manifest inside bundle.meta",
@@ -411,6 +424,428 @@ export default defineBundle((ctx) => {
         );
         assert!(err.is_err(), "case `{label}` must be rejected");
     }
+}
+
+#[test]
+fn source_matrix_supports_object_keys_omit_abi_callbacks_and_global() {
+    let src = br#"
+import { defineConfig, sourceMatrix } from "vaelget:config";
+
+export default defineConfig({
+  package: { id: "mux-tool", version: "1.0.0", kind: "external" },
+  sources: sourceMatrix(
+    {
+      "linux-x86_64-gnu": { asset: "mux-linux-gnu.tar.gz", sha256: "a".repeat(64) },
+      "linux-x86_64-musl": { asset: "mux-linux-musl.tar.gz", sha256: "b".repeat(64) },
+      "windows-x86_64": { asset: "mux-windows.zip", sha256: "c".repeat(64) },
+    },
+    {
+      github: (target) => ({ repo: "acme/mux", tag: `v1.0.0-${target.arch}` }),
+      format: (target) => (target.os === "windows" ? "zip" : "tar.gz"),
+      stripComponents: (target) => (target.os === "windows" ? 0 : 1),
+      verifyBin: "mux",
+      allowRelativeSymlinks: true,
+      omitAbi: ["musl"],
+    },
+  ),
+  install: { bin: "mux" },
+});
+"#;
+    let eval = eval_config_source(
+        "vpkg.vts",
+        src,
+        &BTreeMap::new(),
+        &ConfigEvalContext::default(),
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(eval.manifest.sources.len(), 3);
+    let gnu = &eval.manifest.sources[0];
+    assert_eq!(gnu.os, TargetOs::Linux);
+    assert_eq!(gnu.arch, TargetArch::X86_64);
+    assert_eq!(gnu.abi.as_deref(), Some("gnu"));
+    assert_eq!(gnu.sha256, "a".repeat(64));
+    assert_eq!(gnu.format, vaelget_manifest::ArchiveFormat::TarGz);
+    assert_eq!(gnu.strip_components, 1);
+    assert_eq!(gnu.verify_bin.as_deref(), Some("mux"));
+    assert!(gnu.allow_relative_symlinks);
+    let gh = gnu.github.as_ref().unwrap();
+    assert_eq!(gh.repo, "acme/mux");
+    assert_eq!(gh.tag, "v1.0.0-x86_64");
+    assert_eq!(gh.asset, "mux-linux-gnu.tar.gz");
+
+    let musl = &eval.manifest.sources[1];
+    assert_eq!(musl.abi, None, "omitAbi must drop musl ABI fallback");
+    assert_eq!(musl.github.as_ref().unwrap().asset, "mux-linux-musl.tar.gz");
+
+    let win = &eval.manifest.sources[2];
+    assert_eq!(win.os, TargetOs::Windows);
+    assert_eq!(win.abi, None);
+    assert_eq!(win.format, vaelget_manifest::ArchiveFormat::Zip);
+    assert_eq!(win.strip_components, 0);
+
+    // Hosts resolve gnu hosts to the gnu entry and musl hosts to the abi-less fallback.
+    let gnu_host =
+        TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, Some("gnu".to_owned())).unwrap();
+    let musl_host =
+        TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, Some("musl".to_owned())).unwrap();
+    assert_eq!(
+        eval.manifest
+            .resolve_external_source(&gnu_host)
+            .unwrap()
+            .abi
+            .as_deref(),
+        Some("gnu")
+    );
+    assert_eq!(
+        eval.manifest
+            .resolve_external_source(&musl_host)
+            .unwrap()
+            .abi,
+        None
+    );
+
+    // Array entries preserve order, entry overrides options, url wins over github, and the
+    // helper is also attached to globalThis for plain `vpkg.vts` scripts.
+    let arr_src = br#"
+export default defineConfig({
+  package: { id: "mux-arr", version: "1.0.0", kind: "external" },
+  sources: globalThis.sourceMatrix(
+    [
+      { target: "macos-aarch64", asset: "mux-macos.tar.gz", sha256: "d".repeat(64), strip_components: 2 },
+      { os: "linux", arch: "x86_64", url: "https://example.com/mux-linux.tar.gz", sha256: "e".repeat(64) },
+    ],
+    {
+      github: { repo: "acme/mux", tag: "v1.0.0" },
+      format: "tar.gz",
+      stripComponents: 1,
+      verifyBin: "mux-bin",
+    },
+  ),
+  install: { bin: "mux" },
+});
+"#;
+    let arr_eval = eval_config_source(
+        "vpkg.vts",
+        arr_src,
+        &BTreeMap::new(),
+        &ConfigEvalContext::default(),
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(arr_eval.manifest.sources.len(), 2);
+    let mac = &arr_eval.manifest.sources[0];
+    assert_eq!(mac.os, TargetOs::Macos);
+    assert_eq!(mac.arch, TargetArch::Aarch64);
+    assert_eq!(mac.strip_components, 2);
+    assert_eq!(mac.verify_bin.as_deref(), Some("mux-bin"));
+    assert_eq!(mac.url, None);
+    assert_eq!(mac.github.as_ref().unwrap().asset, "mux-macos.tar.gz");
+    let linux = &arr_eval.manifest.sources[1];
+    assert_eq!(linux.os, TargetOs::Linux);
+    assert_eq!(linux.arch, TargetArch::X86_64);
+    assert_eq!(linux.strip_components, 1);
+    assert_eq!(
+        linux.url.as_deref(),
+        Some("https://example.com/mux-linux.tar.gz")
+    );
+    assert!(linux.github.is_none());
+
+    // Missing format can be required explicitly with defaultArchiveFormat: false.
+    let missing_format = br#"
+export default defineConfig({
+  package: { id: "mux-no-fmt", version: "1.0.0", kind: "external" },
+  sources: sourceMatrix(
+    { "linux-x86_64": { url: "https://example.com/x", sha256: "a".repeat(64) } },
+    { defaultArchiveFormat: false },
+  ),
+});
+"#;
+    assert!(
+        eval_config_source(
+            "vpkg.vts",
+            missing_format,
+            &BTreeMap::new(),
+            &ConfigEvalContext::default(),
+            &ScriptOptions::default(),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn define_external_releases_builds_multi_version_bundle_and_validates_latest() {
+    let src = br#"
+import { defineExternalReleases, sourceMatrix } from "vaelget:config";
+
+export default defineExternalReleases({
+  package: { id: "mux-tool", name: "Mux Tool", license: "MIT" },
+  latest: "1.0.0",
+  demands: (rel, version) => ({ network: true }),
+  releases: {
+    "1.0.0": { base: "https://example.com/v1", sha: "a".repeat(64) },
+    "2.0.0": { base: "https://example.com/v2", sha: "b".repeat(64) },
+  },
+  sources: (rel, version) => sourceMatrix(
+    {
+      "linux-x86_64": { url: `${rel.base}/mux-linux.tar.gz`, sha256: rel.sha },
+      "windows-x86_64": { url: `${rel.base}/mux-win.zip`, sha256: rel.sha },
+    },
+    {
+      format: (target) => (target.os === "windows" ? "zip" : "tar.gz"),
+      stripComponents: 1,
+      verifyBin: "mux",
+    },
+  ),
+  install: (rel, version) => ({ bin: "mux" }),
+});
+"#;
+    let out = eval_config_output_source(
+        "vpkg.vts",
+        src,
+        &BTreeMap::new(),
+        &ConfigEvalContext::default(),
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+    let ConfigOutputKind::Bundle(bundle) = out.kind else {
+        panic!("expected bundle");
+    };
+    assert_eq!(bundle.latest.as_deref(), Some("1.0.0"));
+    assert_eq!(bundle.packages.len(), 2);
+    assert_eq!(bundle.packages[0].manifest.package.version, "1.0.0");
+    assert_eq!(bundle.packages[1].manifest.package.version, "2.0.0");
+    for entry in &bundle.packages {
+        assert_eq!(entry.manifest.package.id.as_str(), "mux-tool");
+        assert_eq!(entry.manifest.package.kind, PackageKind::External);
+        assert_eq!(entry.manifest.sources.len(), 2);
+        assert!(entry.manifest.demands.network);
+        assert!(entry.manifest.install.bin.is_some());
+        assert!(entry.bin_dir.is_none() && entry.files_dir.is_none());
+    }
+    assert_eq!(
+        bundle.packages[0].manifest.sources[0].url.as_deref(),
+        Some("https://example.com/v1/mux-linux.tar.gz")
+    );
+
+    // Array form releases, factory context, and defineBundle latest pass-through.
+    let arr_src = br#"
+import { defineBundle, defineExternalReleases } from "vaelget:config";
+
+export default defineExternalReleases((ctx) => ({
+  package: { id: "arr-rel", name: "Arr Rel" },
+  latest: ctx.vars.latest ?? "1.0.0",
+  releases: [
+    { version: "1.0.0", url: "https://example.com/1.0.0.tar.gz" },
+    { version: "2.0.0", url: "https://example.com/2.0.0.tar.gz" },
+  ],
+  sources: (rel, version) => [
+    {
+      os: "linux",
+      arch: "x86_64",
+      url: rel.url,
+      sha256: "c".repeat(64),
+      format: "tar.gz",
+    },
+  ],
+  install: { bin: "arr-rel" },
+}));
+"#;
+    let mut vars = BTreeMap::new();
+    vars.insert("latest".to_owned(), "2.0.0".to_owned());
+    let out = eval_config_output_source(
+        "vpkg.vts",
+        arr_src,
+        &BTreeMap::new(),
+        &ConfigEvalContext {
+            vars,
+            dir_files: Vec::new(),
+        },
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+    let ConfigOutputKind::Bundle(bundle) = out.kind else {
+        panic!("expected bundle");
+    };
+    assert_eq!(bundle.latest.as_deref(), Some("2.0.0"));
+    assert_eq!(bundle.packages.len(), 2);
+
+    let pass_bundle = br#"
+import { defineBundle, defineExternalReleases } from "vaelget:config";
+
+export default defineBundle({
+  packages: [{ manifest: { package: { id: "p", version: "1.0.0", kind: "external" }, sources: [{ os: "linux", arch: "x86_64", url: "https://example.com/x", sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }] } }],
+  latest: "1.0.0",
+});
+"#;
+    let out = eval_config_output_source(
+        "vpkg.ts",
+        pass_bundle,
+        &BTreeMap::new(),
+        &ConfigEvalContext::default(),
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+    let ConfigOutputKind::Bundle(bundle) = out.kind else {
+        panic!("expected bundle");
+    };
+    assert_eq!(bundle.latest.as_deref(), Some("1.0.0"));
+
+    // Invalid latest values fail closed.
+    let bad_latest = br#"
+import { defineExternalReleases } from "vaelget:config";
+export default defineExternalReleases({
+  package: { id: "bad-rel" },
+  latest: "9.9.9",
+  releases: { "1.0.0": {} },
+  sources: () => [{ os: "linux", arch: "x86_64", url: "https://example.com/x", sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }],
+});
+"#;
+    let err = eval_config_output_source(
+        "vpkg.vts",
+        bad_latest,
+        &BTreeMap::new(),
+        &ConfigEvalContext::default(),
+        &ScriptOptions::default(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("latest"), "unexpected error: {err}");
+
+    let empty_releases = br#"
+import { defineExternalReleases } from "vaelget:config";
+export default defineExternalReleases({
+  package: { id: "empty-rel" },
+  releases: {},
+  sources: () => [],
+});
+"#;
+    assert!(
+        eval_config_output_source(
+            "vpkg.vts",
+            empty_releases,
+            &BTreeMap::new(),
+            &ConfigEvalContext::default(),
+            &ScriptOptions::default(),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn define_external_releases_rejects_duplicate_array_versions() {
+    let src = br#"
+import { defineExternalReleases } from "vaelget:config";
+export default defineExternalReleases({
+  package: { id: "dup-rel" },
+  releases: [
+    { version: "1.0.0", url: "https://example.com/1.tar.gz" },
+    { version: "1.0.0", url: "https://example.com/1b.tar.gz" },
+  ],
+  sources: () => [{ os: "linux", arch: "x86_64", url: "https://example.com/x", sha256: "a".repeat(64), format: "tar.gz" }],
+});
+"#;
+    let err = eval_config_output_source(
+        "vpkg.vts",
+        src,
+        &BTreeMap::new(),
+        &ConfigEvalContext::default(),
+        &ScriptOptions::default(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("duplicate version"), "unexpected error: {err}");
+    assert!(err.contains("releases[1]"), "unexpected error: {err}");
+}
+
+#[test]
+fn source_matrix_entry_fields_override_shared_options_and_callbacks() {
+    let src = br#"
+import { defineConfig, sourceMatrix } from "vaelget:config";
+
+export default defineConfig({
+  package: { id: "mux-override", version: "1.0.0", kind: "external" },
+  sources: sourceMatrix(
+    [
+      {
+        os: "linux",
+        arch: "x86_64",
+        url: "https://example.com/entry.tar.gz",
+        sha256: "a".repeat(64),
+        format: "tar.gz",
+        strip_components: 2,
+        verify_bin: "entry-bin",
+        allow_relative_symlinks: true,
+      },
+      {
+        os: "windows",
+        arch: "x86_64",
+        url: "https://example.com/entry.zip",
+        sha256: "b".repeat(64),
+        format: "zip",
+      },
+    ],
+    {
+      url: (target) => `https://example.com/shared-${target.os}.bin`,
+      format: (target) => (target.os === "windows" ? "tar.gz" : "zip"),
+      sha256: "c".repeat(64),
+      stripComponents: 1,
+      verifyBin: "shared-bin",
+      allowRelativeSymlinks: false,
+    },
+  ),
+});
+"#;
+    let eval = eval_config_source(
+        "vpkg.vts",
+        src,
+        &BTreeMap::new(),
+        &ConfigEvalContext::default(),
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(eval.manifest.sources.len(), 2);
+    let linux = &eval.manifest.sources[0];
+    assert_eq!(
+        linux.url.as_deref(),
+        Some("https://example.com/entry.tar.gz")
+    );
+    assert_eq!(linux.format, vaelget_manifest::ArchiveFormat::TarGz);
+    assert_eq!(linux.sha256, "a".repeat(64));
+    assert_eq!(linux.strip_components, 2);
+    assert_eq!(linux.verify_bin.as_deref(), Some("entry-bin"));
+    assert!(linux.allow_relative_symlinks);
+    let win = &eval.manifest.sources[1];
+    assert_eq!(win.url.as_deref(), Some("https://example.com/entry.zip"));
+    assert_eq!(win.format, vaelget_manifest::ArchiveFormat::Zip);
+    assert_eq!(win.sha256, "b".repeat(64));
+    assert_eq!(win.strip_components, 1);
+    assert_eq!(win.verify_bin.as_deref(), Some("shared-bin"));
+    assert!(!win.allow_relative_symlinks);
+}
+
+#[test]
+fn bundle_with_latest_rejects_multiple_package_ids() {
+    let src = br#"
+import { defineBundle } from "vaelget:config";
+export default defineBundle({
+  packages: [
+    { manifest: { package: { id: "one", version: "1.0.0", kind: "external" }, sources: [{ os: "linux", arch: "x86_64", url: "https://example.com/1", sha256: "a".repeat(64), format: "tar.gz" }] } },
+    { manifest: { package: { id: "two", version: "1.0.0", kind: "external" }, sources: [{ os: "linux", arch: "x86_64", url: "https://example.com/2", sha256: "b".repeat(64), format: "tar.gz" }] } },
+  ],
+  latest: "1.0.0",
+});
+"#;
+    let err = eval_config_output_source(
+        "vpkg.vts",
+        src,
+        &BTreeMap::new(),
+        &ConfigEvalContext::default(),
+        &ScriptOptions::default(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("single package id"), "unexpected error: {err}");
 }
 
 #[test]

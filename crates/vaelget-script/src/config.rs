@@ -83,10 +83,12 @@ pub struct BundlePackageEntry {
 /// Multi-target package bundle produced by `defineBundle` or `defineTargetMatrix`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EvaluatedBundle {
-    /// Concrete `kind = "package"` entries to pack into individual `.vpkg` archives.
+    /// Emitted manifests (`package`, `external`, or `meta` entries).
     pub packages: Vec<BundlePackageEntry>,
     /// Optional `kind = "meta"` manifest referencing the concrete target packages.
     pub meta: Option<VaelManifest>,
+    /// Optional explicit latest version pin for the bundle's package versions.
+    pub latest: Option<String>,
 }
 
 /// Kind-tagged evaluation output from a `vpkg.ts` / `vpkg.vts` config script.
@@ -634,12 +636,29 @@ fn parse_bundle_json(root: &mut Value) -> Outcome<EvaluatedBundle> {
     obj.remove("__vaelgetKind");
 
     for key in obj.keys() {
-        if !matches!(key.as_str(), "packages" | "meta") {
+        if !matches!(key.as_str(), "packages" | "meta" | "latest") {
             return Err(CoreError::Manifest(format!(
-                "unknown field `{key}` in bundle config (expected `packages` and optional `meta`)"
+                "unknown field `{key}` in bundle config (expected `packages`, optional `meta`, and optional `latest`)"
             )));
         }
     }
+
+    let latest = match obj.remove("latest") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            if raw.is_empty() {
+                return Err(CoreError::Manifest(
+                    "bundle `latest` must be a non-empty version string".to_owned(),
+                ));
+            }
+            Some(raw)
+        }
+        Some(_) => {
+            return Err(CoreError::Manifest(
+                "bundle `latest` must be a version string".to_owned(),
+            ));
+        }
+    };
 
     let packages_val = obj.remove("packages").ok_or_else(|| {
         CoreError::Manifest("bundle config requires a `packages` array".to_owned())
@@ -692,9 +711,19 @@ fn parse_bundle_json(root: &mut Value) -> Outcome<EvaluatedBundle> {
             .remove("manifest")
             .ok_or_else(|| CoreError::Manifest(format!("{ctx} requires a `manifest` object")))?;
         let manifest = parse_manifest_value(manifest_val)?;
-        if manifest.package.kind != PackageKind::Package {
+        let has_file_mapping = [
+            "bin_dir",
+            "files_dir",
+            "scripts_dir",
+            "bins",
+            "files",
+            "scripts",
+        ]
+        .iter()
+        .any(|key| pobj.get(*key).is_some_and(|value| !value.is_null()));
+        if manifest.package.kind != PackageKind::Package && has_file_mapping {
             return Err(CoreError::Manifest(format!(
-                "{ctx}.manifest.package.kind must be \"package\" (got {:?})",
+                "{ctx} declares bundle file-mapping fields for kind {:?}; only kind \"package\" supports bin_dir/files_dir/scripts_dir/bins/files/scripts",
                 manifest.package.kind
             )));
         }
@@ -749,7 +778,32 @@ fn parse_bundle_json(root: &mut Value) -> Outcome<EvaluatedBundle> {
         }
     };
 
-    Ok(EvaluatedBundle { packages, meta })
+    if let Some(ref ver) = latest {
+        let mut package_ids = BTreeSet::new();
+        for entry in &packages {
+            package_ids.insert(entry.manifest.package.id.as_str());
+        }
+        if package_ids.len() != 1 {
+            return Err(CoreError::Manifest(format!(
+                "bundle with explicit `latest` must contain a single package id (found: {})",
+                package_ids.into_iter().collect::<Vec<_>>().join(", ")
+            )));
+        }
+        let matches_emitted = packages
+            .iter()
+            .any(|entry| entry.manifest.package.version == *ver);
+        if !matches_emitted {
+            return Err(CoreError::Manifest(format!(
+                "bundle `latest` {ver:?} does not match any emitted manifest version in bundle.packages"
+            )));
+        }
+    }
+
+    Ok(EvaluatedBundle {
+        packages,
+        meta,
+        latest,
+    })
 }
 
 fn take_validated_rel_opt(
@@ -914,11 +968,13 @@ fn render_config_runner_js(entry_specifier: &str) -> String {
     let escaped = entry_specifier.replace('\\', "\\\\").replace('"', "\\\"");
     format!(
         r#"import {{ getConfigContextJson, submitConfigJson }} from "vaelget:config-internal";
-import {{ defineConfig, defineBundle, defineTargetMatrix, defineMachineConfig, definePackages }} from "vaelget:config";
+import {{ defineConfig, defineBundle, defineTargetMatrix, defineExternalReleases, sourceMatrix, defineMachineConfig, definePackages }} from "vaelget:config";
 
 globalThis.defineConfig = defineConfig;
 globalThis.defineBundle = defineBundle;
 globalThis.defineTargetMatrix = defineTargetMatrix;
+globalThis.defineExternalReleases = defineExternalReleases;
+globalThis.sourceMatrix = sourceMatrix;
 globalThis.defineMachineConfig = defineMachineConfig;
 globalThis.definePackages = definePackages;
 
@@ -953,11 +1009,13 @@ fn render_machine_section_runner_js(entry_specifier: &str, section: Option<&str>
     let section_json = serde_json::to_string(&section).unwrap_or_else(|_| "null".to_owned());
     format!(
         r#"import {{ getConfigContextJson, submitConfigJson }} from "vaelget:config-internal";
-import {{ defineConfig, defineBundle, defineTargetMatrix, defineMachineConfig, definePackages }} from "vaelget:config";
+import {{ defineConfig, defineBundle, defineTargetMatrix, defineExternalReleases, sourceMatrix, defineMachineConfig, definePackages }} from "vaelget:config";
 
 globalThis.defineConfig = defineConfig;
 globalThis.defineBundle = defineBundle;
 globalThis.defineTargetMatrix = defineTargetMatrix;
+globalThis.defineExternalReleases = defineExternalReleases;
+globalThis.sourceMatrix = sourceMatrix;
 globalThis.defineMachineConfig = defineMachineConfig;
 globalThis.definePackages = definePackages;
 

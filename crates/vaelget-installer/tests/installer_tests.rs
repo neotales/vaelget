@@ -3356,7 +3356,14 @@ fn desktop_shortcut_executable_scheduled_task_mime_handler_and_process_kill() {
         .find(|p| std::path::Path::new(p).is_file())
     {
         let proc_copy = tmp.path().join("vgkilltest");
-        fs::copy(sleep_bin, &proc_copy).unwrap();
+        assert!(
+            std::process::Command::new("cp")
+                .arg(sleep_bin)
+                .arg(&proc_copy)
+                .status()
+                .unwrap()
+                .success()
+        );
         let mut child = std::process::Command::new(&proc_copy)
             .arg("30")
             .spawn()

@@ -624,19 +624,15 @@ fn v2_flat_feed_layout_signing_tamper_detection_and_o_deps_resolution() {
     );
     fs::write(reg_dir.join("feed.json.sig"), &saved_feed_sig).unwrap();
 
-    // Removing catalog.ndjson.zst still allows O(deps) dependency resolution!
+    // Removing catalog.ndjson.zst makes v2 flat-feed resolution fail closed.
     let saved_catalog = fs::read(reg_dir.join("catalog.ndjson.zst")).unwrap();
     fs::remove_file(reg_dir.join("catalog.ndjson.zst")).unwrap();
-    let resolved = client
+    let err = client
         .resolve_dependency_graph(&id("alias-widget"), None, &linux(), &BTreeMap::new())
-        .unwrap();
-    assert_eq!(
-        resolved
-            .install_order
-            .iter()
-            .map(|n| n.id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["widget-tool", "alias-widget"]
+        .unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Registry(msg) if msg.contains("missing catalog")),
+        "unexpected error: {err}"
     );
     fs::write(reg_dir.join("catalog.ndjson.zst"), &saved_catalog).unwrap();
 
@@ -667,6 +663,479 @@ fn v2_flat_feed_layout_signing_tamper_detection_and_o_deps_resolution() {
             .verify_client_trust(std::slice::from_ref(&key.public_key()), true)
             .is_err()
     );
+}
+
+fn external_manifest(id: &str, version: &str) -> VaelManifest {
+    VaelManifest::parse(
+        &format!(
+            r#"schema_version = 1
+[package]
+id = "{id}"
+name = "{id}"
+version = "{version}"
+kind = "external"
+
+[[sources]]
+os = "linux"
+arch = "x86_64"
+url = "https://example.com/{id}-{version}.tar.gz"
+sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+format = "tar.gz"
+"#
+        ),
+        ManifestFormat::Toml,
+    )
+    .unwrap()
+}
+
+#[test]
+fn set_package_latest_pins_older_version_idempotently_and_resolves_explicitly() {
+    use vaelget_registry::{FeedDescriptor, ResolvedArtifact, set_package_latest};
+
+    let tmp = tempdir().unwrap();
+    init_registry(tmp.path(), "test", None).unwrap();
+    for version in ["1.0.0", "2.0.0"] {
+        let manifest = external_manifest("pin-tool", version);
+        publish_manifest_value(tmp.path(), &manifest, false).unwrap();
+    }
+    let pkg_id = id("pin-tool");
+    let client = RegistryClient::open(tmp.path().to_str().unwrap()).unwrap();
+
+    // Before pinning, resolve(None) picks highest non-yanked SemVer.
+    match client.resolve(&pkg_id, None, &linux()).unwrap() {
+        ResolvedArtifact::External { version, .. } => assert_eq!(version, "2.0.0"),
+        other => panic!("expected external, got {other:?}"),
+    }
+
+    assert!(set_package_latest(tmp.path(), &pkg_id, "1.0.0").unwrap());
+    let feed_after_pin: FeedDescriptor =
+        serde_json::from_slice(&fs::read(tmp.path().join("feed.json")).unwrap()).unwrap();
+    // Second call is a no-op and must not bump snapshot_version.
+    assert!(!set_package_latest(tmp.path(), &pkg_id, "1.0.0").unwrap());
+    let feed_after_noop: FeedDescriptor =
+        serde_json::from_slice(&fs::read(tmp.path().join("feed.json")).unwrap()).unwrap();
+    assert_eq!(
+        feed_after_pin.snapshot_version,
+        feed_after_noop.snapshot_version
+    );
+    assert_eq!(
+        feed_after_pin.flat.as_ref().unwrap().catalog_sha256,
+        feed_after_noop.flat.as_ref().unwrap().catalog_sha256
+    );
+
+    // resolve(None) honors explicit catalog latest; explicit reqs still select other versions.
+    match client.resolve(&pkg_id, None, &linux()).unwrap() {
+        ResolvedArtifact::External { version, .. } => assert_eq!(version, "1.0.0"),
+        other => panic!("expected external, got {other:?}"),
+    }
+    match client.resolve(&pkg_id, Some("=2.0.0"), &linux()).unwrap() {
+        ResolvedArtifact::External { version, .. } => assert_eq!(version, "2.0.0"),
+        other => panic!("expected external, got {other:?}"),
+    }
+    // Dependency graph root with no version req also honors explicit latest.
+    let graph = client
+        .resolve_dependency_graph(&pkg_id, None, &linux(), &BTreeMap::new())
+        .unwrap();
+    assert_eq!(graph.install_order[0].version, "1.0.0");
+
+    // Missing and yanked versions fail closed.
+    let missing = set_package_latest(tmp.path(), &pkg_id, "9.9.9").unwrap_err();
+    assert!(matches!(missing, CoreError::Registry(_)));
+
+    // Mark 1.0.0 yanked in the shard; set_package_latest must reject it.
+    let shard_rel = vaelget_registry::index_shard_rel_path(&pkg_id);
+    let raw = fs::read_to_string(tmp.path().join(&shard_rel)).unwrap();
+    let mut versions = vaelget_registry::feed::decode_ndjson_versions(&raw).unwrap();
+    for entry in &mut versions {
+        if entry.version == "1.0.0" {
+            entry.yanked = true;
+        }
+    }
+    let shard_bytes = vaelget_registry::feed::encode_ndjson_versions(&versions).unwrap();
+    fs::write(tmp.path().join(&shard_rel), &shard_bytes).unwrap();
+    let yanked_err = set_package_latest(tmp.path(), &pkg_id, "1.0.0").unwrap_err();
+    assert!(
+        matches!(&yanked_err, CoreError::Registry(msg) if msg.contains("yanked")),
+        "unexpected error: {yanked_err}"
+    );
+
+    // Now catalog latest (1.0.0) points at a yanked version; verify_feed fails closed.
+    let mut feed_for_verify: FeedDescriptor =
+        serde_json::from_slice(&fs::read(tmp.path().join("feed.json")).unwrap()).unwrap();
+    let mut catalog_for_verify = vaelget_registry::feed::decode_catalog_zst(
+        &fs::read(tmp.path().join("catalog.ndjson.zst")).unwrap(),
+    )
+    .unwrap();
+    catalog_for_verify[0].index_sha256 = vaelget_core::sha256_hex(&shard_bytes);
+    let catalog_bytes = vaelget_registry::feed::encode_catalog_zst(&catalog_for_verify).unwrap();
+    fs::write(tmp.path().join("catalog.ndjson.zst"), &catalog_bytes).unwrap();
+    feed_for_verify.flat.as_mut().unwrap().catalog_sha256 =
+        vaelget_core::sha256_hex(&catalog_bytes);
+    fs::write(
+        tmp.path().join("feed.json"),
+        serde_json::to_vec_pretty(&feed_for_verify).unwrap(),
+    )
+    .unwrap();
+    let err = client.verify_feed(&[], false).unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Registry(msg) if msg.contains("yanked")),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn verify_feed_rejects_dangling_and_yanked_latest() {
+    use vaelget_registry::feed::{decode_catalog_zst, encode_catalog_zst};
+    use vaelget_registry::{
+        CatalogEntry, FeedDescriptor, index_shard_rel_path, set_package_latest,
+    };
+
+    let tmp = tempdir().unwrap();
+    init_registry(tmp.path(), "test", None).unwrap();
+    let manifest = external_manifest("broken-latest", "1.0.0");
+    publish_manifest_value(tmp.path(), &manifest, false).unwrap();
+    let client = RegistryClient::open(tmp.path().to_str().unwrap()).unwrap();
+    client.verify_feed(&[], false).unwrap();
+
+    let feed_path = tmp.path().join("feed.json");
+    let catalog_path = tmp.path().join("catalog.ndjson.zst");
+    let saved_feed = fs::read(&feed_path).unwrap();
+    let saved_catalog = fs::read(&catalog_path).unwrap();
+
+    // Dangling latest version: rewrite catalog with latest="9.9.9" and matching feed digest.
+    let mut feed: FeedDescriptor = serde_json::from_slice(&saved_feed).unwrap();
+    let mut catalog: Vec<CatalogEntry> = decode_catalog_zst(&saved_catalog).unwrap();
+    assert_eq!(catalog.len(), 1);
+    catalog[0].latest = "9.9.9".to_owned();
+    let bad_catalog = encode_catalog_zst(&catalog).unwrap();
+    fs::write(&catalog_path, &bad_catalog).unwrap();
+    feed.flat.as_mut().unwrap().catalog_sha256 = vaelget_core::sha256_hex(&bad_catalog);
+    fs::write(&feed_path, serde_json::to_vec_pretty(&feed).unwrap()).unwrap();
+    let err = client.verify_feed(&[], false).unwrap_err();
+    assert!(
+        matches!(err, CoreError::Registry(ref msg) if msg.contains("missing from shard")),
+        "unexpected error: {err}"
+    );
+    fs::write(&catalog_path, &saved_catalog).unwrap();
+    fs::write(&feed_path, &saved_feed).unwrap();
+
+    // Yanked latest version still present in shard: verify_feed must fail closed.
+    let pkg_id = id("broken-latest");
+    let shard_rel = index_shard_rel_path(&pkg_id);
+    let shard_path = tmp.path().join(&shard_rel);
+    let mut shard_versions =
+        vaelget_registry::feed::decode_ndjson_versions(&fs::read_to_string(&shard_path).unwrap())
+            .unwrap();
+    shard_versions[0].yanked = true;
+    let shard_bytes = vaelget_registry::feed::encode_ndjson_versions(&shard_versions).unwrap();
+    fs::write(&shard_path, &shard_bytes).unwrap();
+    let mut feed2: FeedDescriptor = serde_json::from_slice(&fs::read(&feed_path).unwrap()).unwrap();
+    let mut catalog2: Vec<CatalogEntry> =
+        decode_catalog_zst(&fs::read(&catalog_path).unwrap()).unwrap();
+    catalog2[0].index_sha256 = vaelget_core::sha256_hex(&shard_bytes);
+    let updated_catalog = encode_catalog_zst(&catalog2).unwrap();
+    fs::write(&catalog_path, &updated_catalog).unwrap();
+    feed2.flat.as_mut().unwrap().catalog_sha256 = vaelget_core::sha256_hex(&updated_catalog);
+    fs::write(&feed_path, serde_json::to_vec_pretty(&feed2).unwrap()).unwrap();
+    let err = client.verify_feed(&[], false).unwrap_err();
+    assert!(
+        matches!(err, CoreError::Registry(ref msg) if msg.contains("yanked")),
+        "unexpected error: {err}"
+    );
+    assert!(set_package_latest(tmp.path(), &pkg_id, "1.0.0").is_err());
+}
+
+#[test]
+fn resolve_and_dependency_graph_fail_closed_on_dangling_and_yanked_catalog_latest() {
+    use vaelget_registry::feed::{decode_catalog_zst, encode_catalog_zst};
+    use vaelget_registry::{CatalogEntry, FeedDescriptor, index_shard_rel_path};
+
+    let tmp = tempdir().unwrap();
+    init_registry(tmp.path(), "test", None).unwrap();
+    for version in ["1.0.0", "2.0.0"] {
+        publish_manifest_value(
+            tmp.path(),
+            &external_manifest("broken-resolve", version),
+            false,
+        )
+        .unwrap();
+    }
+    let pkg_id = id("broken-resolve");
+    let client = RegistryClient::open(tmp.path().to_str().unwrap()).unwrap();
+    let feed_path = tmp.path().join("feed.json");
+    let catalog_path = tmp.path().join("catalog.ndjson.zst");
+
+    let mut feed: FeedDescriptor = serde_json::from_slice(&fs::read(&feed_path).unwrap()).unwrap();
+    let mut catalog: Vec<CatalogEntry> =
+        decode_catalog_zst(&fs::read(&catalog_path).unwrap()).unwrap();
+    catalog[0].latest = "9.9.9".to_owned();
+    let bad_catalog = encode_catalog_zst(&catalog).unwrap();
+    fs::write(&catalog_path, &bad_catalog).unwrap();
+    feed.flat.as_mut().unwrap().catalog_sha256 = vaelget_core::sha256_hex(&bad_catalog);
+    fs::write(&feed_path, serde_json::to_vec_pretty(&feed).unwrap()).unwrap();
+
+    let resolve_err = client.resolve(&pkg_id, None, &linux()).unwrap_err();
+    assert!(
+        matches!(&resolve_err, CoreError::Registry(msg) if msg.contains("missing from package index")),
+        "unexpected error: {resolve_err}"
+    );
+    let graph_err = client
+        .resolve_dependency_graph(&pkg_id, None, &linux(), &BTreeMap::new())
+        .unwrap_err();
+    assert!(
+        matches!(&graph_err, CoreError::Registry(msg) if msg.contains("missing from package index")),
+        "unexpected error: {graph_err}"
+    );
+
+    // Yanked latest version still present in the shard fails closed for both paths.
+    catalog[0].latest = "1.0.0".to_owned();
+    let shard_rel = index_shard_rel_path(&pkg_id);
+    let shard_path = tmp.path().join(&shard_rel);
+    let mut shard_versions =
+        vaelget_registry::feed::decode_ndjson_versions(&fs::read_to_string(&shard_path).unwrap())
+            .unwrap();
+    for entry in &mut shard_versions {
+        if entry.version == "1.0.0" {
+            entry.yanked = true;
+        }
+    }
+    let shard_bytes = vaelget_registry::feed::encode_ndjson_versions(&shard_versions).unwrap();
+    fs::write(&shard_path, &shard_bytes).unwrap();
+    catalog[0].index_sha256 = vaelget_core::sha256_hex(&shard_bytes);
+    let yanked_catalog = encode_catalog_zst(&catalog).unwrap();
+    fs::write(&catalog_path, &yanked_catalog).unwrap();
+    feed.flat.as_mut().unwrap().catalog_sha256 = vaelget_core::sha256_hex(&yanked_catalog);
+    fs::write(&feed_path, serde_json::to_vec_pretty(&feed).unwrap()).unwrap();
+
+    let resolve_err = client.resolve(&pkg_id, None, &linux()).unwrap_err();
+    assert!(
+        matches!(&resolve_err, CoreError::Registry(msg) if msg.contains("yanked")),
+        "unexpected error: {resolve_err}"
+    );
+    let graph_err = client
+        .resolve_dependency_graph(&pkg_id, None, &linux(), &BTreeMap::new())
+        .unwrap_err();
+    assert!(
+        matches!(&graph_err, CoreError::Registry(msg) if msg.contains("yanked")),
+        "unexpected error: {graph_err}"
+    );
+}
+
+#[test]
+fn v2_flat_feed_resolution_fails_closed_when_catalog_or_entry_missing() {
+    use vaelget_registry::FeedDescriptor;
+    use vaelget_registry::feed::encode_catalog_zst;
+
+    let tmp = tempdir().unwrap();
+    init_registry(tmp.path(), "test", None).unwrap();
+    for version in ["1.0.0", "2.0.0"] {
+        publish_manifest_value(
+            tmp.path(),
+            &external_manifest("catalog-pkg", version),
+            false,
+        )
+        .unwrap();
+    }
+    let pkg_id = id("catalog-pkg");
+    let client = RegistryClient::open(tmp.path().to_str().unwrap()).unwrap();
+    let feed_path = tmp.path().join("feed.json");
+    let catalog_path = tmp.path().join("catalog.ndjson.zst");
+    let saved_feed = fs::read(&feed_path).unwrap();
+    let saved_catalog = fs::read(&catalog_path).unwrap();
+
+    // Deleting the catalog referenced by a v2 flat feed fails closed for both resolution paths.
+    fs::remove_file(&catalog_path).unwrap();
+    let resolve_err = client.resolve(&pkg_id, None, &linux()).unwrap_err();
+    assert!(
+        matches!(&resolve_err, CoreError::Registry(msg) if msg.contains("missing catalog")),
+        "unexpected resolve error: {resolve_err}"
+    );
+    let graph_err = client
+        .resolve_dependency_graph(&pkg_id, None, &linux(), &BTreeMap::new())
+        .unwrap_err();
+    assert!(
+        matches!(&graph_err, CoreError::Registry(msg) if msg.contains("missing catalog")),
+        "unexpected dependency graph error: {graph_err}"
+    );
+    fs::write(&catalog_path, &saved_catalog).unwrap();
+
+    // A catalog that omits the resolved package also fails closed instead of falling back.
+    let mut feed: FeedDescriptor = serde_json::from_slice(&saved_feed).unwrap();
+    let empty_catalog = encode_catalog_zst(&[]).unwrap();
+    fs::write(&catalog_path, &empty_catalog).unwrap();
+    feed.flat.as_mut().unwrap().catalog_sha256 = vaelget_core::sha256_hex(&empty_catalog);
+    fs::write(&feed_path, serde_json::to_vec_pretty(&feed).unwrap()).unwrap();
+    let resolve_err = client.resolve(&pkg_id, None, &linux()).unwrap_err();
+    assert!(
+        matches!(&resolve_err, CoreError::Registry(msg) if msg.contains("missing catalog entry")),
+        "unexpected resolve error: {resolve_err}"
+    );
+    let graph_err = client
+        .resolve_dependency_graph(&pkg_id, None, &linux(), &BTreeMap::new())
+        .unwrap_err();
+    assert!(
+        matches!(&graph_err, CoreError::Registry(msg) if msg.contains("missing catalog entry")),
+        "unexpected dependency graph error: {graph_err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn set_package_latest_rejects_symlinked_targets_without_modifying_targets() {
+    use std::os::unix::fs::symlink;
+    use vaelget_registry::{index_shard_rel_path, set_package_latest};
+
+    let valid_legacy = "schema_version = 1\nname = \"test\"\n\n[[packages]]\nid = \"sym-pkg\"\nname = \"sym-pkg\"\nkind = \"external\"\nlatest_version = \"2.0.0\"\ntags = []\n";
+    for kind in ["feed.json", "catalog.ndjson.zst", "shard", "registry.toml"] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("feed");
+        init_registry(&root, "test", None).unwrap();
+        for version in ["1.0.0", "2.0.0"] {
+            publish_manifest_value(&root, &external_manifest("sym-pkg", version), false).unwrap();
+        }
+        let pkg_id = id("sym-pkg");
+        let target_rel = match kind {
+            "shard" => index_shard_rel_path(&pkg_id),
+            other => other.to_owned(),
+        };
+        let target_path = root.join(&target_rel);
+        let original = if kind == "registry.toml" {
+            valid_legacy.as_bytes().to_vec()
+        } else {
+            fs::read(&target_path).unwrap()
+        };
+        let outside = tmp
+            .path()
+            .join(format!("outside-{}", kind.replace('.', "-")));
+        fs::write(&outside, &original).unwrap();
+        if fs::symlink_metadata(&target_path).is_ok() {
+            fs::remove_file(&target_path).unwrap();
+        }
+        symlink(&outside, &target_path).unwrap();
+
+        let err = set_package_latest(&root, &pkg_id, "1.0.0").unwrap_err();
+        assert!(
+            matches!(err, CoreError::Registry(_)),
+            "case {kind}: unexpected error: {err:?}"
+        );
+        assert_eq!(
+            fs::read(&outside).unwrap(),
+            original,
+            "case {kind}: symlink target was modified"
+        );
+        assert!(
+            fs::symlink_metadata(&target_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "case {kind}: symlink was replaced"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn set_package_latest_rejects_symlinked_root_ancestor_without_modifying_target() {
+    use std::os::unix::fs::symlink;
+    use vaelget_registry::set_package_latest;
+
+    let tmp = tempdir().unwrap();
+    let real_parent = tmp.path().join("real");
+    let root = real_parent.join("feed");
+    init_registry(&root, "test", None).unwrap();
+    for version in ["1.0.0", "2.0.0"] {
+        publish_manifest_value(&root, &external_manifest("ancestor-pkg", version), false).unwrap();
+    }
+    let pkg_id = id("ancestor-pkg");
+    let feed_before = fs::read(root.join("feed.json")).unwrap();
+    let catalog_before = fs::read(root.join("catalog.ndjson.zst")).unwrap();
+    let linked_parent = tmp.path().join("linked");
+    symlink(&real_parent, &linked_parent).unwrap();
+
+    let err = set_package_latest(&linked_parent.join("feed"), &pkg_id, "1.0.0").unwrap_err();
+    assert!(
+        matches!(err, CoreError::Registry(_)),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(fs::read(root.join("feed.json")).unwrap(), feed_before);
+    assert_eq!(
+        fs::read(root.join("catalog.ndjson.zst")).unwrap(),
+        catalog_before
+    );
+}
+
+#[test]
+fn set_package_latest_rolls_back_partial_writes_on_failure() {
+    use vaelget_registry::{FeedDescriptor, set_package_latest};
+
+    let occupy_temp_names = |dir: &Path, file_name: &str| {
+        for counter in 0..1024u64 {
+            let candidate = dir.join(format!(".{file_name}.tmp-{}-{counter}", std::process::id()));
+            fs::File::create(candidate).unwrap();
+        }
+    };
+
+    // Fail writing feed.json after catalog.ndjson.zst was already replaced: catalog rolls back.
+    {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        init_registry(root, "test", None).unwrap();
+        for version in ["1.0.0", "2.0.0"] {
+            publish_manifest_value(root, &external_manifest("rollback-pkg", version), false)
+                .unwrap();
+        }
+        let pkg_id = id("rollback-pkg");
+        let feed_before = fs::read(root.join("feed.json")).unwrap();
+        let catalog_before = fs::read(root.join("catalog.ndjson.zst")).unwrap();
+        occupy_temp_names(root, "feed.json");
+
+        let err = set_package_latest(root, &pkg_id, "1.0.0").unwrap_err();
+        assert!(
+            matches!(err, CoreError::Registry(_)),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(fs::read(root.join("feed.json")).unwrap(), feed_before);
+        assert_eq!(
+            fs::read(root.join("catalog.ndjson.zst")).unwrap(),
+            catalog_before
+        );
+    }
+
+    // Fail writing registry.toml after catalog + feed were replaced: both roll back.
+    {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        init_registry(root, "test", None).unwrap();
+        for version in ["1.0.0", "2.0.0"] {
+            publish_manifest_value(root, &external_manifest("legacy-pkg", version), false).unwrap();
+        }
+        let legacy = "schema_version = 1\nname = \"test\"\n\n[[packages]]\nid = \"legacy-pkg\"\nname = \"legacy-pkg\"\nkind = \"external\"\nlatest_version = \"2.0.0\"\ntags = []\n";
+        fs::write(root.join("registry.toml"), legacy).unwrap();
+        let pkg_id = id("legacy-pkg");
+        let feed_before = fs::read(root.join("feed.json")).unwrap();
+        let catalog_before = fs::read(root.join("catalog.ndjson.zst")).unwrap();
+        occupy_temp_names(root, "registry.toml");
+
+        let err = set_package_latest(root, &pkg_id, "1.0.0").unwrap_err();
+        assert!(
+            matches!(err, CoreError::Registry(_)),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(fs::read(root.join("feed.json")).unwrap(), feed_before);
+        assert_eq!(
+            fs::read(root.join("catalog.ndjson.zst")).unwrap(),
+            catalog_before
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("registry.toml")).unwrap(),
+            legacy
+        );
+        let feed: FeedDescriptor = serde_json::from_slice(&feed_before).unwrap();
+        assert_eq!(
+            feed.flat.as_ref().unwrap().catalog_sha256,
+            vaelget_core::sha256_hex(&catalog_before)
+        );
+    }
 }
 
 #[cfg(not(feature = "network"))]

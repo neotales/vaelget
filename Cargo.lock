@@ -3773,6 +3773,7 @@ dependencies = [
 name = "vaelget-registry"
 version = "0.0.0-alpha.0"
 dependencies = [
+ "rustix",
  "rustls",
  "semver",
  "serde",

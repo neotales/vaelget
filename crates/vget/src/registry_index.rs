@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use tempfile::tempdir;
-use vaelget_core::{CoreError, Outcome, SigningKeyPair};
+use vaelget_core::{CoreError, Outcome, PackageId, SigningKeyPair};
 use vaelget_manifest::{ManifestFormat, PackageKind, VaelManifest};
 use vaelget_registry::{
     FeedDescriptor, PublishStatus, PublishedVersion, init_registry,
-    publish_manifest_value_idempotent, publish_vpkg_idempotent, sign_feed, update_feed_expiry,
+    publish_manifest_value_idempotent, publish_vpkg_idempotent, set_package_latest, sign_feed,
+    update_feed_expiry,
 };
 use vaelget_script::{
     ConfigOutputKind, ScriptOptions, eval_config_output_file, find_config_script_in_dir,
@@ -61,6 +62,15 @@ pub struct IndexedPackageRecord {
     pub source: String,
 }
 
+/// Record of a package whose catalog `latest` version was updated in this run.
+#[derive(Clone, Debug, Serialize)]
+pub struct LatestUpdateRecord {
+    /// Package identifier.
+    pub id: String,
+    /// New catalog `latest` version.
+    pub latest: String,
+}
+
 /// Summary of a file or directory intentionally skipped during crawling.
 #[derive(Clone, Debug, Serialize)]
 pub struct SkippedCrawlEntry {
@@ -79,6 +89,8 @@ pub struct RegistryIndexReport {
     pub indexed: Vec<IndexedPackageRecord>,
     /// Identical package versions skipped for cron idempotency.
     pub unchanged: Vec<IndexedPackageRecord>,
+    /// Packages whose explicit catalog `latest` was changed in this run.
+    pub latest_updated: Vec<LatestUpdateRecord>,
     /// Non-package entries cleanly ignored during traversal.
     pub skipped: Vec<SkippedCrawlEntry>,
     /// Final feed snapshot version counter.
@@ -117,6 +129,7 @@ pub fn index_directory_into_feed(opts: &RegistryIndexOptions<'_>) -> Outcome<Reg
         excluded_out,
         indexed: Vec::new(),
         unchanged: Vec::new(),
+        latest_updated: Vec::new(),
         skipped: Vec::new(),
     };
     ctx.walk_dir(opts.source, 0)?;
@@ -150,6 +163,7 @@ pub fn index_directory_into_feed(opts: &RegistryIndexOptions<'_>) -> Outcome<Reg
         feed: opts.out.to_string_lossy().into_owned(),
         indexed: ctx.indexed,
         unchanged: ctx.unchanged,
+        latest_updated: ctx.latest_updated,
         skipped: ctx.skipped,
         snapshot_version,
         catalog_sha256,
@@ -163,6 +177,7 @@ struct CrawlContext<'a> {
     excluded_out: PathBuf,
     indexed: Vec<IndexedPackageRecord>,
     unchanged: Vec<IndexedPackageRecord>,
+    latest_updated: Vec<LatestUpdateRecord>,
     skipped: Vec<SkippedCrawlEntry>,
 }
 
@@ -216,21 +231,69 @@ impl CrawlContext<'_> {
                 self.publish_evaluated_manifest(dir, cfg_path, *manifest)?;
             }
             ConfigOutputKind::Bundle(bundle) => {
+                let latest_package_id = if let Some(ref _latest_ver) = bundle.latest {
+                    let mut ids = BTreeSet::new();
+                    for entry in &bundle.packages {
+                        ids.insert(entry.manifest.package.id.as_str().to_owned());
+                    }
+                    if ids.len() != 1 {
+                        return Err(CoreError::Manifest(format!(
+                            "bundle with explicit `latest` must contain a single package id (found: {})",
+                            ids.into_iter().collect::<Vec<_>>().join(", ")
+                        )));
+                    }
+                    let id_str = ids.into_iter().next().expect("single id exists");
+                    Some(PackageId::new(&id_str)?)
+                } else {
+                    None
+                };
                 let stage = tempdir()?;
                 for entry in &bundle.packages {
-                    let vpkg_path = stage.path().join(format!(
-                        "{}-{}.vpkg",
-                        entry.manifest.package.id, entry.manifest.package.version
-                    ));
-                    build_bundle_vpkg(dir, entry, &vpkg_path)?;
-                    if self.opts.sign_packages
-                        && let Some(key) = self.opts.sign_key
-                    {
-                        sign_artifact_file(&vpkg_path, key, None)?;
+                    match entry.manifest.package.kind {
+                        PackageKind::Package => {
+                            let vpkg_path = stage.path().join(format!(
+                                "{}-{}.vpkg",
+                                entry.manifest.package.id, entry.manifest.package.version
+                            ));
+                            build_bundle_vpkg(dir, entry, &vpkg_path)?;
+                            if self.opts.sign_packages
+                                && let Some(key) = self.opts.sign_key
+                            {
+                                sign_artifact_file(&vpkg_path, key, None)?;
+                            }
+                            let status = publish_vpkg_idempotent(
+                                self.opts.out,
+                                &vpkg_path,
+                                self.opts.force,
+                            )?;
+                            self.record_status(
+                                entry.manifest.package.id.as_str(),
+                                status,
+                                cfg_path,
+                            );
+                        }
+                        PackageKind::External | PackageKind::Meta => {
+                            let status = publish_manifest_value_idempotent(
+                                self.opts.out,
+                                &entry.manifest,
+                                self.opts.force,
+                            )?;
+                            self.record_status(
+                                entry.manifest.package.id.as_str(),
+                                status,
+                                cfg_path,
+                            );
+                        }
                     }
-                    let status =
-                        publish_vpkg_idempotent(self.opts.out, &vpkg_path, self.opts.force)?;
-                    self.record_status(entry.manifest.package.id.as_str(), status, cfg_path);
+                }
+                if let (Some(pkg_id), Some(latest_ver)) =
+                    (latest_package_id.as_ref(), bundle.latest.as_ref())
+                    && set_package_latest(self.opts.out, pkg_id, latest_ver)?
+                {
+                    self.latest_updated.push(LatestUpdateRecord {
+                        id: pkg_id.as_str().to_owned(),
+                        latest: latest_ver.clone(),
+                    });
                 }
                 if let Some(ref meta) = bundle.meta {
                     let status =
