@@ -179,6 +179,7 @@ fn path_safety_rejects_traversal_and_reserved_names() {
     assert!(validate_safe_label("ok\nbad", "name", 64).is_err());
 }
 
+#[cfg(feature = "signing")]
 #[test]
 fn signing_round_trip_and_tamper_rejection() {
     use vaelget_core::{SigningKeyPair, VerifyingKey, verify_envelope_against_keys};

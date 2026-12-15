@@ -17,12 +17,25 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.0.0-alpha.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.100.0"
 repository = "https://github.com/neotales/vaelget"
+homepage = "https://github.com/neotales/vaelget"
 authors = ["NeoTales", "x0craft"]
+
+[workspace.dependencies]
+vaelget-core = { path = "crates/vaelget-core", version = "0.0.0-alpha.0" }
+vaelget-config = { path = "crates/vaelget-config", version = "0.0.0-alpha.0" }
+vaelget-state = { path = "crates/vaelget-state", version = "0.0.0-alpha.0" }
+vaelget-manifest = { path = "crates/vaelget-manifest", version = "0.0.0-alpha.0" }
+vaelget-script = { path = "crates/vaelget-script", version = "0.0.0-alpha.0" }
+vaelget-installer = { path = "crates/vaelget-installer", version = "0.0.0-alpha.0" }
+vaelget-env = { path = "crates/vaelget-env", version = "0.0.0-alpha.0" }
+vaelget-vpkg = { path = "crates/vaelget-vpkg", version = "0.0.0-alpha.0" }
+vaelget-registry = { path = "crates/vaelget-registry", version = "0.0.0-alpha.0" }
+vaelget-ospm = { path = "crates/vaelget-ospm", version = "0.0.0-alpha.0" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -30,3 +43,6 @@ missing_docs = "warn"
 
 [workspace.lints.clippy]
 all = "warn"
+
+[workspace.lints.cargo]
+redundant_homepage = "allow"

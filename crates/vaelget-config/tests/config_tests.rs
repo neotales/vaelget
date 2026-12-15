@@ -635,6 +635,7 @@ desktop_shortcuts = false
     );
 }
 
+#[cfg(feature = "signing")]
 #[test]
 fn trust_policy_scopes_and_reboot_category() {
     use vaelget_config::parse_vaelget_config;
@@ -664,6 +665,7 @@ packages = ["exact", "prefix-*"]
     assert!(parse_vaelget_config(&text.replace("vaelget-ed25519:", "invalid:")).is_err());
 }
 
+#[cfg(feature = "signing")]
 #[test]
 fn empty_trust_scope_is_unrestricted_but_patterns_are_scoped() {
     let key = vaelget_core::SigningKeyPair::generate()
@@ -685,4 +687,18 @@ fn empty_trust_scope_is_unrestricted_but_patterns_are_scoped() {
             allowed
         );
     }
+}
+
+#[cfg(not(feature = "signing"))]
+#[test]
+fn trusted_keys_fail_closed_without_signing_feature() {
+    use vaelget_config::parse_vaelget_config;
+    let text = r#"[trust]
+[[trust.trusted_keys]]
+name = "release"
+public_key = "vaelget-ed25519:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+packages = ["exact"]
+"#;
+    let err = parse_vaelget_config(text).unwrap_err();
+    assert_eq!(err.code(), "UNSUPPORTED");
 }

@@ -6,11 +6,14 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(feature = "archive-gzip")]
 use flate2::read::GzDecoder;
 use tar::Archive;
 use vaelget_core::{CoreError, Outcome, validate_relative_path};
 use vaelget_manifest::ArchiveFormat;
+#[cfg(feature = "archive-xz")]
 use xz2::read::XzDecoder;
+#[cfg(feature = "archive-zip")]
 use zip::ZipArchive;
 
 use crate::safety::{
@@ -227,46 +230,88 @@ pub fn extract_archive_file_with_options(
             budget,
             sink,
         ),
-        ArchiveFormat::TarGz => extract_tar(
-            GzDecoder::new(BufReader::new(file)),
-            compressed_len,
-            strip_components,
-            members,
-            allow_relative_symlinks,
-            budget,
-            sink,
-        ),
-        ArchiveFormat::TarZst => {
-            let dec = zstd::stream::read::Decoder::new(BufReader::new(file))
-                .map_err(|e| CoreError::Archive(format!("zstd init failed: {e}")))?;
-            extract_tar(
-                dec,
-                compressed_len,
-                strip_components,
-                members,
-                allow_relative_symlinks,
-                budget,
-                sink,
-            )
+        ArchiveFormat::TarGz => {
+            #[cfg(feature = "archive-gzip")]
+            {
+                extract_tar(
+                    GzDecoder::new(BufReader::new(file)),
+                    compressed_len,
+                    strip_components,
+                    members,
+                    allow_relative_symlinks,
+                    budget,
+                    sink,
+                )
+            }
+            #[cfg(not(feature = "archive-gzip"))]
+            {
+                Err(CoreError::Unsupported(
+                    "archive format requires the `archive-gzip` feature on `vaelget-installer`",
+                ))
+            }
         }
-        ArchiveFormat::TarXz => extract_tar(
-            XzDecoder::new(BufReader::new(file)),
-            compressed_len,
-            strip_components,
-            members,
-            allow_relative_symlinks,
-            budget,
-            sink,
-        ),
-        ArchiveFormat::Zip => extract_zip(
-            file,
-            compressed_len,
-            strip_components,
-            members,
-            allow_relative_symlinks,
-            budget,
-            sink,
-        ),
+        ArchiveFormat::TarZst => {
+            #[cfg(feature = "archive-zstd")]
+            {
+                let dec = zstd::stream::read::Decoder::new(BufReader::new(file))
+                    .map_err(|e| CoreError::Archive(format!("zstd init failed: {e}")))?;
+                extract_tar(
+                    dec,
+                    compressed_len,
+                    strip_components,
+                    members,
+                    allow_relative_symlinks,
+                    budget,
+                    sink,
+                )
+            }
+            #[cfg(not(feature = "archive-zstd"))]
+            {
+                Err(CoreError::Unsupported(
+                    "archive format requires the `archive-zstd` feature on `vaelget-installer`",
+                ))
+            }
+        }
+        ArchiveFormat::TarXz => {
+            #[cfg(feature = "archive-xz")]
+            {
+                extract_tar(
+                    XzDecoder::new(BufReader::new(file)),
+                    compressed_len,
+                    strip_components,
+                    members,
+                    allow_relative_symlinks,
+                    budget,
+                    sink,
+                )
+            }
+            #[cfg(not(feature = "archive-xz"))]
+            {
+                Err(CoreError::Unsupported(
+                    "archive format requires the `archive-xz` feature on `vaelget-installer`",
+                ))
+            }
+        }
+        ArchiveFormat::Zip => {
+            #[cfg(feature = "archive-zip")]
+            {
+                extract_zip(
+                    file,
+                    compressed_len,
+                    strip_components,
+                    members,
+                    allow_relative_symlinks,
+                    budget,
+                    sink,
+                )
+            }
+            #[cfg(not(feature = "archive-zip"))]
+            {
+                Err(CoreError::Unsupported(
+                    "archive format requires the `archive-zip` feature on `vaelget-installer`",
+                ))
+            }
+        }
     }
 }
 
@@ -385,6 +430,7 @@ fn extract_tar<R: Read>(
     materialize_pending_symlinks(&pending_symlinks, &extracted_regular_files, sink)
 }
 
+#[cfg(feature = "archive-zip")]
 fn extract_zip(
     file: File,
     compressed_len: u64,

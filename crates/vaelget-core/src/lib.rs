@@ -6,6 +6,7 @@ pub mod checksum;
 pub mod env;
 pub mod journal;
 pub mod path_safety;
+#[cfg(feature = "signing")]
 pub mod signing;
 pub mod target;
 
@@ -25,6 +26,7 @@ pub use path_safety::{
     validate_extension, validate_filename, validate_mime_type, validate_process_name,
     validate_registry_subkey, validate_relative_path, validate_safe_label, validate_service_name,
 };
+#[cfg(feature = "signing")]
 pub use signing::{
     FeedSignatureFile, SignatureBundle, SignatureEnvelope, SigningKeyPair, VerifyingKey,
     verify_envelope_against_keys, verify_feed_signatures,
@@ -391,6 +393,7 @@ impl fmt::Display for SafeRoot {
 
 /// Stable failure categories across Vaelget crates.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum CoreError {
     /// Invalid package, provider, or target identifier.
     InvalidIdentity(&'static str),
@@ -452,6 +455,29 @@ pub enum CoreError {
 }
 
 impl CoreError {
+    /// Returns a stable machine-readable code for this error.
+    ///
+    /// Variants carrying their own `code` field return it verbatim; other
+    /// variants return their canonical category code.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidIdentity(_) => "INVALID_IDENTITY",
+            Self::InvalidPath(_) => "INVALID_PATH",
+            Self::Config { code, .. } => code,
+            Self::Manifest(_) => "MANIFEST",
+            Self::Archive(_) => "ARCHIVE",
+            Self::ChecksumMismatch { .. } => "CHECKSUM_MISMATCH",
+            Self::Script(_) => "SCRIPT",
+            Self::Installer(_) => "INSTALLER",
+            Self::Registry(_) => "REGISTRY",
+            Self::StateStore { code, .. } => code,
+            Self::CompensationFailed { .. } => "COMPENSATION_FAILED",
+            Self::ProviderFailure { code, .. } => code,
+            Self::Unsupported(_) => "UNSUPPORTED",
+            Self::Io(_) => "IO",
+        }
+    }
+
     /// Creates a provider failure without an underlying cause.
     pub fn provider_failure(code: &'static str, message: impl Into<String>) -> Self {
         Self::ProviderFailure {
@@ -530,6 +556,20 @@ impl From<std::io::Error> for CoreError {
 /// Result alias returned by Vaelget core and library operations.
 pub type Outcome<T> = Result<T, CoreError>;
 
+/// Convenient re-exports of the most commonly used core contracts.
+pub mod prelude {
+    pub use super::{
+        CoreError, EnvPathRoot, EnvVarOp, InstallJournal, InstallScope, InstalledVersion,
+        MemoryJournal, Outcome, PackageId, PackageIdentity, PackageTarget, ProviderId, SafeRoot,
+        TargetArch, TargetOs, TargetTriple,
+    };
+    #[cfg(feature = "signing")]
+    pub use super::{
+        FeedSignatureFile, SignatureBundle, SignatureEnvelope, SigningKeyPair, VerifyingKey,
+        verify_envelope_against_keys, verify_feed_signatures,
+    };
+}
+
 #[cfg(test)]
 mod error_tests {
     use super::CoreError;
@@ -553,5 +593,55 @@ mod error_tests {
             CoreError::CompensationFailed { compensation, .. }
                 if compensation.to_string() == "restore failed"
         ));
+    }
+
+    #[test]
+    fn error_code_is_stable_across_variants() {
+        assert_eq!(CoreError::InvalidIdentity("x").code(), "INVALID_IDENTITY");
+        assert_eq!(CoreError::InvalidPath("x".into()).code(), "INVALID_PATH");
+        assert_eq!(
+            CoreError::Config {
+                code: "CONFIG_INVALID",
+                message: "x".into(),
+            }
+            .code(),
+            "CONFIG_INVALID"
+        );
+        assert_eq!(CoreError::Manifest("x".into()).code(), "MANIFEST");
+        assert_eq!(CoreError::Archive("x".into()).code(), "ARCHIVE");
+        assert_eq!(
+            CoreError::ChecksumMismatch {
+                expected: "a".into(),
+                actual: "b".into(),
+            }
+            .code(),
+            "CHECKSUM_MISMATCH"
+        );
+        assert_eq!(CoreError::Script("x".into()).code(), "SCRIPT");
+        assert_eq!(CoreError::Installer("x".into()).code(), "INSTALLER");
+        assert_eq!(CoreError::Registry("x".into()).code(), "REGISTRY");
+        assert_eq!(
+            CoreError::StateStore {
+                code: "STATE_CORRUPT",
+                message: "x",
+                source: Box::new(std::io::Error::other("db")),
+            }
+            .code(),
+            "STATE_CORRUPT"
+        );
+        assert_eq!(
+            CoreError::CompensationFailed {
+                source: Box::new(std::io::Error::other("a")),
+                compensation: Box::new(std::io::Error::other("b")),
+            }
+            .code(),
+            "COMPENSATION_FAILED"
+        );
+        assert_eq!(
+            CoreError::provider_failure("PROVIDER_EXEC", "x").code(),
+            "PROVIDER_EXEC"
+        );
+        assert_eq!(CoreError::Unsupported("x").code(), "UNSUPPORTED");
+        assert_eq!(CoreError::Io(std::io::Error::other("x")).code(), "IO");
     }
 }

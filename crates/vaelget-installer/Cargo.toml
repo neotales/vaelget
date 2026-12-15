@@ -6,39 +6,50 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+homepage.workspace = true
 authors.workspace = true
+readme = "README.md"
+keywords = ["installer", "archive", "extraction", "rollback"]
+categories = ["command-line-utilities", "os"]
 
 [features]
-default = ["vpkg", "script", "network"]
+default = ["vpkg", "script", "network", "archive-gzip", "archive-xz", "archive-zip", "archive-zstd"]
 vpkg = ["dep:vaelget-vpkg"]
 script = ["dep:vaelget-script"]
-network = ["dep:ureq"]
+network = ["dep:ureq", "dep:rustls"]
+archive-gzip = ["dep:flate2"]
+archive-xz = ["dep:xz2"]
+archive-zip = ["dep:zip"]
+archive-zstd = ["dep:zstd"]
 
 [dependencies]
-flate2 = "1"
+flate2 = { version = "1", optional = true }
 neotales-exec = "0.1.2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 tar = "0.4"
 tempfile = "3"
-ureq = { version = "3.5", default-features = false, features = ["rustls"], optional = true }
-vaelget-config = { path = "../vaelget-config" }
-vaelget-env = { path = "../vaelget-env" }
-vaelget-core = { path = "../vaelget-core" }
-vaelget-manifest = { path = "../vaelget-manifest" }
-vaelget-script = { path = "../vaelget-script", optional = true }
-vaelget-vpkg = { path = "../vaelget-vpkg", optional = true }
-xz2 = "0.1"
-zip = { version = "9.9", default-features = false, features = ["deflate"] }
-zstd = "0.14"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"], optional = true }
+vaelget-config = { workspace = true }
+vaelget-env = { workspace = true }
+vaelget-core = { workspace = true }
+vaelget-manifest = { workspace = true }
+vaelget-script = { path = "../vaelget-script", version = "0.0.0-alpha.0", optional = true }
+vaelget-vpkg = { path = "../vaelget-vpkg", version = "0.0.0-alpha.0", optional = true }
+xz2 = { version = "0.1", optional = true }
+zip = { version = "9.9", default-features = false, features = ["deflate"], optional = true }
+zstd = { version = "0.14", optional = true }
 
 [dev-dependencies]
-vaelget-state = { path = "../vaelget-state" }
+flate2 = "1"
+vaelget-state = { workspace = true }
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", default-features = false, features = ["fs"] }
+rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1"

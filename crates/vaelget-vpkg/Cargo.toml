@@ -6,14 +6,18 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+homepage.workspace = true
 authors.workspace = true
+readme = "README.md"
+keywords = ["archive", "packaging", "checksum", "compression"]
+categories = ["compression", "command-line-utilities"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tar = "0.4"
-vaelget-core = { path = "../vaelget-core" }
-vaelget-manifest = { path = "../vaelget-manifest" }
+vaelget-core = { workspace = true }
+vaelget-manifest = { workspace = true }
 zstd = "0.14"
 
 [dev-dependencies]

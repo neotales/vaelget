@@ -6,7 +6,11 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+homepage.workspace = true
 authors.workspace = true
+readme = "README.md"
+keywords = ["manifest", "schema", "packages", "installer"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 semver = "1"
@@ -14,7 +18,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
 toml = "1.2"
-vaelget-core = { path = "../vaelget-core" }
+vaelget-core = { path = "../vaelget-core", version = "0.0.0-alpha.0", default-features = false }
 
 [lints]
 workspace = true

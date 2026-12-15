@@ -6,14 +6,18 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+homepage.workspace = true
 authors.workspace = true
+readme = "README.md"
+keywords = ["javascript", "installer", "scripting", "quickjs"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
-vaelget-core = { path = "../vaelget-core" }
-vaelget-manifest = { path = "../vaelget-manifest" }
+vaelget-core = { path = "../vaelget-core", version = "0.0.0-alpha.0", default-features = false }
+vaelget-manifest = { workspace = true }
 vaeljs-lite-core = { version = "=0.0.0-alpha.18", default-features = false, features = [
     "virtual-fs",
     "typescript",

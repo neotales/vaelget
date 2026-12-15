@@ -1214,12 +1214,28 @@ pub trait AurRpcTransport: Send + Sync + std::fmt::Debug {
 #[derive(Clone, Debug, Default)]
 pub struct UreqAurTransport;
 
+/// Returns the `ring` crypto provider for `rustls`.
+///
+/// Intentionally uses the deprecated `rustls::crypto::ring::default_provider()`:
+/// this keeps `vaelget-ospm` (like `vaelget-registry` and `vaelget-installer`)
+/// free of `aws-lc-sys`/CMake/NASM build dependencies for lightweight
+/// embedders, accepting the lack of PQ TLS key exchange until a
+/// non-`aws-lc-sys` PQ provider is available.
+#[allow(deprecated)]
+fn ring_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 impl AurRpcTransport for UreqAurTransport {
     fn get_json(&self, url: &str) -> Result<String, AdapterError> {
         if !url.starts_with("https://aur.archlinux.org/") {
             return Err(AdapterError::Http("refusing non-AUR HTTPS URL".to_owned()));
         }
+        let tls = ureq::tls::TlsConfig::builder()
+            .unversioned_rustls_crypto_provider(ring_crypto_provider())
+            .build();
         let config = ureq::Agent::config_builder()
+            .tls_config(tls)
             .timeout_global(Some(Duration::from_secs(20)))
             .max_redirects(0)
             .build();

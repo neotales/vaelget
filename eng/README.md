@@ -12,13 +12,7 @@ Run the same gates CI runs:
 ./eng/ci.sh
 ```
 
-`ci.sh` runs, in order:
-
-1. `cargo fmt --all -- --check`
-2. `cargo clippy --workspace --all-targets -- -D warnings`
-3. `cargo clippy -p vaelget-installer --no-default-features --features vpkg --all-targets -- -D warnings`
-4. `cargo test -p vaelget-installer --no-default-features --features vpkg`
-5. `cargo test --workspace`
+`ci.sh` is the authoritative gate list — read it directly rather than relying on a summary here. It runs `cargo fmt --all -- --check`, workspace and feature-reduced `cargo clippy ... -- -D warnings` variants, feature-reduced test runs, and finally `cargo test --workspace`.
 
 Set `CARGO_NET_OFFLINE=true` to pass `--offline` to every Cargo invocation.
 
@@ -37,7 +31,7 @@ Installers below).
 ## Installers
 
 The repository root ships `latest.txt`, which names the current release
-(`v0.1.0`, matching the workspace version in `Cargo.toml`). The release
+(`v0.0.0-alpha.0`, matching the workspace version in `Cargo.toml`). The release
 workflow verifies that `latest.txt` matches the tag before it builds.
 
 `install.sh` runs under bash on Linux, macOS, and Git Bash on Windows.
