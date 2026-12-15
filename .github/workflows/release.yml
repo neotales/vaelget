@@ -1,0 +1,435 @@
+name: Release
+
+# The default matrix in atlas/standards/binary-releases.md has 13 cells.
+# Three cells are explicitly omitted from this release pipeline because
+# vaeljs-quickjs-sys 0.0.0-alpha.0 lacks pregenerated bindings for them:
+#   - windows-amd32 (i686-pc-windows-msvc)
+#   - linux-amd32-musl (i686-unknown-linux-musl)
+#   - linux-arm32-musl (armv7-unknown-linux-musleabihf)
+# Everything else in the default matrix (10 targets) is built below.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_TOOLCHAIN: "1.100.0"
+
+jobs:
+  verify:
+    name: Verify (${{ github.ref_name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Verify release tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git fetch --force --no-tags origin "+refs/tags/${TAG}:refs/tags/${TAG}"
+          test "$(git cat-file -t "${TAG}")" = "tag"
+          test "$(git rev-parse "${TAG}^{commit}")" = "${GITHUB_SHA}"
+          git fetch --no-tags origin \
+            "+refs/heads/dev:refs/remotes/origin/dev" \
+            "+refs/heads/prototypes:refs/remotes/origin/prototypes"
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/dev \
+               && ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/prototypes; then
+            echo "${GITHUB_SHA} is not an ancestor of origin/dev or origin/prototypes" >&2
+            exit 1
+          fi
+          version="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p}' Cargo.toml | head -n 1)"
+          test -n "${version}"
+          test "${version}" = "${TAG#v}"
+          latest="$(tr -d '\r\n' < latest.txt)"
+          test "${latest}" = "${TAG}"
+
+      - name: Install Rust 1.100.0
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.0"
+          components: clippy, rustfmt
+
+      - name: Run quality gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./eng/ci.sh
+
+      - name: Download gitleaks
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="8.30.1"
+          expected_sha256="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+          archive="gitleaks_${version}_linux_x64.tar.gz"
+          curl -fsSL -o "${archive}" "https://github.com/gitleaks/gitleaks/releases/download/v${version}/${archive}"
+          printf '%s  %s\n' "${expected_sha256}" "${archive}" | sha256sum -c -
+          tar -xzf "${archive}" gitleaks
+
+      - name: Scan repository history
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gitleaks git --no-banner --redact .
+
+  build:
+    name: Build (${{ matrix.label }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-amd64-glibc
+            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+            archive: tar.gz
+            cross: ""
+          - label: linux-amd64-musl
+            target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            archive: tar.gz
+            cross: musl
+          - label: linux-amd32-glibc
+            target: i686-unknown-linux-gnu
+            runner: ubuntu-24.04
+            archive: tar.gz
+            cross: i686
+          - label: linux-arm32-glibc
+            target: armv7-unknown-linux-gnueabihf
+            runner: ubuntu-24.04
+            archive: tar.gz
+            cross: armv7
+          - label: linux-arm64-glibc
+            target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            archive: tar.gz
+            cross: ""
+          - label: linux-arm64-musl
+            target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            archive: tar.gz
+            cross: musl
+          - label: windows-amd64
+            target: x86_64-pc-windows-msvc
+            runner: windows-2025
+            archive: zip
+            cross: ""
+          - label: windows-arm64
+            target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+            archive: zip
+            cross: ""
+          - label: macos-amd64
+            target: x86_64-apple-darwin
+            runner: macos-15-intel
+            archive: tar.gz
+            cross: ""
+          - label: macos-arm64
+            target: aarch64-apple-darwin
+            runner: macos-15
+            archive: tar.gz
+            cross: ""
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - name: Harden runner
+        if: runner.os == 'Linux'
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install Linux cross and musl toolchains
+        if: runner.os == 'Linux' && matrix.cross != ''
+        shell: bash
+        env:
+          MATRIX_CROSS: ${{ matrix.cross }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          case "${MATRIX_CROSS}" in
+            musl)
+              sudo apt-get install -y musl-tools qemu-user
+              ;;
+            i686)
+              sudo apt-get install -y gcc-i686-linux-gnu libc6-dev-i386-cross qemu-user
+              ;;
+            armv7)
+              sudo apt-get install -y gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user
+              ;;
+            *)
+              echo "unexpected cross value: ${MATRIX_CROSS}" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Install Rust 1.100.0
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.0"
+          components: clippy, rustfmt
+
+      - name: Add Rust target
+        shell: bash
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          rustup target add "${MATRIX_TARGET}"
+
+      - name: Determine version
+        shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          if [ "${REF_TYPE}" = "tag" ]; then
+            version="${REF_NAME#v}"
+          else
+            version="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p}' Cargo.toml | head -n 1)"
+          fi
+          test -n "${version}"
+          echo "VERSION=${version}" >> "${GITHUB_ENV}"
+
+      - name: Fetch locked dependencies
+        shell: bash
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if cargo fetch --locked --target "${MATRIX_TARGET}"; then
+              break
+            fi
+            if [ "${attempt}" -eq 3 ]; then
+              echo "cargo fetch --locked failed after 3 attempts" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+
+      - name: Build release binaries
+        shell: bash
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+          MATRIX_CROSS: ${{ matrix.cross }}
+        run: |
+          set -euo pipefail
+          target_lower="${MATRIX_TARGET//-/_}"
+          target_lower="${target_lower//./_}"
+          target_env="$(printf '%s' "${target_lower}" | tr 'a-z' 'A-Z')"
+          case "${MATRIX_CROSS}" in
+            musl)
+              export "CC_${target_lower}=musl-gcc"
+              export "AR_${target_lower}=ar"
+              export "CARGO_TARGET_${target_env}_LINKER=musl-gcc"
+              ;;
+            i686)
+              export "CC_${target_lower}=i686-linux-gnu-gcc"
+              export "AR_${target_lower}=i686-linux-gnu-ar"
+              export "CARGO_TARGET_${target_env}_LINKER=i686-linux-gnu-gcc"
+              ;;
+            armv7)
+              export "CC_${target_lower}=arm-linux-gnueabihf-gcc"
+              export "AR_${target_lower}=arm-linux-gnueabihf-ar"
+              export "CARGO_TARGET_${target_env}_LINKER=arm-linux-gnueabihf-gcc"
+              ;;
+          esac
+          cargo build --locked --release --target "${MATRIX_TARGET}" -p vget -p vpm
+
+      - name: Package release archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          MATRIX_LABEL: ${{ matrix.label }}
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          stage_dir="$(mktemp -d)"
+          cp "target/${MATRIX_TARGET}/release/vget" "${stage_dir}/vget"
+          cp "target/${MATRIX_TARGET}/release/vpm" "${stage_dir}/vpm"
+          cp README.md LICENSE.md "${stage_dir}/"
+          chmod +x "${stage_dir}/vget" "${stage_dir}/vpm"
+          tar -czf "dist/vaelget-${VERSION}-${MATRIX_LABEL}.tar.gz" \
+            -C "${stage_dir}" vget vpm README.md LICENSE.md
+
+      - name: Package release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          MATRIX_LABEL: ${{ matrix.label }}
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $stageDir = Join-Path ([System.IO.Path]::GetTempPath()) "vaelget-$env:MATRIX_LABEL"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item "target\$env:MATRIX_TARGET\release\vget.exe" $stageDir
+          Copy-Item "target\$env:MATRIX_TARGET\release\vpm.exe" $stageDir
+          Copy-Item README.md $stageDir
+          Copy-Item LICENSE.md $stageDir
+          $archive = "dist\vaelget-$env:VERSION-$env:MATRIX_LABEL.zip"
+          Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath $archive -Force
+
+      - name: Smoke-test unpacked archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          MATRIX_CROSS: ${{ matrix.cross }}
+          MATRIX_LABEL: ${{ matrix.label }}
+        run: |
+          set -euo pipefail
+          smoke_dir="$(mktemp -d)"
+          tar -xzf "dist/vaelget-${VERSION}-${MATRIX_LABEL}.tar.gz" -C "${smoke_dir}"
+          runner_cmd=()
+          case "${MATRIX_CROSS}" in
+            i686)
+              runner_cmd=(qemu-i386 -L /usr/i686-linux-gnu)
+              ;;
+            armv7)
+              runner_cmd=(qemu-arm -L /usr/arm-linux-gnueabihf)
+              ;;
+          esac
+          vget_version="$("${runner_cmd[@]}" "${smoke_dir}/vget" --version)"
+          case "${vget_version}" in
+            *"${VERSION}"*) ;;
+            *) echo "vget --version output lacks ${VERSION}: ${vget_version}" >&2; exit 1 ;;
+          esac
+          vpm_version="$("${runner_cmd[@]}" "${smoke_dir}/vpm" --version)"
+          case "${vpm_version}" in
+            *"${VERSION}"*) ;;
+            *) echo "vpm --version output lacks ${VERSION}: ${vpm_version}" >&2; exit 1 ;;
+          esac
+          "${runner_cmd[@]}" "${smoke_dir}/vget" validate examples/machine-dsc/vaelenv.yaml --section packages
+          rendered="$("${runner_cmd[@]}" "${smoke_dir}/vget" render examples/machine-dsc/vaelenv.yaml --section packages --format json)"
+          case "${rendered}" in
+            *'"ripgrep"'*) ;;
+            *) echo "rendered output lacks \"ripgrep\": ${rendered}" >&2; exit 1 ;;
+          esac
+
+      - name: Smoke-test unpacked archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          MATRIX_LABEL: ${{ matrix.label }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $smokeDir = Join-Path ([System.IO.Path]::GetTempPath()) "vaelget-smoke-$env:MATRIX_LABEL"
+          New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
+          Expand-Archive -Path "dist\vaelget-$env:VERSION-$env:MATRIX_LABEL.zip" -DestinationPath $smokeDir -Force
+          $vgetVersion = & (Join-Path $smokeDir 'vget.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw "vget --version failed" }
+          if ($vgetVersion -notlike "*$env:VERSION*") { throw "vget --version output lacks $env:VERSION" }
+          $vpmVersion = & (Join-Path $smokeDir 'vpm.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw "vpm --version failed" }
+          if ($vpmVersion -notlike "*$env:VERSION*") { throw "vpm --version output lacks $env:VERSION" }
+          & (Join-Path $smokeDir 'vget.exe') validate examples/machine-dsc/vaelenv.yaml --section packages
+          if ($LASTEXITCODE -ne 0) { throw "vget validate failed" }
+          $rendered = & (Join-Path $smokeDir 'vget.exe') render examples/machine-dsc/vaelenv.yaml --section packages --format json
+          if ($LASTEXITCODE -ne 0) { throw "vget render failed" }
+          if (($rendered -join "`n") -notlike '*"ripgrep"*') { throw "rendered output lacks ripgrep" }
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.label }}
+          path: dist/vaelget-*
+          retention-days: 7
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download release archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Stage release assets and generate checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          cp install.sh install.ps1 release-assets/
+          cp artifacts/vaelget-* release-assets/
+          count="$(find release-assets -maxdepth 1 -name 'vaelget-*' -type f | wc -l)"
+          count="$(printf '%s' "${count}" | tr -d ' ')"
+          if [ "${count}" != "10" ]; then
+            echo "expected exactly 10 release archives, found ${count}" >&2
+            find release-assets -maxdepth 1 -type f -print >&2
+            exit 1
+          fi
+          test -f release-assets/install.sh
+          test -f release-assets/install.ps1
+          cd release-assets
+          LC_ALL=C sha256sum vaelget-* install.sh install.ps1 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release-assets/*
+
+      - name: Create GitHub release
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "GitHub release for ${TAG} already exists; refusing to overwrite it" >&2
+            exit 1
+          fi
+          release_args=(--title "${TAG}" --notes-from-tag)
+          if [[ "${TAG}" == *-* ]]; then
+            release_args+=(--prerelease)
+          fi
+          gh release create "${TAG}" release-assets/* "${release_args[@]}"
