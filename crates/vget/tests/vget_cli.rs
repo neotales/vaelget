@@ -3185,6 +3185,7 @@ fn uninstall_dry_run_all_versions_update_alias_dependency_upgrade_and_windows_en
     assert!(err_txt.contains("--all-versions"), "{err_txt}");
     assert!(err_txt.contains("--version"), "{err_txt}");
 
+    let shim_name = if cfg!(windows) { "tool.cmd" } else { "tool" };
     for flag in ["-a", "--all"] {
         let dry_sbs = Command::new(vget_bin())
             .arg("--root")
@@ -3193,7 +3194,7 @@ fn uninstall_dry_run_all_versions_update_alias_dependency_upgrade_and_windows_en
             .output()
             .unwrap();
         assert!(dry_sbs.status.success(), "dry-run {flag} failed");
-        assert!(root.join("user/bin/tool").is_file());
+        assert!(root.join("user").join("bin").join(shim_name).is_file());
     }
 
     let rem_sbs = Command::new(vget_bin())
@@ -3207,7 +3208,7 @@ fn uninstall_dry_run_all_versions_update_alias_dependency_upgrade_and_windows_en
         "uninstall --all-versions failed: {}",
         String::from_utf8_lossy(&rem_sbs.stderr)
     );
-    assert!(!root.join("user/bin/tool").exists());
+    assert!(!root.join("user").join("bin").join(shim_name).exists());
 
     // 7. `vget --os windows env` defaults to PowerShell output and `which` resolves `.exe`, `.cmd`, `.bat`.
     let win_bin_dir = tmp.path().join("win-bin-pkg");
@@ -3400,6 +3401,7 @@ fn registry_index_crawls_examples_with_cron_idempotency_and_signed_feed_verifica
     let install_out = Command::new(vget_bin())
         .arg("--root")
         .arg(&sandbox)
+        .args(["--os", "linux", "--arch", "x86_64"])
         .arg("--registry")
         .arg(&feed_dir)
         .arg("--feed-pubkey")
@@ -3720,7 +3722,12 @@ packages:
         .collect();
     let expected_bin = f
         .root
-        .join("vael/installs/vpkg/local-tool/1.0.0/bin")
+        .join("vael")
+        .join("installs")
+        .join("vpkg")
+        .join("local-tool")
+        .join("1.0.0")
+        .join("bin")
         .to_string_lossy()
         .into_owned();
     assert!(
@@ -3844,11 +3851,12 @@ deploy:
     );
     assert_eq!(result["status"], "reboot_required");
     // Automatic continuation carries the section.
+    // Unix shells use the unquoted form; Windows PowerShell quoting
+    // single-quotes each argument that needs quoting.
+    let resume_command = result["resume_command"].as_str().unwrap();
     assert!(
-        result["resume_command"]
-            .as_str()
-            .unwrap()
-            .contains("--section deploy.packages"),
+        resume_command.contains("--section deploy.packages")
+            || resume_command.contains("'--section' 'deploy.packages'"),
         "{}",
         result["resume_command"]
     );
@@ -3907,7 +3915,12 @@ fn empty_project_env_has_no_path_entries_and_installed_project_only_version_bin(
     ]);
     let expected = f
         .root
-        .join("vael/installs/vpkg/local-tool/1.0.0/bin")
+        .join("vael")
+        .join("installs")
+        .join("vpkg")
+        .join("local-tool")
+        .join("1.0.0")
+        .join("bin")
         .to_string_lossy()
         .into_owned();
     assert_eq!(env_json(&f)["path_entries"], serde_json::json!([expected]));

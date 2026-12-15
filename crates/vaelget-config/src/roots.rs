@@ -684,38 +684,46 @@ impl PlatformRoots {
             if let Some(root) = project_root {
                 super::validate_root(root, "project")?;
             }
-            return Ok(Self::vael_data_home(os, bases, sandbox_root)?.join("installs/vpkg"));
+            return Ok(Self::vael_data_home(os, bases, sandbox_root)?
+                .join("installs")
+                .join("vpkg"));
         }
         if let Some(root) = sandbox_root {
             if root.as_os_str().is_empty() || root.to_string_lossy().chars().any(char::is_control) {
                 return Err(invalid("invalid sandbox root path"));
             }
             return Ok(if scope == InstallScope::Global {
-                root.join("global/installs")
+                root.join("global").join("installs")
             } else {
-                root.join("vael/installs/vpkg")
+                root.join("vael").join("installs").join("vpkg")
             });
         }
         match (os, scope) {
             (_, InstallScope::Project) => unreachable!("handled above"),
             (TargetOs::Linux | TargetOs::Any, InstallScope::User) => {
-                Ok(Self::vael_data_home(os, bases, sandbox_root)?.join("installs/vpkg"))
+                Ok(Self::vael_data_home(os, bases, sandbox_root)?
+                    .join("installs")
+                    .join("vpkg"))
             }
             (TargetOs::Linux | TargetOs::Any, InstallScope::Global) => {
                 Ok(PathBuf::from("/opt/vaelget/installs"))
             }
             (TargetOs::Macos, InstallScope::User) => {
-                Ok(Self::vael_data_home(os, bases, sandbox_root)?.join("installs/vpkg"))
+                Ok(Self::vael_data_home(os, bases, sandbox_root)?
+                    .join("installs")
+                    .join("vpkg"))
             }
             (TargetOs::Macos, InstallScope::Global) => Ok(PathBuf::from(
                 "/Library/Application Support/vaelget/installs",
             )),
             (TargetOs::Windows, InstallScope::User) => {
-                Ok(Self::vael_data_home(os, bases, sandbox_root)?.join("installs/vpkg"))
+                Ok(Self::vael_data_home(os, bases, sandbox_root)?
+                    .join("installs")
+                    .join("vpkg"))
             }
             (TargetOs::Windows, InstallScope::Global) => {
                 let prog = required_base(bases.program_data.as_deref())?;
-                Ok(prog.join("Vaelget/installs"))
+                Ok(prog.join("Vaelget").join("installs"))
             }
         }
     }
