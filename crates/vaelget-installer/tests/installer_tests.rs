@@ -6942,3 +6942,120 @@ fn validate_and_resolve_symlink_target_rejects_non_utf8_filename() {
         .is_err()
     );
 }
+
+#[test]
+fn extract_archive_allows_nested_dash_segment_but_rejects_top_level_flag() {
+    fn attempt(
+        tmp: &Path,
+        label: &str,
+        pkg_id: &str,
+        tgz: &[u8],
+    ) -> (
+        PathBuf,
+        MemoryJournal,
+        vaelget_core::Outcome<vaelget_installer::InstallReport>,
+    ) {
+        let staging = tmp.join(format!("staging-{label}"));
+        let sandbox = tmp.join(format!("sandbox-{label}"));
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("bundle.tar.gz"), tgz).unwrap();
+
+        let pkg_id = PackageId::new(pkg_id).unwrap();
+        let roots = PlatformRoots::resolve(
+            InstallScope::User,
+            TargetOs::Linux,
+            &PlatformEnvBases::default(),
+            &pkg_id,
+            Some(&sandbox),
+        )
+        .unwrap();
+        let app_root = roots.get(SafeRoot::App);
+
+        let mut demands = ManifestDemands::default();
+        demands.folders.push(FolderDemand {
+            root: SafeRoot::App,
+            path: ".".into(),
+            allow_chmod: false,
+            allow_acl: false,
+            allow_extract: true,
+        });
+        let plan = InstallPlan {
+            package_id: pkg_id,
+            version: "1.0.0".into(),
+            target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
+            scope: InstallScope::User,
+            demands: demands.clone(),
+            actions: vec![InstallAction::ExtractArchive {
+                src: "bundle.tar.gz".into(),
+                format: ArchiveFormat::TarGz,
+                root: SafeRoot::App,
+                dest: ".".into(),
+                strip_components: 1,
+                members: vec![],
+                sha256: None,
+                overwrite: true,
+                allow_relative_symlinks: false,
+            }],
+        };
+
+        let mut journal = MemoryJournal::new();
+        let result = execute_plan(
+            &plan,
+            &staging,
+            &roots,
+            &mut journal,
+            &InstallOptions {
+                scope: InstallScope::User,
+                target_os: TargetOs::Linux,
+                package_kind: "package".into(),
+                source_label: "test".into(),
+                manifest_sha256: "a".repeat(64),
+                force_overwrite: false,
+                sandboxed: true,
+                demands,
+                features: FeatureFlags::default(),
+                allow_identical_existing: false,
+                shared_slot_dir: None,
+                shared_slot_owner: None,
+            },
+        );
+        (app_root.to_path_buf(), journal, result)
+    }
+
+    let tmp = tempdir().unwrap();
+
+    // Go toolchain archives nest `-not-hidden` deep under `go/`; after
+    // stripping the top `go` component it is a nested (idx > 0) segment.
+    let go_tgz = build_tar_gz(&[
+        (
+            "go/src/embed/internal/embedtest/testdata/-not-hidden/fortune.txt",
+            b"fortune\n",
+            0o644,
+        ),
+        ("go/bin/go", b"#!/bin/sh\necho go\n", 0o755),
+    ]);
+    let (app_root, mut journal, result) = attempt(tmp.path(), "go", "go-toolchain", &go_tgz);
+    result.unwrap();
+    let fortune = app_root.join("src/embed/internal/embedtest/testdata/-not-hidden/fortune.txt");
+    assert_eq!(fs::read(&fortune).unwrap(), b"fortune\n");
+    let pkg_id = PackageId::new("go-toolchain").unwrap();
+    assert!(
+        verify_package(&pkg_id, InstallScope::User, &journal)
+            .unwrap()
+            .is_ok()
+    );
+    uninstall_package(&pkg_id, InstallScope::User, &mut journal).unwrap();
+    assert!(!fortune.exists());
+
+    // A top-level `-flag.txt` (after stripping `go`) stays rejected fail-closed.
+    let bad_tgz = build_tar_gz(&[("go/-flag.txt", b"bad\n", 0o644)]);
+    let (bad_root, bad_journal, bad_result) = attempt(tmp.path(), "flag", "flag-pkg", &bad_tgz);
+    assert!(bad_result.is_err());
+    assert!(!bad_root.join("-flag.txt").exists());
+    assert!(
+        bad_journal
+            .get_installed(&PackageId::new("flag-pkg").unwrap(), InstallScope::User)
+            .unwrap()
+            .is_none()
+    );
+}
