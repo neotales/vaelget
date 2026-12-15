@@ -109,6 +109,10 @@ pub fn is_dangerous_file_extension(ext: &str) -> bool {
 /// Rejects empty paths, leading/trailing slashes, backslashes, `..` or `.`
 /// segments, NUL/control characters, colon drive prefixes, Windows reserved
 /// device names, trailing dots/spaces on segments, and oversized paths.
+/// A leading `-` is rejected only on the first (top-level) segment, so
+/// flag-like top-level names stay forbidden while legitimately nested
+/// segments such as Go toolchain testdata (`.../testdata/-not-hidden/...`)
+/// are allowed.
 pub fn validate_relative_path(raw: &str) -> Outcome<PathBuf> {
     if raw.is_empty() || raw.len() > MAX_RELATIVE_PATH_BYTES {
         return Err(CoreError::InvalidPath(format!(
@@ -128,8 +132,8 @@ pub fn validate_relative_path(raw: &str) -> Outcome<PathBuf> {
 
     let mut normalized = PathBuf::new();
     let mut segment_count = 0usize;
-    for segment in raw.split('/') {
-        validate_segment(segment)?;
+    for (idx, segment) in raw.split('/').enumerate() {
+        validate_segment(segment, idx > 0)?;
         normalized.push(segment);
         segment_count += 1;
     }
@@ -155,17 +159,21 @@ pub fn validate_filename(raw: &str) -> Outcome<String> {
             "filename must not contain path separators: {raw:?}"
         )));
     }
-    validate_segment(raw)?;
+    validate_segment(raw, false)?;
     Ok(raw.to_owned())
 }
 
 /// Validates a single filename or path segment.
-fn validate_segment(segment: &str) -> Outcome<()> {
+///
+/// When `allow_leading_dash` is false, a leading `-` is rejected (standalone
+/// filenames and top-level relative-path segments, where it would look like
+/// a CLI flag); nested segments may start with `-`.
+fn validate_segment(segment: &str, allow_leading_dash: bool) -> Outcome<()> {
     if segment.is_empty()
         || segment.len() > MAX_COMPONENT_BYTES
         || segment == "."
         || segment == ".."
-        || segment.starts_with('-')
+        || (!allow_leading_dash && segment.starts_with('-'))
         || segment.ends_with('.')
         || segment.ends_with(' ')
         || segment.chars().any(|c| {

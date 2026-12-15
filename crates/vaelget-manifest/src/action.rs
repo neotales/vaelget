@@ -579,7 +579,10 @@ pub fn validate_action(action: &InstallAction) -> Outcome<()> {
                     validate_filename(n)?;
                     n.as_str()
                 }
-                None => fallback_name,
+                None => {
+                    validate_filename(fallback_name)?;
+                    fallback_name
+                }
             };
             if is_reserved_system_binary(published_name) {
                 return Err(CoreError::Manifest(format!(
@@ -603,6 +606,18 @@ pub fn validate_action(action: &InstallAction) -> Outcome<()> {
             }
             if let Some(name) = name {
                 validate_filename(name)?;
+            } else {
+                // Execution derives the published font filename from the
+                // source basename when `name` is `None`; validate that
+                // derived name here so unsafe names (e.g. leading `-`)
+                // fail at validation time rather than at execution time.
+                let fallback_name = src
+                    .strip_prefix("tmp:")
+                    .unwrap_or(src.as_str())
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(src.as_str());
+                validate_filename(fallback_name)?;
             }
         }
         InstallAction::InstallIcon { src, name, size } => {

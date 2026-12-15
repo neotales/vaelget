@@ -1626,6 +1626,61 @@ allow_relative_symlinks = true
 }
 
 #[test]
+fn install_bin_fallback_name_is_validated_at_validation_time() {
+    use vaelget_manifest::validate_action;
+
+    // Without an explicit name, the published binary name is derived from
+    // the source basename; an unsafe derived name (leading `-`) must fail
+    // in `validate_action`, not later at execution time.
+    assert!(
+        validate_action(&InstallAction::InstallBin {
+            src: "app:a/-b".into(),
+            name: None,
+        })
+        .is_err()
+    );
+    assert!(
+        validate_action(&InstallAction::InstallBin {
+            src: "tmp:a/-b".into(),
+            name: None,
+        })
+        .is_err()
+    );
+    assert!(
+        validate_action(&InstallAction::InstallBin {
+            src: "a/-b".into(),
+            name: None,
+        })
+        .is_err()
+    );
+    // An explicit safe name overrides the unsafe derived fallback.
+    assert!(
+        validate_action(&InstallAction::InstallBin {
+            src: "app:a/-b".into(),
+            name: Some("tool".into()),
+        })
+        .is_ok()
+    );
+
+    // InstallFont likewise derives its published filename from the source
+    // basename when `name` is `None`.
+    assert!(
+        validate_action(&InstallAction::InstallFont {
+            src: "tmp:a/-b.ttf".into(),
+            name: None,
+        })
+        .is_err()
+    );
+    assert!(
+        validate_action(&InstallAction::InstallFont {
+            src: "tmp:a/-b.ttf".into(),
+            name: Some("tool.ttf".into()),
+        })
+        .is_ok()
+    );
+}
+
+#[test]
 fn demands_report_strips_app_prefix_on_single_segment_app_bin() {
     let toml_src = r#"
 schema_version = 1

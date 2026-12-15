@@ -163,6 +163,13 @@ fn path_safety_rejects_traversal_and_reserved_names() {
     assert!(validate_relative_path("dir/CON.txt").is_err());
     assert!(validate_filename("foo/bar").is_err());
     assert!(validate_filename("-bad").is_err());
+    assert!(validate_relative_path("-bad").is_err());
+    assert!(validate_relative_path("-bad/file.txt").is_err());
+    assert!(
+        validate_relative_path("go/src/embed/internal/embedtest/testdata/-not-hidden/fortune.txt")
+            .is_ok()
+    );
+    assert!(validate_relative_path("a/-b/..").is_err());
     assert_eq!(validate_extension("vhello").unwrap(), ".vhello");
     assert!(validate_extension("../bad").is_err());
     assert_eq!(
