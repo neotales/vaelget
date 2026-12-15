@@ -8,6 +8,7 @@ members = [
     "crates/vaelget-manifest",
     "crates/vaelget-script",
     "crates/vaelget-installer",
+    "crates/vaelget-env",
     "crates/vaelget-vpkg",
     "crates/vaelget-registry",
     "crates/vaelget-ospm",

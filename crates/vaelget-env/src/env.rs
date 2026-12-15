@@ -3,8 +3,6 @@
 //! Reads package-managed `.json`, `.env`, and legacy `.sh`/`.ps1` environment
 //! fragments using symlink-confined reads, expands dynamic OS-root, host env-var,
 //! and project-directory references, and computes reversible environment diffs.
-#![forbid(unsafe_code)]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -15,33 +13,38 @@ use vaelget_core::{
     validate_env_key, validate_env_root_var_name, validate_relative_path,
 };
 
-use crate::safety::{
-    list_dir_filenames_confined_from_anchor, read_regular_file_confined_from_anchor,
-};
-use crate::side_by_side::resolve_project_env_paths;
+use crate::fs::{list_dir_filenames_confined_from_anchor, read_regular_file_confined_from_anchor};
+use crate::paths::resolve_project_env_paths;
 
 /// Maximum size in bytes allowed for a single managed environment fragment file.
-pub(crate) const MAX_MANAGED_ENV_FILE_BYTES: usize = 1_048_576;
+pub const MAX_MANAGED_ENV_FILE_BYTES: usize = 1_048_576;
 
 /// Serialized record inside `vaelget-<pkg>.json` environment metadata files.
 ///
 /// Backwards-compatible with existing `{"path": "..."}` and
 /// `{"key": "...", "value": "..."}` entries.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct ManagedEnvRecord {
+pub struct ManagedEnvRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// PATH-style entry value, when this record adds a directory.
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Environment variable name, when this record sets a variable.
     pub key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Literal value assigned to `key`.
     pub value: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
+    /// Resolves the value relative to the OS filesystem root.
     pub root_system: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Resolves the value relative to the named host environment variable.
     pub root_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Safe relative path appended to the resolved root.
     pub rel_path: Option<String>,
     #[serde(default, skip_serializing_if = "is_default_env_op")]
+    /// Operation applied to the target environment.
     pub op: EnvVarOp,
 }
 
@@ -94,7 +97,7 @@ impl ResolvedEnv {
     /// ```
     /// use std::collections::BTreeMap;
     /// use vaelget_core::{EnvVarOp, TargetOs};
-    /// use vaelget_installer::{ResolvedEnv, ResolvedEnvOp};
+    /// use vaelget_env::{ResolvedEnv, ResolvedEnvOp};
     ///
     /// let resolved = ResolvedEnv {
     ///     env_ops: vec![ResolvedEnvOp {
@@ -192,7 +195,7 @@ pub fn resolve_project_env_with_env<J: InstallJournal>(
 /// ```no_run
 /// use vaelget_config::PlatformEnvBases;
 /// use vaelget_core::{InstallScope, TargetOs};
-/// use vaelget_installer::resolve_scope_env;
+/// use vaelget_env::resolve_scope_env;
 ///
 /// let bases = PlatformEnvBases::from_env();
 /// let resolved = resolve_scope_env(InstallScope::User, None, TargetOs::Linux, &bases, None, None)?;
@@ -403,11 +406,7 @@ pub fn resolve_scope_env_with_env(
 
 /// Joins `rel` (if present, validated as a safe forward-slash relative path) onto `base`
 /// using `target_os` path separators while preserving OS filesystem roots.
-pub(crate) fn join_target_os_path(
-    base: &str,
-    rel: Option<&str>,
-    target_os: TargetOs,
-) -> Outcome<String> {
+pub fn join_target_os_path(base: &str, rel: Option<&str>, target_os: TargetOs) -> Outcome<String> {
     if has_control_chars(base) {
         return Err(CoreError::Installer(
             "environment path base contains control characters".to_owned(),
@@ -466,10 +465,7 @@ pub(crate) fn join_target_os_path(
 }
 
 /// Resolves the primary OS filesystem root for `target_os` from `base_env`.
-pub(crate) fn resolve_system_root(
-    base_env: &BTreeMap<String, String>,
-    target_os: TargetOs,
-) -> String {
+pub fn resolve_system_root(base_env: &BTreeMap<String, String>, target_os: TargetOs) -> String {
     if target_os != TargetOs::Windows {
         return "/".to_owned();
     }

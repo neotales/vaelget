@@ -64,8 +64,9 @@ Versioned packages live in `installs/vpkg/<id>/<version>/`. Project state lives 
 | [`vaelget-manifest`](crates/vaelget-manifest) | Package manifests, machine profiles, and install actions |
 | [`vaelget-script`](crates/vaelget-script) | Sandboxed config and lifecycle script runner |
 | [`vaelget-installer`](crates/vaelget-installer) | Package installation, rollback, and desired-state execution |
+| [`vaelget-env`](crates/vaelget-env) | Managed environment resolution and diff-only activation for embedders |
 | [`vaelget-vpkg`](crates/vaelget-vpkg) | Deterministic package archive tools |
-| [`vaelget-registry`](crates/vaelget-registry) | Package registry and signed flat-feed support |
+| [`vaelget-registry`](crates/vaelget-registry) | Package registry and signed flat-feed support (optional `network` feature) |
 | [`vaelget-ospm`](crates/vaelget-ospm) | Operating-system and language package manager providers |
 | [`vget`](crates/vget) | Native package and desired-state CLI |
 | [`vpm`](crates/vpm) | Universal OS package manager CLI |

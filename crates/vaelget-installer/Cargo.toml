@@ -25,6 +25,7 @@ tar = "0.4"
 tempfile = "3"
 ureq = { version = "3.5", default-features = false, features = ["rustls"], optional = true }
 vaelget-config = { path = "../vaelget-config" }
+vaelget-env = { path = "../vaelget-env" }
 vaelget-core = { path = "../vaelget-core" }
 vaelget-manifest = { path = "../vaelget-manifest" }
 vaelget-script = { path = "../vaelget-script", optional = true }

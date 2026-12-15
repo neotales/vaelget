@@ -6,14 +6,21 @@
 //! - `catalog.ndjson.zst` — Tier-1 zstd-compressed NDJSON search catalog with `index_sha256`
 //! - `index/<shard>/<pkg-id>.ndjson` — Tier-2 Cargo-sharded per-package version index
 //! - `packages/<pkg-id>/<version>/manifest.json` (+ `<artifact>` & optional `.sig`) — Tier-3 payloads
+//!
+//! HTTPS registry fetches are behind the off-by-default `network` feature
+//! (which pulls in `ureq`); local and `file://` registries, feed indexing,
+//! signing, verification, publishing, and dependency resolution work fully
+//! offline. Enable `network` (as `vget` does) for remote HTTPS registries.
 #![forbid(unsafe_code)]
 
 pub mod feed;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+#[cfg(feature = "network")]
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "network")]
 use std::time::Duration;
 
 use semver::{Version, VersionReq};
@@ -41,6 +48,7 @@ use feed::{
 };
 
 const MAX_META_DEPTH: usize = 8;
+#[cfg(feature = "network")]
 const MAX_FETCH_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Top-level `registry.toml` metadata.
@@ -1207,6 +1215,7 @@ impl RegistryClient {
 
     /// Searches packages in the registry catalog (empty query returns all).
     pub fn search(&self, query: &str) -> Outcome<Vec<RegistrySummary>> {
+        #[cfg(feature = "network")]
         if let Self::Https(base) = self
             && let Some(feed) = self.feed_descriptor_optional()?
             && let Some(ref api) = feed.api
@@ -1547,6 +1556,14 @@ impl RegistryClient {
     }
 }
 
+#[cfg(not(feature = "network"))]
+fn fetch_https_bytes_optional(_url: &str) -> Outcome<Option<Vec<u8>>> {
+    Err(CoreError::Unsupported(
+        "HTTPS registry access requires the `network` feature on `vaelget-registry`",
+    ))
+}
+
+#[cfg(feature = "network")]
 fn fetch_https_bytes_optional(url: &str) -> Outcome<Option<Vec<u8>>> {
     let mut current = url.to_owned();
     // Granular timeouts: connect/response fail fast so feed metadata stays
@@ -1616,6 +1633,7 @@ fn fetch_https_bytes_optional(url: &str) -> Outcome<Option<Vec<u8>>> {
     ))
 }
 
+#[cfg(feature = "network")]
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum ApiSearchResponse {
@@ -1623,6 +1641,7 @@ enum ApiSearchResponse {
     List(Vec<ApiSearchItem>),
 }
 
+#[cfg(feature = "network")]
 #[derive(Deserialize)]
 struct ApiSearchItem {
     id: PackageId,
@@ -1636,6 +1655,7 @@ struct ApiSearchItem {
     tags: Vec<String>,
 }
 
+#[cfg(feature = "network")]
 fn try_https_api_search(
     feed_base: &str,
     api: &ApiProtocolSpec,
@@ -1680,6 +1700,7 @@ fn try_https_api_search(
     ))
 }
 
+#[cfg(feature = "network")]
 fn encode_query_component(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
