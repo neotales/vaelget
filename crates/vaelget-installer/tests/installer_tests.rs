@@ -6864,7 +6864,7 @@ fn windows_app_trampoline_prefers_cmd_over_extensionless_posix_script() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn copy_dir_rejects_non_utf8_symlink_filename() {
     use std::ffi::OsStr;
@@ -6923,6 +6923,21 @@ fn copy_dir_rejects_non_utf8_symlink_filename() {
                 shared_slot_dir: None,
                 shared_slot_owner: None,
             },
+        )
+        .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn validate_and_resolve_symlink_target_rejects_non_utf8_filename() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    assert!(
+        vaelget_installer::safety::validate_and_resolve_symlink_target(
+            &PathBuf::from("bin").join(OsStr::from_bytes(b"bad-\xff-link")),
+            "../lib/tool.js",
         )
         .is_err()
     );

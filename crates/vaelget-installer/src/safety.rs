@@ -868,10 +868,7 @@ pub(crate) fn resolve_contained_symlink_dest(
 /// Validates a relative file symlink target (`link_target`) anchored at `rel_dest`
 /// inside a contained root, returning the normalized relative path of the target
 /// within that root.
-pub(crate) fn validate_and_resolve_symlink_target(
-    rel_dest: &Path,
-    link_target: &str,
-) -> Outcome<PathBuf> {
+pub fn validate_and_resolve_symlink_target(rel_dest: &Path, link_target: &str) -> Outcome<PathBuf> {
     if link_target.is_empty() || link_target.len() > 512 {
         return Err(CoreError::Archive(format!(
             "invalid symlink target length: {link_target:?}"
@@ -1321,6 +1318,7 @@ pub fn resolve_source_path(
     Ok(candidate)
 }
 
+#[cfg_attr(not(unix), allow(clippy::only_used_in_recursion))]
 fn walk_staging(
     abs_dir: &Path,
     rel_prefix: &Path,
