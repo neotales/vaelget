@@ -82,7 +82,7 @@ vget --registry /srv/vaelget-feed install jq
 
 ## Default feeds and feed configuration
 
-Without `--registry`, `vget` resolves the default feed from `config.toml` (`default_feed`, `[[feeds]]` entries with `name`, `location`, `default`, optional `require_signed`, and `public_keys`). If no feed is configured, the built-in official feed `vaelget` (`https://raw.githubusercontent.com/neotales/vaelget-feed/dev/feed`, signed with the built-in public key) is used. Disable it with `--no-default-feed` or `VAELGET_DISABLE_DEFAULT_FEED=1`/`true` (also `disable_default_feed = true` in config).
+Without `--registry`, `vget` resolves the default feed from `config.toml` (`default_feed`, `[[feeds]]` entries with `name`, `location`, `default`, optional `require_signed`, and `public_keys`). If no feed is configured, the built-in official feed `vaelget` (`https://raw.githubusercontent.com/vaelworks/vaelget-feed/dev/feed`, signed with the built-in public key) is used. Disable it with `--no-default-feed` or `VAELGET_DISABLE_DEFAULT_FEED=1`/`true` (also `disable_default_feed = true` in config).
 
 ```sh
 vget registry list --json

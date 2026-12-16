@@ -15,4 +15,4 @@ The crate re-exports `SigningKeyPair`, `VerifyingKey`, and `SignatureEnvelope` f
 
 ## License
 
-MIT. Source: [neotales/vaelget](https://github.com/neotales/vaelget).
+MIT. Source: [vaelworks/vaelget](https://github.com/vaelworks/vaelget).

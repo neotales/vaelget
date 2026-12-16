@@ -25,4 +25,4 @@ Approved aliases live in `aliases.ndjson.zst` (verified against `flat.aliases_sh
 
 ## License
 
-MIT. Source: [neotales/vaelget](https://github.com/neotales/vaelget).
+MIT. Source: [vaelworks/vaelget](https://github.com/vaelworks/vaelget).

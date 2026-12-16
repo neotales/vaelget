@@ -42,8 +42,8 @@ if ($script:HasPSNativeCommandUseErrorActionPreference) {
   $PSNativeCommandUseErrorActionPreference = $true
 }
 
-$DefaultReleaseBase = 'https://github.com/neotales/vaelget/releases/download'
-$DefaultLatestUrl = 'https://raw.githubusercontent.com/neotales/vaelget/prototypes/latest.txt'
+$DefaultReleaseBase = 'https://github.com/vaelworks/vaelget/releases/download'
+$DefaultLatestUrl = 'https://raw.githubusercontent.com/vaelworks/vaelget/prototypes/latest.txt'
 $BinNames = @('vget', 'vpm')
 $MaxTagLen = 80
 $MaxArchiveBytes = 104857600
@@ -90,8 +90,8 @@ Environment overrides:
   VAELGET_NO_MODIFY_PATH=1  Same as -NoModifyPath
 
 Examples:
-  irm https://raw.githubusercontent.com/neotales/vaelget/prototypes/install.ps1 | iex
-  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/neotales/vaelget/prototypes/install.ps1))) -Version v0.1.0
+  irm https://raw.githubusercontent.com/vaelworks/vaelget/prototypes/install.ps1 | iex
+  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/vaelworks/vaelget/prototypes/install.ps1))) -Version v0.1.0
 '@
 }
 

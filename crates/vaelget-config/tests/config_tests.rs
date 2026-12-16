@@ -714,6 +714,11 @@ fn feeds_default_resolution_and_validation() {
         OFFICIAL_DEFAULT_FEED_NAME, OFFICIAL_DEFAULT_FEED_PUBKEY, OFFICIAL_DEFAULT_FEED_URL,
     };
 
+    assert_eq!(
+        OFFICIAL_DEFAULT_FEED_URL,
+        "https://raw.githubusercontent.com/vaelworks/vaelget-feed/dev/feed"
+    );
+
     let default_cfg = parse_vaelget_config(&VaelgetConfig::to_default_toml()).unwrap();
     let builtin = default_cfg.resolve_feed(None, true).unwrap().unwrap();
     assert_eq!(builtin.name.as_deref(), Some(OFFICIAL_DEFAULT_FEED_NAME));

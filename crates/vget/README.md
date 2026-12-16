@@ -35,4 +35,4 @@ See the [root README](../../README.md) for project setup and [CLI documentation]
 
 ## License
 
-MIT. Source: [neotales/vaelget](https://github.com/neotales/vaelget).
+MIT. Source: [vaelworks/vaelget](https://github.com/vaelworks/vaelget).

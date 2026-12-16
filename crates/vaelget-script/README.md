@@ -15,4 +15,4 @@ The crate exposes runner APIs for install and uninstall scripts, including varia
 
 ## License
 
-MIT. Source: [neotales/vaelget](https://github.com/neotales/vaelget).
+MIT. Source: [vaelworks/vaelget](https://github.com/vaelworks/vaelget).
