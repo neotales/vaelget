@@ -9,9 +9,9 @@ tasks:
   bootstrap: vget apply vaelenv.yaml --section packages
 
 packages:
-  - ripgrep@14.1.0
+  - acme/ripgrep@14.1.0
   - brew:jq
-  - id: macos-only-tool
+  - id: acme/macos-only-tool
     provider: brew
     package: hidden-tool
     os: macos

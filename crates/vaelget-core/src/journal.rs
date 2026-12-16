@@ -615,12 +615,12 @@ mod tests {
 
     #[test]
     fn memory_bundle_rollback_and_manifest_cleanup() {
-        let id = PackageId::new("app").unwrap();
+        let id = PackageId::new("neotales/app").unwrap();
         let scope = InstallScope::User;
         let mut journal = MemoryJournal::new();
         let mut bundle = InstallBundleCommit {
             package: InstalledPackage {
-                id: "app".into(),
+                id: "neotales/app".into(),
                 scope,
                 version: "1".into(),
                 kind: "package".into(),
@@ -638,9 +638,9 @@ mod tests {
         let original = journal.clone();
         bundle.package.version = "2".into();
         bundle.dependencies.push(InstalledDependency {
-            package_id: "other".into(),
+            package_id: "neotales/other".into(),
             scope,
-            dep_id: "dep".into(),
+            dep_id: "neotales/dep".into(),
             version_req: None,
             optional: false,
         });

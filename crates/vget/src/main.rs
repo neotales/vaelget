@@ -14,13 +14,14 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use tempfile::tempdir;
 use vaelget_config::{
-    DemandsPolicy, FeatureFlags, PlatformEnvBases, PlatformRoots, VaelgetConfig,
-    load_vaelget_config,
+    DemandsPolicy, FeatureFlags, FeedConfig, OFFICIAL_DEFAULT_FEED_NAME,
+    OFFICIAL_DEFAULT_FEED_PUBKEY, OFFICIAL_DEFAULT_FEED_URL, PlatformEnvBases, PlatformRoots,
+    ResolvedFeed, VaelgetConfig, load_vaelget_config,
 };
 use vaelget_core::{
-    CoreError, EnvVarOp, InstallJournal, InstallScope, InstalledDependency, Outcome, PackageId,
-    SafeRoot, SigningKeyPair, TargetOs, TargetTriple, VerifyingKey, sha256_hex, validate_filename,
-    validate_relative_path,
+    CoreError, EnvVarOp, InstallJournal, InstallScope, InstalledDependency, Outcome, PackageAlias,
+    PackageId, PackageTag, SafeRoot, SigningKeyPair, TargetOs, TargetTriple, VerifyingKey,
+    sha256_hex, validate_filename, validate_relative_path,
 };
 use vaelget_installer::download::download_to_path_with_hosts;
 use vaelget_installer::{
@@ -36,8 +37,9 @@ use vaelget_manifest::{
     VaelManifest, diff_demands, privileged_script_modules, validate_script_module,
 };
 use vaelget_registry::{
-    RegistryClient, ResolvedArtifact, init_registry, parse_duration_spec, publish_manifest,
-    publish_manifest_value, publish_vpkg, set_package_latest, sign_feed,
+    RegistryClient, ResolvedArtifact, approve_alias, init_registry, parse_duration_spec,
+    publish_manifest, publish_manifest_value, publish_vpkg, revoke_alias, set_package_latest,
+    sign_feed,
 };
 use vaelget_script::{
     BundlePackageEntry, CONFIG_TYPES_DTS, ConfigOutputKind, EvaluatedBundle, ScriptOptions,
@@ -81,9 +83,13 @@ struct Cli {
     #[arg(long, global = true)]
     abi: Option<String>,
 
-    /// Registry path or HTTPS base URL.
+    /// Registry path, configured feed name, or HTTPS base URL.
     #[arg(long, global = true)]
     registry: Option<String>,
+
+    /// Disable the built-in official default feed for this invocation.
+    #[arg(long, global = true)]
+    no_default_feed: bool,
 
     /// Public key (`vaelget-ed25519:...` or `.pub` file) trusted to verify signed registry feeds.
     #[arg(long = "feed-pubkey", global = true)]
@@ -560,20 +566,46 @@ enum RegistryCmd {
         #[arg(long = "var", value_name = "KEY=VALUE")]
         vars: Vec<String>,
     },
-    /// Search packages in `--registry`.
+    /// Search packages in the active feed.
     Search {
         /// Optional substring query.
         #[arg(default_value = "")]
         query: String,
+        /// Require every provided tag (AND semantics).
+        #[arg(long = "tag")]
+        tags: Vec<String>,
     },
-    /// Show detailed version & target index for a package in `--registry`.
+    /// List tags and package counts from the active feed.
+    Tags,
+    /// List approved aliases (`alias -> scope/name`) from the active feed.
+    Aliases,
+    /// Approve a package alias in a local flat feed.
+    ApproveAlias {
+        /// Local flat-feed directory containing `feed.json`.
+        dir: PathBuf,
+        /// Alias to approve.
+        alias: String,
+        /// Target scoped package identifier (`<scope>/<name>`).
+        package_id: String,
+        /// Reassign the alias if it already points to a different package.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Revoke an approved package alias from a local flat feed.
+    RevokeAlias {
+        /// Local flat-feed directory containing `feed.json`.
+        dir: PathBuf,
+        /// Alias to revoke.
+        alias: String,
+    },
+    /// Show detailed version & target index for a package in the active feed.
     Show {
-        /// Package identifier.
+        /// Package identifier or approved alias.
         package_id: String,
     },
     /// Resolve a package (including metapackages) for the active OS/arch target.
     Resolve {
-        /// Package identifier.
+        /// Package identifier or approved alias.
         package_id: String,
         /// Optional SemVer requirement.
         #[arg(long)]
@@ -609,6 +641,9 @@ enum RegistryCmd {
         /// Snapshot expiration window recorded in `feed.json` (e.g. `14d`, `24h`).
         #[arg(long)]
         expires_in: Option<String>,
+        /// Approved alias map (`.toml` or `.json`) applied after crawling and before signing.
+        #[arg(long)]
+        aliases: Option<PathBuf>,
     },
     /// Explicitly set or pin the catalog `latest` version for a package in a v2 flat feed.
     SetLatest {
@@ -640,6 +675,34 @@ enum RegistryCmd {
         /// Fail closed unless a valid `feed.json.sig` is present and verified.
         #[arg(long)]
         require_sig: bool,
+    },
+    /// List configured feeds and the built-in default feed when active.
+    List,
+    /// Persist a named feed to the active `config.toml`.
+    Add {
+        /// Feed name (validated as a package alias).
+        name: String,
+        /// Feed location: `https://`/`file://` URL or local path.
+        location: String,
+        /// Mark this feed as the default.
+        #[arg(long)]
+        default: bool,
+        /// Feed-specific verification public key (`vaelget-ed25519:...` or `.pub` file).
+        #[arg(long = "pubkey")]
+        pubkeys: Vec<String>,
+        /// Require signed feed snapshots for this feed.
+        #[arg(long)]
+        require_signed: bool,
+    },
+    /// Remove a named feed from the active `config.toml`.
+    Remove {
+        /// Configured feed name.
+        name: String,
+    },
+    /// Set the default feed name in the active `config.toml`.
+    SetDefault {
+        /// Configured feed name or `vaelget` for the built-in official feed.
+        name: String,
     },
 }
 
@@ -724,7 +787,7 @@ fn staging_dir(
         scope,
         os,
         &PlatformEnvBases::from_env(),
-        &PackageId::new("vget")?,
+        &PackageId::new("vaelget/vget")?,
         sandbox_root,
         project_root,
     )?;
@@ -1053,7 +1116,7 @@ fn run_inner(
             let pkg_id = PackageId::new(id)?;
             let out_path = output
                 .clone()
-                .unwrap_or_else(|| PathBuf::from(format!("{}-{version}.vpkg", pkg_id)));
+                .unwrap_or_else(|| PathBuf::from(format!("{}-{version}.vpkg", pkg_id.file_slug())));
             let meta = pack_binary(binary, pkg_id, version, name.as_deref(), &out_path)?;
             if cli.json {
                 println!(
@@ -1102,7 +1165,7 @@ fn run_inner(
                         .file_stem()
                         .and_then(|s| s.to_str())
                         .ok_or_else(|| CoreError::InvalidIdentity("invalid binary filename"))?;
-                    fname.to_ascii_lowercase().replace('_', "-")
+                    format!("local/{}", sanitize_identity_segment(fname))
                 }
             };
             let pkg_id = PackageId::new(raw_id)?;
@@ -1239,11 +1302,12 @@ fn run_inner(
         }
         Commands::Demands { target: tgt } => {
             let cfg = active_config(&cli, scope, project_root.as_deref())?;
+            let feed = resolve_feed_optional(&cli, &cfg, None)?;
             let manifest = inspect_target_manifest(
                 tgt,
                 scope,
                 &target,
-                cli.registry.as_deref(),
+                feed.as_ref(),
                 cli.allow_file_urls,
                 &cli.feed_pubkeys,
                 &cfg,
@@ -1305,6 +1369,7 @@ fn run_inner(
             pubkey,
         } => {
             let cfg = active_config(&cli, scope, project_root.as_deref())?;
+            let feed = resolve_feed_optional(&cli, &cfg, None)?;
             let staging = staging_dir(
                 scope,
                 project_root.as_deref(),
@@ -1314,7 +1379,7 @@ fn run_inner(
             let input = prepare_input(
                 tgt,
                 &target,
-                cli.registry.as_deref(),
+                feed.as_ref(),
                 cli.allow_file_urls,
                 staging.path(),
                 &cfg,
@@ -1418,6 +1483,7 @@ fn run_inner(
                 features: cfg.features.clone(),
                 allowed_external_hosts: cfg.network.allowed_external_hosts.clone(),
             };
+            let active_feed = resolve_feed_optional(&cli, &cfg, None)?;
 
             let db_path =
                 resolve_state_db_path(scope, &bases, cli.root.as_deref(), project_root.as_deref())?;
@@ -1451,12 +1517,14 @@ fn run_inner(
                         .collect::<Outcome<_>>()?;
                     let verify = *verify_sig || !pubkey.is_empty() || cfg.trust.require_signatures;
                     let local = Path::new(tgt).is_file() || Path::new(tgt).is_dir();
+                    let (target_ref, target_version) = split_package_ref(tgt);
+                    let target_req = version_req_from_spec(target_version.as_deref())?;
                     let mut root_input =
-                        if local || *no_deps || *side_by_side || cli.registry.is_none() {
+                        if local || *no_deps || *side_by_side || active_feed.is_none() {
                             Some(prepare_input(
                                 tgt,
                                 &target,
-                                cli.registry.as_deref(),
+                                active_feed.as_ref(),
                                 cli.allow_file_urls,
                                 staging.path(),
                                 &cfg,
@@ -1469,8 +1537,32 @@ fn run_inner(
                         };
                     let mut prepared_dependencies = Vec::new();
                     if !*no_deps && !*side_by_side {
-                        let resolution = if let Some(reg) = cli.registry.as_deref() {
-                            let client = open_verified_registry(reg, &cli.feed_pubkeys, &cfg)?;
+                        let local_manifest_needs_feed = match &root_input {
+                            Some(input) => {
+                                let manifest = input.manifest()?;
+                                manifest
+                                    .active_dependencies(&target)
+                                    .into_iter()
+                                    .filter(|dep| !dep.optional)
+                                    .any(|dep| {
+                                        let req = semver::VersionReq::parse(
+                                            dep.version_req.as_deref().unwrap_or("*"),
+                                        );
+                                        match (installed.get(&dep.id), req) {
+                                            (Some(version), Ok(req)) => {
+                                                !semver::Version::parse(version)
+                                                    .is_ok_and(|v| req.matches(&v))
+                                            }
+                                            _ => true,
+                                        }
+                                    })
+                            }
+                            None => true,
+                        };
+                        let resolution = if local_manifest_needs_feed
+                            && let Some(feed) = active_feed.as_ref()
+                        {
+                            let client = open_resolved_feed(feed, &cli.feed_pubkeys, &cfg)?;
                             Some(if let Some(input) = &root_input {
                                 client.resolve_manifest_dependencies(
                                     &input.manifest()?,
@@ -1478,13 +1570,16 @@ fn run_inner(
                                     &installed,
                                 )?
                             } else {
+                                let root_id = client.resolve_ref(&target_ref)?;
                                 client.resolve_dependency_graph(
-                                    &PackageId::new(tgt)?,
-                                    None,
+                                    &root_id,
+                                    target_req.as_deref(),
                                     &target,
                                     &installed,
                                 )?
                             })
+                        } else if !local_manifest_needs_feed {
+                            None
                         } else {
                             let manifest = root_input.as_ref().expect("local input").manifest()?;
                             for dep in manifest
@@ -1502,7 +1597,7 @@ fn run_inner(
                                     .is_some_and(|v| req.matches(&v))
                                 {
                                     return Err(CoreError::Installer(format!(
-                                        "required dependency {} is not satisfied; provide --registry to install dependencies",
+                                        "required dependency {} is not satisfied; select a feed with --registry to install dependencies",
                                         dep.id
                                     )));
                                 }
@@ -1510,10 +1605,10 @@ fn run_inner(
                             None
                         };
                         if let Some(resolution) = resolution {
-                            let reg = cli
-                                .registry
-                                .as_deref()
-                                .expect("resolution requires registry");
+                            let reg = active_feed
+                                .as_ref()
+                                .map(|feed| feed.location.as_str())
+                                .expect("resolution requires feed");
                             for node in resolution.install_order {
                                 if !node.is_root && node.already_installed_version.is_some() {
                                     continue;
@@ -1850,20 +1945,27 @@ fn run_inner(
             version,
         } => {
             let (id_str, ver) = match version {
-                Some(v) => (spec.as_str(), v.as_str()),
-                None => spec.split_once('@').ok_or_else(|| {
-                    CoreError::InvalidIdentity("pass `<id>@<version>` or `vget use <id> <version>`")
-                })?,
+                Some(v) => (spec.clone(), v.clone()),
+                None => {
+                    let (base, ver) = split_package_ref(spec);
+                    let ver = ver.ok_or_else(|| {
+                        CoreError::InvalidIdentity(
+                            "pass `<id>@<version>` or `vget use <id> <version>`",
+                        )
+                    })?;
+                    (base, ver)
+                }
             };
-            let id = PackageId::new(id_str)?;
-            validate_filename(ver)?;
+            validate_filename(&ver)?;
             let bases = PlatformEnvBases::from_env();
             let db_path =
                 resolve_state_db_path(scope, &bases, cli.root.as_deref(), project_root.as_deref())?;
             let mut store = StateStore::open(&db_path)?;
+            let cfg = active_config(&cli, scope, project_root.as_deref())?;
+            let id = resolve_local_package_id(&cli, &cfg, &store, scope, &id_str)?;
             let active = activate_version_with_project(
                 &id,
-                ver,
+                &ver,
                 scope,
                 target.os,
                 &bases,
@@ -1889,10 +1991,21 @@ fn run_inner(
             Ok(())
         }
         Commands::Versions { package_id } => {
-            let filter_id = package_id.as_deref().map(PackageId::new).transpose()?;
             let bases = PlatformEnvBases::from_env();
             let db_path =
                 resolve_state_db_path(scope, &bases, cli.root.as_deref(), project_root.as_deref())?;
+            let filter_id = match package_id.as_deref() {
+                Some(spec) => {
+                    let store = if db_path.is_file() {
+                        StateStore::open(&db_path)?
+                    } else {
+                        StateStore::open(":memory:")?
+                    };
+                    let cfg = active_config(&cli, scope, project_root.as_deref())?;
+                    Some(resolve_local_package_id(&cli, &cfg, &store, scope, spec)?)
+                }
+                None => None,
+            };
             if !db_path.is_file() {
                 if cli.json {
                     println!("[]");
@@ -1933,24 +2046,40 @@ fn run_inner(
             deny_scripts,
             accept_script_modules,
         } => {
-            let package_ids = dedup_preserve_order(package_ids);
-            if version.is_some() && package_ids.len() > 1 {
-                return Err(CoreError::Installer(
-                    "--version may only be used when uninstalling a single package".into(),
-                ));
-            }
             let bases = PlatformEnvBases::from_env();
             let db_path =
                 resolve_state_db_path(scope, &bases, cli.root.as_deref(), project_root.as_deref())?;
             let mut store = StateStore::open(&db_path)?;
+            let cfg = active_config(&cli, scope, project_root.as_deref())?;
+            // Resolve every operand first, then deduplicate by canonical PackageId
+            // preserving first-seen order before validation and execution. This
+            // keeps alias + scoped duplicates such as `tool acme/tool` to one target.
+            let mut resolved_ids: Vec<(String, PackageId)> = Vec::with_capacity(package_ids.len());
+            let mut seen_ids: BTreeSet<PackageId> = BTreeSet::new();
+            for package_id in package_ids {
+                if package_id.contains('@') {
+                    return Err(CoreError::Installer(format!(
+                        "uninstall does not accept inline `@version` in `{package_id}`; pass `--version <VER>` or `--all-versions`"
+                    )));
+                }
+                let id = resolve_local_package_id(&cli, &cfg, &store, scope, package_id)?;
+                if seen_ids.insert(id.clone()) {
+                    resolved_ids.push((package_id.clone(), id));
+                }
+            }
+            if version.is_some() && resolved_ids.len() > 1 {
+                return Err(CoreError::Installer(
+                    "--version may only be used when uninstalling a single package".into(),
+                ));
+            }
             // Pre-validate target IDs, installed presence, and side-by-side
             // `--version` / `--all-versions` requirements for every target
             // before removing anything, so a missing/invalid later target
             // cannot leave earlier ones removed. Dependency-blocker and
             // uninstall-script checks run per target below (with fail-fast
             // `completed`/`failed`/`not attempted` reporting on stderr).
-            for package_id in &package_ids {
-                let id = PackageId::new(package_id)?;
+            for (_, id) in &resolved_ids {
+                let id = id.clone();
                 if *all_versions {
                     if store.list_versions(Some(&id), Some(scope))?.is_empty() {
                         return Err(CoreError::Installer(format!(
@@ -1979,14 +2108,14 @@ fn run_inner(
                     )));
                 }
             }
-            let multi_target = package_ids.len() > 1;
+            let multi_target = resolved_ids.len() > 1;
             let mut json_results: Vec<serde_json::Value> = Vec::new();
             let collect_json = cli.json && multi_target;
             let mut completed: Vec<String> = Vec::new();
             let mut cascade_removed: BTreeSet<String> = BTreeSet::new();
-            for (idx, package_id) in package_ids.iter().enumerate() {
+            for (idx, (package_id, id)) in resolved_ids.iter().enumerate() {
+                let id = id.clone();
                 let mut run_one = || -> Outcome<()> {
-                    let id = PackageId::new(package_id)?;
                     // A previous `--cascade` target may already have removed
                     // this one; skip it cleanly instead of failing.
                     if *cascade && !cli.dry_run && cascade_removed.contains(id.as_str()) {
@@ -2209,7 +2338,6 @@ fn run_inner(
                         return Ok(());
                     }
 
-                    let cfg = active_config(&cli, scope, project_root.as_deref())?;
                     let mut removed = 0;
                     for package in order {
                         let opts = uninstall_options(
@@ -2241,17 +2369,16 @@ fn run_inner(
                     Ok(()) => completed.push(package_id.clone()),
                     Err(err) => {
                         if multi_target {
-                            return Err(batch_failure(
-                                &completed,
-                                package_id,
-                                &package_ids[idx + 1..],
-                                err,
-                            ));
+                            let remaining: Vec<String> = resolved_ids[idx + 1..]
+                                .iter()
+                                .map(|(raw, _)| raw.clone())
+                                .collect();
+                            return Err(batch_failure(&completed, package_id, &remaining, err));
                         }
                         return Err(err);
                     }
                 }
-            } // for package_id in package_ids
+            } // for (package_id, id) in resolved_ids
             if collect_json {
                 print_collected_json(&json_results)?;
             }
@@ -2382,11 +2509,12 @@ fn run_inner(
             Ok(())
         }
         Commands::Verify { package_id } => {
-            let id = PackageId::new(package_id)?;
             let bases = PlatformEnvBases::from_env();
             let db_path =
                 resolve_state_db_path(scope, &bases, cli.root.as_deref(), project_root.as_deref())?;
             let store = StateStore::open(&db_path)?;
+            let cfg = active_config(&cli, scope, project_root.as_deref())?;
+            let id = resolve_local_package_id(&cli, &cfg, &store, scope, package_id)?;
             let report = verify_package(&id, scope, &store)?;
             if cli.json {
                 println!(
@@ -2493,7 +2621,7 @@ fn run_inner(
                 scope,
                 target.os,
                 &bases,
-                &PackageId::new("vget")?,
+                &PackageId::new("vaelget/vget")?,
                 cli.root.as_deref(),
                 project_root.as_deref(),
             )?;
@@ -2663,13 +2791,14 @@ fn run_inner(
                 force,
                 vars,
             } => handle_registry_publish(dir, artifact, cli.force || *force, vars, cli.json),
-            RegistryCmd::Search { query } => {
-                let reg_loc = cli.registry.as_deref().ok_or_else(|| {
-                    CoreError::Registry("--registry <path|url> is required".to_owned())
-                })?;
+            RegistryCmd::Search { query, tags } => {
                 let cfg = active_config(&cli, scope, project_root.as_deref())?;
-                let client = open_verified_registry(reg_loc, &cli.feed_pubkeys, &cfg)?;
-                let hits = client.search(query)?;
+                let client = open_selected_feed(&cli, &cfg, None)?;
+                let parsed_tags: Vec<PackageTag> = tags
+                    .iter()
+                    .map(|tag| PackageTag::new(tag.clone()))
+                    .collect::<Outcome<_>>()?;
+                let hits = client.search_with_tags(query, &parsed_tags)?;
                 if cli.json {
                     println!(
                         "{}",
@@ -2689,13 +2818,95 @@ fn run_inner(
                 }
                 Ok(())
             }
-            RegistryCmd::Show { package_id } => {
-                let reg_loc = cli.registry.as_deref().ok_or_else(|| {
-                    CoreError::Registry("--registry <path|url> is required".to_owned())
-                })?;
+            RegistryCmd::Tags => {
                 let cfg = active_config(&cli, scope, project_root.as_deref())?;
-                let client = open_verified_registry(reg_loc, &cli.feed_pubkeys, &cfg)?;
-                let idx = client.show(&PackageId::new(package_id)?)?;
+                let client = open_selected_feed(&cli, &cfg, None)?;
+                let tags = client.tags()?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&tags)
+                            .map_err(|e| CoreError::Registry(e.to_string()))?
+                    );
+                } else if tags.is_empty() {
+                    println!("no tags");
+                } else {
+                    for entry in tags {
+                        println!("{} ({})", entry.tag, entry.packages.len());
+                    }
+                }
+                Ok(())
+            }
+            RegistryCmd::Aliases => {
+                let cfg = active_config(&cli, scope, project_root.as_deref())?;
+                let client = open_selected_feed(&cli, &cfg, None)?;
+                let aliases = client.aliases()?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&aliases)
+                            .map_err(|e| CoreError::Registry(e.to_string()))?
+                    );
+                } else if aliases.is_empty() {
+                    println!("no approved aliases");
+                } else {
+                    for entry in aliases {
+                        println!("{} -> {}", entry.alias, entry.id);
+                    }
+                }
+                Ok(())
+            }
+            RegistryCmd::ApproveAlias {
+                dir,
+                alias,
+                package_id,
+                force,
+            } => {
+                let alias = PackageAlias::new(alias.clone())?;
+                let package_id = PackageId::new(package_id.clone())?;
+                let changed = approve_alias(dir, &alias, &package_id, *force)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "alias": alias.as_str(),
+                            "package_id": package_id.as_str(),
+                            "changed": changed,
+                        }))
+                        .map_err(|e| CoreError::Registry(e.to_string()))?
+                    );
+                } else if changed {
+                    println!("approved alias {} -> {}", alias, package_id);
+                } else {
+                    println!("alias {} already approved for {}", alias, package_id);
+                }
+                Ok(())
+            }
+            RegistryCmd::RevokeAlias { dir, alias } => {
+                let alias = PackageAlias::new(alias.clone())?;
+                let changed = revoke_alias(dir, &alias)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "alias": alias.as_str(),
+                            "revoked": changed,
+                        }))
+                        .map_err(|e| CoreError::Registry(e.to_string()))?
+                    );
+                } else if changed {
+                    println!("revoked alias {}", alias);
+                } else {
+                    println!("alias {} was not approved", alias);
+                }
+                Ok(())
+            }
+            RegistryCmd::Show { package_id } => {
+                let cfg = active_config(&cli, scope, project_root.as_deref())?;
+                let client = open_selected_feed(&cli, &cfg, None)?;
+                let (base, _) = split_package_ref(package_id);
+                let id = client.resolve_ref(&base)?;
+                let idx = client.show(&id)?;
                 if cli.json {
                     println!(
                         "{}",
@@ -2714,13 +2925,12 @@ fn run_inner(
                 package_id,
                 version,
             } => {
-                let reg_loc = cli.registry.as_deref().ok_or_else(|| {
-                    CoreError::Registry("--registry <path|url> is required".to_owned())
-                })?;
                 let cfg = active_config(&cli, scope, project_root.as_deref())?;
-                let client = open_verified_registry(reg_loc, &cli.feed_pubkeys, &cfg)?;
-                let resolved =
-                    client.resolve(&PackageId::new(package_id)?, version.as_deref(), &target)?;
+                let client = open_selected_feed(&cli, &cfg, None)?;
+                let (base, inline_version) = split_package_ref(package_id);
+                let id = client.resolve_ref(&base)?;
+                let version = version.as_deref().or(inline_version.as_deref());
+                let resolved = client.resolve(&id, version, &target)?;
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&resolved)
@@ -2738,6 +2948,7 @@ fn run_inner(
                 sign_key,
                 sign_packages,
                 expires_in,
+                aliases,
             } => {
                 let var_map = parse_var_pairs(vars)?;
                 let key_pair = sign_key
@@ -2756,6 +2967,7 @@ fn run_inner(
                         sign_key: key_pair.as_ref(),
                         sign_packages: *sign_packages,
                         expires_in_secs: ttl,
+                        aliases_file: aliases.as_deref(),
                     },
                 )?;
                 if cli.json {
@@ -2782,6 +2994,9 @@ fn run_inner(
                         for update in &report.latest_updated {
                             println!("  {} -> {}", update.id, update.latest);
                         }
+                    }
+                    if report.aliases_updated {
+                        println!("updated approved alias index in {}", report.feed);
                     }
                     if report.signed {
                         println!("signed feed.json -> {}/feed.json.sig", report.feed);
@@ -2842,16 +3057,18 @@ fn run_inner(
                 pubkey,
                 require_sig,
             } => {
-                let reg_loc = feed.as_deref().or(cli.registry.as_deref()).ok_or_else(|| {
-                    CoreError::Registry("feed path/URL or --registry is required".to_owned())
-                })?;
                 let cfg = active_config(&cli, scope, project_root.as_deref())?;
-                let client = RegistryClient::open(reg_loc)?;
+                let resolved_feed = resolve_active_feed(&cli, &cfg, feed.as_deref())?;
+                let client = RegistryClient::open(&resolved_feed.location)?;
                 let feed_name = client.feed_descriptor_optional()?.map(|f| f.name);
-                let mut keys = cfg.trust.keys_for_feed(reg_loc, feed_name.as_deref())?;
+                let mut keys = cfg.trust.keys_for_feed(
+                    &resolved_feed.location,
+                    resolved_feed.name.as_deref().or(feed_name.as_deref()),
+                )?;
+                keys.extend(parse_public_keys(&resolved_feed.public_keys)?);
                 keys.extend(parse_public_keys(&cli.feed_pubkeys)?);
                 keys.extend(parse_public_keys(pubkey)?);
-                let must_sign = *require_sig || cfg.trust.require_signed_feeds || !keys.is_empty();
+                let must_sign = *require_sig || resolved_feed.require_signed || !keys.is_empty();
                 let report = client.verify_feed(&keys, must_sign)?;
                 if cli.json {
                     println!(
@@ -2861,17 +3078,186 @@ fn run_inner(
                     );
                 } else {
                     println!(
-                        "verified feed {} v{} (snapshot v{}, {} package(s), signature={})",
+                        "verified feed {} v{} (snapshot v{}, {} package(s), {} alias(es), {} tag(s), signature={})",
                         report.name,
                         report.schema_version,
                         report.snapshot_version,
                         report.package_count,
+                        report.alias_count,
+                        report.tag_count,
                         if report.signature_verified {
                             report.verified_key_id.as_deref().unwrap_or("verified")
                         } else {
                             "unsigned"
                         }
                     );
+                }
+                Ok(())
+            }
+            RegistryCmd::List => {
+                let cfg = active_config(&cli, scope, project_root.as_deref())?;
+                let resolved_default = cfg
+                    .resolve_feed(None, allow_builtin_default(&cli))
+                    .ok()
+                    .flatten();
+                let builtin_enabled = allow_builtin_default(&cli) && !cfg.disable_default_feed;
+                let mut rows: Vec<serde_json::Value> = Vec::new();
+                for feed in &cfg.feeds {
+                    let is_default = resolved_default.as_ref().is_some_and(|resolved| {
+                        !resolved.is_builtin_default
+                            && resolved.name.as_deref() == Some(feed.name.as_str())
+                    });
+                    rows.push(serde_json::json!({
+                        "name": feed.name,
+                        "location": feed.location,
+                        "default": is_default,
+                        "builtin": false,
+                        "require_signed": feed.require_signed,
+                        "public_keys": feed.public_keys,
+                    }));
+                }
+                if builtin_enabled {
+                    let is_default = resolved_default
+                        .as_ref()
+                        .is_some_and(|resolved| resolved.is_builtin_default);
+                    rows.push(serde_json::json!({
+                        "name": OFFICIAL_DEFAULT_FEED_NAME,
+                        "location": OFFICIAL_DEFAULT_FEED_URL,
+                        "default": is_default,
+                        "builtin": true,
+                        "require_signed": true,
+                        "public_keys": [OFFICIAL_DEFAULT_FEED_PUBKEY],
+                    }));
+                }
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rows)
+                            .map_err(|e| CoreError::Registry(e.to_string()))?
+                    );
+                } else {
+                    for row in &rows {
+                        let marker = if row["default"] == true {
+                            " (default)"
+                        } else {
+                            ""
+                        };
+                        println!(
+                            "{} -> {}{}",
+                            row["name"].as_str().unwrap_or_default(),
+                            row["location"].as_str().unwrap_or_default(),
+                            marker
+                        );
+                    }
+                }
+                Ok(())
+            }
+            RegistryCmd::Add {
+                name,
+                location,
+                default,
+                pubkeys,
+                require_signed,
+            } => {
+                let cfg_path = active_config_path(&cli, scope, project_root.as_deref())?;
+                let mut cfg = load_vaelget_config(&cfg_path)?;
+                if cfg.feeds.iter().any(|feed| feed.name == *name) {
+                    return Err(CoreError::Config {
+                        code: "CONFIG_INVALID",
+                        message: format!("duplicate feed name `{name}`"),
+                    });
+                }
+                if *default {
+                    for feed in &mut cfg.feeds {
+                        feed.default = false;
+                    }
+                    cfg.default_feed = None;
+                }
+                cfg.feeds.push(FeedConfig {
+                    name: name.clone(),
+                    location: location.clone(),
+                    default: *default,
+                    require_signed: require_signed.then_some(true),
+                    public_keys: pubkeys.clone(),
+                });
+                persist_config(&cfg_path, &cfg)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "name": name,
+                            "location": location,
+                            "default": default,
+                            "config": cfg_path.to_string_lossy(),
+                        }))
+                        .map_err(|e| CoreError::Config {
+                            code: "CONFIG_SERIALIZE",
+                            message: e.to_string(),
+                        })?
+                    );
+                } else {
+                    println!(
+                        "added feed {} -> {}{}",
+                        name,
+                        location,
+                        if *default { " (default)" } else { "" }
+                    );
+                }
+                Ok(())
+            }
+            RegistryCmd::Remove { name } => {
+                let cfg_path = active_config_path(&cli, scope, project_root.as_deref())?;
+                let mut cfg = load_vaelget_config(&cfg_path)?;
+                let Some(pos) = cfg.feeds.iter().position(|feed| feed.name == *name) else {
+                    return Err(CoreError::Config {
+                        code: "CONFIG_INVALID",
+                        message: format!("unknown feed `{name}`"),
+                    });
+                };
+                cfg.feeds.remove(pos);
+                if cfg.default_feed.as_deref() == Some(name.as_str()) {
+                    cfg.default_feed = None;
+                }
+                persist_config(&cfg_path, &cfg)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "removed": name,
+                            "config": cfg_path.to_string_lossy(),
+                        }))
+                        .map_err(|e| CoreError::Config {
+                            code: "CONFIG_SERIALIZE",
+                            message: e.to_string(),
+                        })?
+                    );
+                } else {
+                    println!("removed feed {}", name);
+                }
+                Ok(())
+            }
+            RegistryCmd::SetDefault { name } => {
+                let cfg_path = active_config_path(&cli, scope, project_root.as_deref())?;
+                let mut cfg = load_vaelget_config(&cfg_path)?;
+                for feed in &mut cfg.feeds {
+                    feed.default = false;
+                }
+                cfg.default_feed = Some(name.clone());
+                persist_config(&cfg_path, &cfg)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "default_feed": name,
+                            "config": cfg_path.to_string_lossy(),
+                        }))
+                        .map_err(|e| CoreError::Config {
+                            code: "CONFIG_SERIALIZE",
+                            message: e.to_string(),
+                        })?
+                    );
+                } else {
+                    println!("default feed set to {}", name);
                 }
                 Ok(())
             }
@@ -2931,7 +3317,7 @@ fn find_binary(
             candidate_scope,
             os,
             bases,
-            &PackageId::new("vget")?,
+            &PackageId::new("vaelget/vget")?,
             root,
             project,
         )?;
@@ -3019,22 +3405,230 @@ fn find_binary(
     )))
 }
 
-pub(crate) fn active_config(
+pub(crate) fn active_config_path(
     cli: &Cli,
     scope: InstallScope,
     project: Option<&Path>,
-) -> Outcome<VaelgetConfig> {
-    let path = match &cli.config {
-        Some(path) => path.clone(),
+) -> Outcome<PathBuf> {
+    match &cli.config {
+        Some(path) => Ok(path.clone()),
         None => PlatformRoots::vaelget_config_path_with_project(
             scope,
             TargetOs::current(),
             &PlatformEnvBases::from_env(),
             cli.root.as_deref(),
             project,
-        )?,
-    };
+        ),
+    }
+}
+
+pub(crate) fn active_config(
+    cli: &Cli,
+    scope: InstallScope,
+    project: Option<&Path>,
+) -> Outcome<VaelgetConfig> {
+    let path = active_config_path(cli, scope, project)?;
     load_vaelget_config(&path)
+}
+
+fn env_disables_default_feed() -> bool {
+    std::env::var("VAELGET_DISABLE_DEFAULT_FEED")
+        .ok()
+        .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+}
+
+fn allow_builtin_default(cli: &Cli) -> bool {
+    !cli.no_default_feed && !env_disables_default_feed()
+}
+
+pub(crate) fn resolve_feed_optional(
+    cli: &Cli,
+    cfg: &VaelgetConfig,
+    explicit: Option<&str>,
+) -> Outcome<Option<ResolvedFeed>> {
+    let spec = explicit.or(cli.registry.as_deref());
+    cfg.resolve_feed(spec, allow_builtin_default(cli))
+}
+
+pub(crate) fn resolve_active_feed(
+    cli: &Cli,
+    cfg: &VaelgetConfig,
+    explicit: Option<&str>,
+) -> Outcome<ResolvedFeed> {
+    resolve_feed_optional(cli, cfg, explicit)?.ok_or_else(|| {
+        CoreError::Registry(
+            "no package feed selected: pass --registry <path|name|url> or configure a default feed"
+                .to_owned(),
+        )
+    })
+}
+
+pub(crate) fn open_resolved_feed(
+    feed: &ResolvedFeed,
+    cli_feed_pubkeys: &[String],
+    cfg: &VaelgetConfig,
+) -> Outcome<RegistryClient> {
+    let client = RegistryClient::open(&feed.location)?;
+    let mut trusted = cfg
+        .trust
+        .keys_for_feed(&feed.location, feed.name.as_deref())?;
+    trusted.extend(parse_public_keys(&feed.public_keys)?);
+    trusted.extend(parse_public_keys(cli_feed_pubkeys)?);
+    let require_sig = feed.require_signed || !trusted.is_empty();
+    client.verify_client_trust(&trusted, require_sig)?;
+    Ok(client)
+}
+
+pub(crate) fn open_selected_feed(
+    cli: &Cli,
+    cfg: &VaelgetConfig,
+    explicit: Option<&str>,
+) -> Outcome<RegistryClient> {
+    let feed = resolve_active_feed(cli, cfg, explicit)?;
+    open_resolved_feed(&feed, &cli.feed_pubkeys, cfg)
+}
+
+fn persist_config(path: &Path, cfg: &VaelgetConfig) -> Outcome<()> {
+    cfg.validate()?;
+    let raw = toml::to_string_pretty(cfg).map_err(|e| CoreError::Config {
+        code: "CONFIG_SERIALIZE",
+        message: e.to_string(),
+    })?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(raw.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn split_package_ref(spec: &str) -> (String, Option<String>) {
+    if let Some((base, version)) = spec.rsplit_once('@')
+        && !base.is_empty()
+        && !version.is_empty()
+    {
+        return (base.to_owned(), Some(version.to_owned()));
+    }
+    (spec.to_owned(), None)
+}
+
+fn version_req_from_spec(version: Option<&str>) -> Outcome<Option<String>> {
+    let Some(version) = version else {
+        return Ok(None);
+    };
+    let trimmed = version.trim();
+    if trimmed.is_empty() || trimmed == "latest" || trimmed == "*" {
+        return Ok(None);
+    }
+    if semver::Version::parse(trimmed).is_ok() {
+        return Ok(Some(format!("={trimmed}")));
+    }
+    if semver::VersionReq::parse(trimmed).is_ok() {
+        return Ok(Some(trimmed.to_owned()));
+    }
+    Err(CoreError::Manifest(format!(
+        "invalid version requirement {version:?}"
+    )))
+}
+
+fn installed_package_ids(store: &StateStore, scope: InstallScope) -> Outcome<BTreeSet<PackageId>> {
+    let mut ids = BTreeSet::new();
+    for package in store.list_installed(Some(scope))? {
+        ids.insert(PackageId::new(&package.id)?);
+    }
+    for version in store.list_versions(None, Some(scope))? {
+        ids.insert(PackageId::new(&version.id)?);
+    }
+    Ok(ids)
+}
+
+fn maybe_local_feed_client(cli: &Cli, cfg: &VaelgetConfig) -> Outcome<Option<RegistryClient>> {
+    let configured = !cfg.feeds.is_empty()
+        || cfg
+            .default_feed
+            .as_deref()
+            .is_some_and(|name| name != OFFICIAL_DEFAULT_FEED_NAME);
+    if cli.registry.is_none() && !configured {
+        return Ok(None);
+    }
+    // Only consult the feed when it is explicitly selected or configured; never
+    // force the built-in network feed merely to resolve a local-state name.
+    let explicit = cli.registry.is_some();
+    let spec = cli.registry.as_deref();
+    let Some(feed) = cfg.resolve_feed(spec, allow_builtin_default(cli))? else {
+        return Ok(None);
+    };
+    if feed.is_builtin_default && !explicit {
+        return Ok(None);
+    }
+    open_resolved_feed(&feed, &cli.feed_pubkeys, cfg).map(Some)
+}
+
+pub(crate) fn resolve_local_package_id(
+    cli: &Cli,
+    cfg: &VaelgetConfig,
+    store: &StateStore,
+    scope: InstallScope,
+    spec: &str,
+) -> Outcome<PackageId> {
+    if spec.contains('@') {
+        return Err(CoreError::Installer(format!(
+            "inline `@version` is not supported for this command (`{spec}`); pass the package id without `@`"
+        )));
+    }
+    let base = spec.to_owned();
+    if base.contains('/') {
+        return PackageId::new(base);
+    }
+    let alias = PackageAlias::new(base.clone())?;
+    let installed = installed_package_ids(store, scope)?;
+    let name_matches: Vec<PackageId> = installed
+        .iter()
+        .filter(|id| id.name() == alias.as_str())
+        .cloned()
+        .collect();
+    if let Some(client) = maybe_local_feed_client(cli, cfg)?
+        && let Some(target) = client.resolve_alias(&alias)?
+    {
+        if installed.contains(&target) {
+            return Ok(target);
+        }
+        let hint = if name_matches.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; installed package(s) with that name: {} (pass the scoped `<scope>/<name>` explicitly to select one)",
+                name_matches
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        return Err(CoreError::Installer(format!(
+            "approved alias `{base}` resolves to `{target}` in the active feed, but `{target}` is not installed{hint}"
+        )));
+    }
+    if name_matches.len() == 1 {
+        return Ok(name_matches[0].clone());
+    }
+    match name_matches.len() {
+        0 => Err(CoreError::Registry(format!(
+            "package `{base}` is neither installed nor an approved alias in the active feed; use `<scope>/<name>`"
+        ))),
+        _ => Err(CoreError::Installer(format!(
+            "multiple installed packages match `{base}`: {}; use a scoped `<scope>/<name>` id",
+            name_matches
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
 }
 
 fn parse_public_keys(values: &[String]) -> Outcome<Vec<VerifyingKey>> {
@@ -3071,27 +3665,12 @@ fn is_package_artifact(path: &Path) -> bool {
         })
 }
 
-pub(crate) fn open_verified_registry(
-    reg_loc: &str,
-    cli_feed_pubkeys: &[String],
-    cfg: &VaelgetConfig,
-) -> Outcome<RegistryClient> {
-    let client = RegistryClient::open(reg_loc)?;
-    let cli_keys = parse_public_keys(cli_feed_pubkeys)?;
-    let feed_name = client.feed_descriptor_optional()?.map(|f| f.name);
-    let mut trusted = cfg.trust.keys_for_feed(reg_loc, feed_name.as_deref())?;
-    trusted.extend(cli_keys);
-    let require_sig = cfg.trust.require_signed_feeds || !trusted.is_empty();
-    client.verify_client_trust(&trusted, require_sig)?;
-    Ok(client)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn inspect_target_manifest(
     target_arg: &str,
     _scope: InstallScope,
     target: &TargetTriple,
-    registry: Option<&str>,
+    feed: Option<&ResolvedFeed>,
     _allow_file_urls: bool,
     feed_pubkeys: &[String],
     cfg: &VaelgetConfig,
@@ -3111,14 +3690,16 @@ fn inspect_target_manifest(
         return Ok(Some(load_manifest_from_path(as_path)?));
     }
 
-    let reg_loc = registry.ok_or_else(|| {
+    let feed = feed.ok_or_else(|| {
         CoreError::Registry(format!(
-            "{target_arg:?} is not a local file and --registry was not supplied"
+            "{target_arg:?} is not a local file and no package feed is selected"
         ))
     })?;
-    let client = open_verified_registry(reg_loc, feed_pubkeys, cfg)?;
-    let pkg_id = PackageId::new(target_arg)?;
-    match client.resolve(&pkg_id, None, target)? {
+    let client = open_resolved_feed(feed, feed_pubkeys, cfg)?;
+    let (base, version) = split_package_ref(target_arg);
+    let pkg_id = client.resolve_ref(&base)?;
+    let version_req = version_req_from_spec(version.as_deref())?;
+    match client.resolve(&pkg_id, version_req.as_deref(), target)? {
         ResolvedArtifact::Vpkg { manifest, .. } | ResolvedArtifact::External { manifest, .. } => {
             Ok(Some(manifest))
         }
@@ -3486,12 +4067,9 @@ fn handle_outdated(
     target: &TargetTriple,
     allow_major: bool,
 ) -> Outcome<()> {
-    let registry = cli
-        .registry
-        .as_deref()
-        .ok_or_else(|| CoreError::Registry("--registry is required".into()))?;
     let cfg = active_config(cli, scope, project)?;
-    let client = open_verified_registry(registry, &cli.feed_pubkeys, &cfg)?;
+    let feed = resolve_active_feed(cli, &cfg, None)?;
+    let client = open_resolved_feed(&feed, &cli.feed_pubkeys, &cfg)?;
     let store = open_command_store(cli, scope, project)?;
     let mut results = Vec::new();
     for pkg in store.list_installed_packages(Some(scope))? {
@@ -3580,26 +4158,81 @@ fn handle_upgrade(
             "refusing cross-OS upgrade without --root <sandbox>".into(),
         ));
     }
-    let registry = cli
-        .registry
-        .as_deref()
-        .ok_or_else(|| CoreError::Registry("--registry is required".into()))?;
     let cfg = active_config(cli, scope, project)?;
-    let client = open_verified_registry(registry, &cli.feed_pubkeys, &cfg)?;
+    let feed = resolve_active_feed(cli, &cfg, None)?;
+    let client = open_resolved_feed(&feed, &cli.feed_pubkeys, &cfg)?;
+    let registry = feed.location.as_str();
     let bases = PlatformEnvBases::from_env();
     let mut store = open_command_store(cli, scope, project)?;
     let packages = store.list_installed_packages(Some(scope))?;
-    if let Some(id) = requested
-        && !packages.iter().any(|p| p.id == id)
+    let resolved_requested = match requested {
+        Some(spec) => {
+            let (base, _) = split_package_ref(spec);
+            if base.contains('/') {
+                Some(PackageId::new(base)?)
+            } else {
+                let alias = PackageAlias::new(base.clone())?;
+                let matches: Vec<&vaelget_core::InstalledPackage> = packages
+                    .iter()
+                    .filter(|pkg| {
+                        PackageId::new(&pkg.id).is_ok_and(|id| id.name() == alias.as_str())
+                    })
+                    .collect();
+                if let Some(target) = client.resolve_alias(&alias)? {
+                    if packages.iter().any(|pkg| pkg.id == target.as_str()) {
+                        Some(target)
+                    } else {
+                        let hint = if matches.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "; installed package(s) with that name: {} (pass the scoped `<scope>/<name>` explicitly to select one)",
+                                matches
+                                    .iter()
+                                    .map(|pkg| pkg.id.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        };
+                        return Err(CoreError::Installer(format!(
+                            "approved alias `{base}` resolves to `{target}` in the active feed, but `{target}` is not installed{hint}"
+                        )));
+                    }
+                } else {
+                    match matches.len() {
+                        1 => Some(PackageId::new(&matches[0].id)?),
+                        0 => {
+                            return Err(CoreError::Registry(format!(
+                                "package `{base}` is neither installed nor an approved alias in the active feed; use `<scope>/<name>`"
+                            )));
+                        }
+                        _ => {
+                            return Err(CoreError::Installer(format!(
+                                "multiple installed packages match `{base}`: {}; use a scoped `<scope>/<name>` id",
+                                matches
+                                    .iter()
+                                    .map(|pkg| pkg.id.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        None => None,
+    };
+    if let Some(id) = &resolved_requested
+        && !packages.iter().any(|p| p.id == id.as_str())
     {
         return Err(CoreError::Installer(format!(
             "package {id} is not installed"
         )));
     }
-    let ordered_packages = if let Some(id) = requested {
+    let ordered_packages = if let Some(id) = &resolved_requested {
         packages
             .into_iter()
-            .filter(|p| p.id == id)
+            .filter(|p| p.id == id.as_str())
             .collect::<Vec<_>>()
     } else {
         sort_packages_dependencies_first(&store, scope, packages)?
@@ -3616,7 +4249,7 @@ fn handle_upgrade(
         let Some(current_pkg) = store.get_installed(&id, scope)? else {
             continue;
         };
-        let candidate = if requested.is_some() {
+        let candidate = if resolved_requested.is_some() {
             client.latest_compatible_version(&id, &current_pkg.version, allow_major)?
         } else {
             client.latest_compatible_version_optional(&id, &current_pkg.version, allow_major)?
@@ -4127,7 +4760,7 @@ impl PreparedInput {
 pub(crate) fn prepare_input(
     target_arg: &str,
     target: &TargetTriple,
-    registry: Option<&str>,
+    feed: Option<&ResolvedFeed>,
     allow_file_urls: bool,
     staging: &Path,
     cfg: &VaelgetConfig,
@@ -4145,7 +4778,7 @@ pub(crate) fn prepare_input(
         return prepare_input(
             &manifest.to_string_lossy(),
             target,
-            registry,
+            feed,
             allow_file_urls,
             staging,
             cfg,
@@ -4215,18 +4848,20 @@ pub(crate) fn prepare_input(
             }
         });
     }
-    let reg = registry.ok_or_else(|| {
+    let feed = feed.ok_or_else(|| {
         CoreError::Registry(format!(
-            "{target_arg:?} is not a local file and --registry was not supplied"
+            "{target_arg:?} is not a local file and no package feed is selected"
         ))
     })?;
-    let pkg_id = PackageId::new(target_arg)?;
-    let resolved =
-        open_verified_registry(reg, feed_pubkeys, cfg)?.resolve(&pkg_id, None, target)?;
+    let (base_spec, version) = split_package_ref(target_arg);
+    let version_req = version_req_from_spec(version.as_deref())?;
+    let client = open_resolved_feed(feed, feed_pubkeys, cfg)?;
+    let pkg_id = client.resolve_ref(&base_spec)?;
+    let resolved = client.resolve(&pkg_id, version_req.as_deref(), target)?;
     prepare_registry_artifact(
         resolved,
         &pkg_id,
-        reg,
+        &feed.location,
         allow_file_urls,
         staging,
         cfg,
@@ -4590,7 +5225,8 @@ fn handle_render(
             } else if let Some(dir) = out_dir {
                 Some(dir.join(format!(
                     "{}-{}.{ext}",
-                    manifest.package.id, manifest.package.version
+                    manifest.package.id.file_slug(),
+                    manifest.package.version
                 )))
             } else if write || check {
                 Some(base_dir.join(format!("vpkg.{ext}")))
@@ -4669,14 +5305,19 @@ fn handle_render(
                 entries.push((
                     format!(
                         "{}-{}.{ext}",
-                        pkg.manifest.package.id, pkg.manifest.package.version
+                        pkg.manifest.package.id.file_slug(),
+                        pkg.manifest.package.version
                     ),
                     &pkg.manifest,
                 ));
             }
             if let Some(ref meta) = bundle.meta {
                 entries.push((
-                    format!("{}-{}.{ext}", meta.package.id, meta.package.version),
+                    format!(
+                        "{}-{}.{ext}",
+                        meta.package.id.file_slug(),
+                        meta.package.version
+                    ),
                     meta,
                 ));
             }
@@ -5102,7 +5743,7 @@ fn handle_pack(
     if let Some(manifest_path) = discover_declarative_manifest(source) {
         let manifest = VaelManifest::from_file(&manifest_path)?;
         let out_path = resolve_single_pack_output(
-            manifest.package.id.as_str(),
+            &manifest.package.id,
             &manifest.package.version,
             output,
             out_dir,
@@ -5119,7 +5760,7 @@ fn handle_pack(
 }
 
 fn resolve_single_pack_output(
-    id: &str,
+    id: &PackageId,
     version: &str,
     output: Option<&Path>,
     out_dir: Option<&Path>,
@@ -5127,7 +5768,7 @@ fn resolve_single_pack_output(
     if let Some(out) = output {
         return Ok(out.to_path_buf());
     }
-    let filename = format!("{id}-{version}.vpkg");
+    let filename = format!("{}-{version}.vpkg", id.file_slug());
     match out_dir {
         Some(dir) => {
             fs::create_dir_all(dir)?;
@@ -5189,7 +5830,7 @@ fn pack_from_config_script(
             let mut builder = VpkgBuilder::from_manifest_json(manifest.as_ref().clone())?;
             attach_default_dirs(&mut builder, base_dir)?;
             let out_path = resolve_single_pack_output(
-                manifest.package.id.as_str(),
+                &manifest.package.id,
                 &manifest.package.version,
                 output,
                 out_dir,
@@ -5211,7 +5852,8 @@ fn pack_from_config_script(
             for entry in &bundle.packages {
                 let filename = format!(
                     "{}-{}.vpkg",
-                    entry.manifest.package.id, entry.manifest.package.version
+                    entry.manifest.package.id.file_slug(),
+                    entry.manifest.package.version
                 );
                 let out_path = dir.join(&filename);
                 let vpkg_meta = build_bundle_vpkg(base_dir, entry, &out_path)?;
@@ -5223,7 +5865,8 @@ fn pack_from_config_script(
                 let sha = sha256_hex(rendered.as_bytes());
                 let meta_path = dir.join(format!(
                     "{}-{}.toml",
-                    meta_manifest.package.id, meta_manifest.package.version
+                    meta_manifest.package.id.file_slug(),
+                    meta_manifest.package.version
                 ));
                 fs::write(&meta_path, rendered.as_bytes())?;
                 Some((meta_manifest, meta_path, sha))
@@ -5458,7 +6101,8 @@ fn handle_registry_publish(
                     let stage = tempdir()?;
                     let vpkg_path = stage.path().join(format!(
                         "{}-{}.vpkg",
-                        manifest.package.id, manifest.package.version
+                        manifest.package.id.file_slug(),
+                        manifest.package.version
                     ));
                     pack_manifest_json(*manifest, base_dir, &vpkg_path)?;
                     publish_vpkg(reg_dir, &vpkg_path, overwrite)?
@@ -5490,7 +6134,8 @@ fn handle_registry_publish(
                     if entry.manifest.package.kind == PackageKind::Package {
                         let vpkg_path = stage.path().join(format!(
                             "{}-{}.vpkg",
-                            entry.manifest.package.id, entry.manifest.package.version
+                            entry.manifest.package.id.file_slug(),
+                            entry.manifest.package.version
                         ));
                         build_bundle_vpkg(base_dir, entry, &vpkg_path)?;
                         published.push(publish_vpkg(reg_dir, &vpkg_path, overwrite)?);
@@ -5541,7 +6186,8 @@ fn handle_registry_publish(
             let stage = tempdir()?;
             let vpkg_path = stage.path().join(format!(
                 "{}-{}.vpkg",
-                manifest.package.id, manifest.package.version
+                manifest.package.id.file_slug(),
+                manifest.package.version
             ));
             pack(artifact, &vpkg_path)?;
             let pub_ver = publish_vpkg(reg_dir, &vpkg_path, overwrite)?;
@@ -5620,15 +6266,9 @@ fn parse_var_pairs(raw_vars: &[String]) -> Outcome<BTreeMap<String, String>> {
     Ok(map)
 }
 
-fn derive_dir_package_id(dir: &Path) -> Outcome<String> {
-    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let stem = canonical
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("my-package");
+fn sanitize_identity_segment(raw: &str) -> String {
     let mut out = String::new();
-    for ch in stem.chars() {
+    for ch in raw.chars() {
         let lower = ch.to_ascii_lowercase();
         if lower.is_ascii_lowercase() || lower.is_ascii_digit() || matches!(lower, '-' | '_' | '.')
         {
@@ -5639,10 +6279,20 @@ fn derive_dir_package_id(dir: &Path) -> Outcome<String> {
     }
     let trimmed = out.trim_matches(|c| c == '-' || c == '.');
     if trimmed.is_empty() {
-        Ok("my-package".to_owned())
+        "my-package".to_owned()
     } else {
-        Ok(trimmed.to_owned())
+        trimmed.to_owned()
     }
+}
+
+fn derive_dir_package_id(dir: &Path) -> Outcome<String> {
+    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let stem = canonical
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("my-package");
+    Ok(format!("local/{}", sanitize_identity_segment(stem)))
 }
 
 fn render_init_template(
@@ -5651,6 +6301,7 @@ fn render_init_template(
     kind: InitKindArg,
     format: InitFormatArg,
 ) -> Outcome<String> {
+    let pkg_name = id.rsplit('/').next().unwrap_or(id);
     match format {
         InitFormatArg::Js | InitFormatArg::Vjs => Ok(match kind {
             InitKindArg::Package => format!(
@@ -5666,7 +6317,7 @@ export default defineConfig((ctx) => ({{
     kind: "package",
   }},
   install: {{
-    bins: ["bin/{id}"],
+    bins: ["bin/{pkg_name}"],
   }},
 }}));
 "#
@@ -5717,11 +6368,11 @@ for (const item of checksums) {{
   sources.push({{
     os: item.os,
     arch: item.arch,
-    url: `https://example.com/{id}-v{version}-${{item.os}}-${{item.arch}}.tar.gz`,
+    url: `https://example.com/{pkg_name}-v{version}-${{item.os}}-${{item.arch}}.tar.gz`,
     sha256: item.sha256,
     format: "tar.gz",
     stripComponents: 1,
-    verifyBin: "{id}",
+    verifyBin: "{pkg_name}",
   }});
 }}
 
@@ -5737,7 +6388,7 @@ export default defineConfig({{
   }},
   sources,
   install: {{
-    bin: "{id}",
+    bin: "{pkg_name}",
   }},
 }});
 "#,
@@ -5758,7 +6409,7 @@ export default defineConfig((ctx) => ({{
     kind: "package",
   }},
   install: {{
-    bins: ["bin/{id}"],
+    bins: ["bin/{pkg_name}"],
   }},
 }}));
 "#
@@ -5809,11 +6460,11 @@ for (const item of checksums) {{
   sources.push({{
     os: item.os,
     arch: item.arch,
-    url: `https://example.com/{id}-v{version}-${{item.os}}-${{item.arch}}.tar.gz`,
+    url: `https://example.com/{pkg_name}-v{version}-${{item.os}}-${{item.arch}}.tar.gz`,
     sha256: item.sha256,
     format: "tar.gz" as const,
     stripComponents: 1,
-    verifyBin: "{id}",
+    verifyBin: "{pkg_name}",
   }});
 }}
 
@@ -5829,7 +6480,7 @@ export default defineConfig({{
   }},
   sources,
   install: {{
-    bin: "{id}",
+    bin: "{pkg_name}",
   }},
 }});
 "#,

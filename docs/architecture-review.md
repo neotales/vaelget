@@ -31,7 +31,7 @@ This document summarizes Vaelget's threat model, cross-platform invariants, and 
 
 5. **Package & Feed Cryptographic Verification (`vaelget-core` + `vaelget-registry`)**
    - Ed25519 package signatures (`vaelget-ed25519-v1`) and multi-signature-capable feed signatures (`vaelget-feed-ed25519-v1`, `schema_version = 2` bundles) enforce strict domain separation and TOCTOU-free byte verification.
-   - Signed v2 feeds bind `feed.json.sig` -> `feed.json` (`snapshot_version`, `expires_at`, `catalog_sha256`) -> `catalog.ndjson.zst` (`index_sha256`) -> `index/<shard>/<id>.ndjson` (`manifest_sha256`) -> Tier-3 `manifest.json` and `.vpkg`. All trust checks fail closed.
+   - Signed v2 feeds bind `feed.json.sig` -> `feed.json` (`snapshot_version`, `expires_at`, `catalog_sha256`, `aliases_sha256`, `tags_sha256`) -> `catalog.ndjson.zst` (`index_sha256`), `aliases.ndjson.zst`, and `tags.ndjson.zst` -> `index/<shard>/<scope>/<name>.ndjson` (`manifest_sha256`) -> Tier-3 `vpkg.<ver>.json` and `.vpkg`. Publishing never auto-approves manifest aliases, and all trust checks fail closed.
 
 6. **OSPM Provider Hardening (`vaelget-ospm`)**
    - `SystemRunner` drains `stdout` and `stderr` concurrently on scoped reader threads (eliminating pipe-buffer deadlocks).

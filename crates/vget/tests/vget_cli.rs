@@ -24,6 +24,7 @@ fn isolate_host_env(cmd: &mut Command, home: &std::path::Path, vael_data: &std::
         .env("XDG_CACHE_HOME", home.join(".cache"))
         .env("LOCALAPPDATA", home.join("AppData/Local"))
         .env("APPDATA", home.join("AppData/Roaming"))
+        .env("VAELGET_DISABLE_DEFAULT_FEED", "1")
         .env_remove("XDG_RUNTIME_DIR");
 }
 
@@ -53,6 +54,7 @@ impl DependencyFixture {
             .arg(&self.root)
             .arg("--registry")
             .arg(&self.registry)
+            .env("VAELGET_DISABLE_DEFAULT_FEED", "1")
             .args(args)
             .output()
             .unwrap()
@@ -70,15 +72,28 @@ impl DependencyFixture {
     }
 
     fn publish(&self, id: &str, version: &str, deps: &[(&str, &str)], extra: &str) {
-        let dir = self.tmp.path().join(format!("{id}-{version}"));
+        let pkg_id = if id.contains('/') {
+            id.to_owned()
+        } else {
+            format!("acme/{id}")
+        };
+        let (scope, name) = pkg_id.split_once('/').expect("scoped package id");
+        let slug = format!("p{}-{scope}-{name}", scope.len());
+        let dir = self.tmp.path().join(format!("{slug}-{version}"));
+        let bin_name = id.rsplit('/').next().unwrap_or(id);
         fs::create_dir_all(dir.join("bin")).unwrap();
         fs::create_dir_all(dir.join("files")).unwrap();
-        fs::write(dir.join("bin").join(id), format!("{id}-{version}")).unwrap();
+        fs::write(dir.join("bin").join(bin_name), format!("{id}-{version}")).unwrap();
         fs::write(dir.join("files/old"), b"old file").unwrap();
-        let mut text = format!("[package]\nid = \"{id}\"\nversion = \"{version}\"\n");
+        let mut text = format!("[package]\nid = \"{pkg_id}\"\nversion = \"{version}\"\n");
         for (dep, req) in deps {
+            let dep_id = if dep.contains('/') {
+                (*dep).to_owned()
+            } else {
+                format!("acme/{dep}")
+            };
             text.push_str(&format!(
-                "\n[[dependencies]]\nid = \"{dep}\"\nversion_req = \"{req}\"\n"
+                "\n[[dependencies]]\nid = \"{dep_id}\"\nversion_req = \"{req}\"\n"
             ));
         }
         let second = if id == "tool" && version == "1.1.0" {
@@ -91,10 +106,10 @@ impl DependencyFixture {
             ""
         };
         text.push_str(&format!(
-            "\n[install]\nbins = [{{ src = \"bin/{id}\", name = \"{id}\" }}{second}]\n{extra}\n"
+            "\n[install]\nbins = [{{ src = \"bin/{bin_name}\", name = \"{bin_name}\" }}{second}]\n{extra}\n"
         ));
         fs::write(dir.join("vpkg.toml"), text).unwrap();
-        let archive = self.tmp.path().join(format!("{id}-{version}.vpkg"));
+        let archive = self.tmp.path().join(format!("{slug}-{version}.vpkg"));
         self.ok(&[
             "pack",
             dir.to_str().unwrap(),
@@ -113,7 +128,7 @@ impl DependencyFixture {
         self.publish("base", "1.0.0", &[], "");
         self.publish("mid", "1.0.0", &[("base", "^1.0")], "");
         self.publish("app", "1.0.0", &[("mid", "^1.0")], "");
-        self.ok(&["-y", "install", "app"]);
+        self.ok(&["-y", "install", "acme/app"]);
     }
 }
 
@@ -136,12 +151,12 @@ fn dsc_profile(f: &DependencyFixture, text: &str) -> PathBuf {
 
 const REBOOT_PROFILE: &str = r#"
 [machine]
-id = "reboot-test"
+id = "machine/reboot-test"
 [[packages]]
-id = "post-reboot-app"
-depends_on = ["driver-pkg"]
+id = "acme/post-reboot-app"
+depends_on = ["acme/driver-pkg"]
 [[packages]]
-id = "driver-pkg"
+id = "acme/driver-pkg"
 reboot = "required"
 "#;
 
@@ -151,24 +166,24 @@ fn dsc_diff_converges_and_upgrades_latest() {
     for id in ["base", "app", "bloat"] {
         f.publish(id, "1.0.0", &[], "");
     }
-    f.ok(&["-y", "install", "bloat"]);
+    f.ok(&["-y", "install", "acme/bloat"]);
     let profile = dsc_profile(
         &f,
         r#"
 [machine]
-id = "workstation"
+id = "machine/workstation"
 [[packages]]
-id = "app"
+id = "acme/app"
 ensure = "latest"
-depends_on = ["base"]
+depends_on = ["acme/base"]
 [[packages]]
-id = "base"
+id = "acme/base"
 ensure = "present"
 [[packages]]
-id = "bloat"
+id = "acme/bloat"
 ensure = "absent"
 [[packages]]
-id = "other-os"
+id = "acme/other-os"
 os = ["windows"]
 "#,
     );
@@ -176,11 +191,11 @@ os = ["windows"]
     let plan = dsc_json(f.run(&["--os", "linux", "--json", "apply", p, "--diff"]), 0);
     let steps = plan["steps"].as_array().unwrap();
     let step = |id: &str| steps.iter().find(|s| s["id"] == id).unwrap();
-    assert_eq!(step("base")["action"], "install");
-    assert_eq!(step("app")["action"], "install");
-    assert_eq!(step("bloat")["action"], "remove");
-    assert_eq!(step("other-os")["action"], "skip_os_mismatch");
-    assert!(step("base")["seq"].as_u64() < step("app")["seq"].as_u64());
+    assert_eq!(step("acme/base")["action"], "install");
+    assert_eq!(step("acme/app")["action"], "install");
+    assert_eq!(step("acme/bloat")["action"], "remove");
+    assert_eq!(step("acme/other-os")["action"], "skip_os_mismatch");
+    assert!(step("acme/base")["seq"].as_u64() < step("acme/app")["seq"].as_u64());
     assert!(!f.root.join("user/bin/base").exists());
     assert!(f.root.join("user/bin/bloat").exists());
     let result = dsc_json(f.run(&["--os", "linux", "--json", "apply", p, "--yes"]), 0);
@@ -198,7 +213,7 @@ os = ["windows"]
         fs::read_to_string(f.root.join("user/bin/app")).unwrap(),
         "app-1.1.0"
     );
-    f.ok(&["verify", "app"]);
+    f.ok(&["verify", "acme/app"]);
 }
 
 #[test]
@@ -236,7 +251,7 @@ fn dsc_reboot_checkpoint_status_resume_and_changed_profile() {
     assert_eq!(status["steps"][1]["status"], "pending");
     fs::write(
         &profile,
-        REBOOT_PROFILE.replace("reboot-test", "changed-test"),
+        REBOOT_PROFILE.replace("machine/reboot-test", "machine/changed-test"),
     )
     .unwrap();
     assert!(
@@ -250,7 +265,7 @@ fn dsc_reboot_checkpoint_status_resume_and_changed_profile() {
     assert_eq!(resumed["status"], "converged");
     assert!(!marker.exists());
     assert!(f.root.join("user/bin/post-reboot-app").is_file());
-    f.ok(&["verify", "post-reboot-app"]);
+    f.ok(&["verify", "acme/post-reboot-app"]);
     let status = dsc_json(f.run(&["--json", "apply", "--status", id]), 0);
     assert_eq!(status["status"], "completed");
 }
@@ -266,9 +281,9 @@ fn dsc_final_step_reboot_prints_a_reusable_resume_command() {
         &script,
         r#"
 export default defineMachineConfig(ctx => ({
-  machine: { id: "final-reboot" },
+  machine: { id: "machine/final-reboot" },
   defaults: { scope: "project" },
-  packages: ctx.vars.mode === "name with 'quotes' and $values" ? [{ id: "driver-pkg" }] : []
+  packages: ctx.vars.mode === "name with 'quotes' and $values" ? [{ id: "acme/driver-pkg" }] : []
 }));
 "#,
     )
@@ -315,9 +330,9 @@ fn dsc_applies_side_by_side_and_removes_only_the_requested_version() {
     let f = DependencyFixture::new();
     let profile_text = r#"
 [machine]
-id = "side-by-side-test"
+id = "machine/side-by-side-test"
 [[packages]]
-id = "side-tool"
+id = "acme/side-tool"
 side_by_side = true
 ensure = "latest"
 "#;
@@ -329,7 +344,7 @@ ensure = "latest"
     f.publish("side-tool", "1.1.0", &[], "");
     assert_eq!(apply()["applied"], 1);
     assert_eq!(apply()["applied"], 0);
-    let versions = || dsc_json(f.run(&["--json", "versions", "side-tool"]), 0);
+    let versions = || dsc_json(f.run(&["--json", "versions", "acme/side-tool"]), 0);
     assert_eq!(versions().as_array().unwrap().len(), 2);
     fs::write(&profile, profile_text.replace("\"latest\"", "\"absent\"")).unwrap();
     let rejected = f.run(&["apply", p, "--yes"]);
@@ -410,9 +425,9 @@ fn dsc_ospm_checks_presence_trust_and_approval_before_changes() {
     let profile = dir.path().join("machine.toml");
     let profile_text = r#"
 [machine]
-id = "ospm-test"
+id = "machine/ospm-test"
 [[packages]]
-id = "test-pkg"
+id = "acme/test-pkg"
 source = { type = "ospm", provider = "apt", package = "test-pkg" }
 scope = "global"
 ensure = "present"
@@ -519,8 +534,8 @@ fn dsc_typescript_examples_and_variable_apply() {
         &script,
         r#"
 export default defineMachineConfig(ctx => ({
-  machine: { id: "variable-test" },
-  packages: ctx.vars.profile === "dev" ? [{ id: "selected" }] : []
+  machine: { id: "machine/variable-test" },
+  packages: ctx.vars.profile === "dev" ? [{ id: "acme/selected" }] : []
 }));
 "#,
     )
@@ -546,9 +561,9 @@ fn upgrade_rejects_incompatible_dependent() {
     let f = DependencyFixture::new();
     f.publish("base", "1.0.0", &[], "");
     f.publish("app", "1.0.0", &[("base", "^1.0")], "");
-    f.ok(&["-y", "install", "app"]);
+    f.ok(&["-y", "install", "acme/app"]);
     f.publish("base", "2.0.0", &[], "");
-    let out = f.run(&["-y", "upgrade", "base", "--allow-major"]);
+    let out = f.run(&["-y", "upgrade", "acme/base", "--allow-major"]);
     assert!(!out.status.success());
     let error = String::from_utf8_lossy(&out.stderr);
     assert!(error.contains("app") && error.contains("^1.0"), "{error}");
@@ -562,9 +577,9 @@ fn upgrade_rejects_incompatible_dependent() {
 fn rewritten_old_registry_manifest_cannot_hide_new_demands() {
     let f = DependencyFixture::new();
     f.publish("tool", "1.0.0", &[], "");
-    f.ok(&["-y", "install", "tool"]);
+    f.ok(&["-y", "install", "acme/tool"]);
     f.publish("tool", "1.1.0", &[], "reboot_required = true");
-    let manifest_path = f.registry.join("packages/t/tool/vpkg.1.0.0.json");
+    let manifest_path = f.registry.join("packages/a/acme/tool/vpkg.1.0.0.json");
     let text = fs::read_to_string(&manifest_path).unwrap();
     let mut doc: serde_json::Value = serde_json::from_str(&text).unwrap();
     doc["install"]["reboot_required"] = serde_json::json!(true);
@@ -573,7 +588,7 @@ fn rewritten_old_registry_manifest_cannot_hide_new_demands() {
     let new_manifest_sha = vaelget_core::sha256_hex(changed.as_bytes());
     fs::write(&manifest_path, changed.as_bytes()).unwrap();
 
-    let shard_path = f.registry.join("index/to/ol/tool.ndjson");
+    let shard_path = f.registry.join("index/a/acme/tool.ndjson");
     let shard_text = fs::read_to_string(&shard_path).unwrap();
     let updated_shard: String = shard_text
         .lines()
@@ -587,7 +602,7 @@ fn rewritten_old_registry_manifest_cannot_hide_new_demands() {
         })
         .collect();
     fs::write(&shard_path, updated_shard).unwrap();
-    let out = f.run(&["upgrade", "tool"]);
+    let out = f.run(&["upgrade", "acme/tool"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("demands"));
 }
@@ -603,12 +618,16 @@ fn rejected_root_does_not_install_transitive_dependencies() {
         &[("mid", "^1.0")],
         "\n[demands]\nscript = true\nscript_modules = [\"vael:fs\"]",
     );
-    let out = f.run(&["install", "app"]);
+    let out = f.run(&["install", "acme/app"]);
     assert!(!out.status.success());
     let list = f.ok(&["list"]);
     for id in ["base", "mid", "app"] {
         assert!(!f.root.join("user/bin").join(id).exists());
-        assert!(!list.lines().any(|line| line.starts_with(&format!("{id} "))));
+        assert!(
+            !list
+                .lines()
+                .any(|line| line.starts_with(&format!("acme/{id} ")))
+        );
     }
 }
 
@@ -621,16 +640,17 @@ fn dependency_dag_install_and_removal() {
     let store = StateStore::open(f.root.join("user/state.sqlite")).unwrap();
     for (id, explicit) in [("base", false), ("mid", false), ("app", true)] {
         assert!(f.root.join("user/bin").join(id).is_file());
-        f.ok(&["verify", id]);
+        let spec = format!("acme/{id}");
+        f.ok(&["verify", &spec]);
         assert_eq!(
             store
-                .is_package_explicit(&PackageId::new(id).unwrap(), InstallScope::User)
+                .is_package_explicit(&PackageId::new(&spec).unwrap(), InstallScope::User)
                 .unwrap(),
             explicit
         );
     }
-    assert!(!f.run(&["uninstall", "base"]).status.success());
-    f.ok(&["uninstall", "app"]);
+    assert!(!f.run(&["uninstall", "acme/base"]).status.success());
+    f.ok(&["uninstall", "acme/app"]);
     let dry = f.ok(&["autoremove", "--dry-run"]);
     assert!(dry.contains("base") && dry.contains("mid"), "{dry}");
     f.ok(&["-y", "autoremove"]);
@@ -643,7 +663,7 @@ fn dependency_dag_install_and_removal() {
 fn dependency_cascade_removes_dependents() {
     let f = DependencyFixture::new();
     f.dag();
-    f.ok(&["uninstall", "base", "--cascade"]);
+    f.ok(&["uninstall", "acme/base", "--cascade"]);
     for id in ["app", "mid", "base"] {
         assert!(!f.root.join("user/bin").join(id).exists());
     }
@@ -654,7 +674,7 @@ fn dependency_cycles_and_conflicts_fail_closed() {
     let f = DependencyFixture::new();
     f.publish("a", "1.0.0", &[("b", "^1.0")], "");
     f.publish("b", "1.0.0", &[("a", "^1.0")], "");
-    assert!(!f.run(&["-y", "install", "a"]).status.success());
+    assert!(!f.run(&["-y", "install", "acme/a"]).status.success());
     f.publish("base", "1.0.0", &[], "");
     f.publish("base", "2.0.0", &[], "");
     f.publish("left", "1.0.0", &[("base", "^1.0")], "");
@@ -665,12 +685,14 @@ fn dependency_cycles_and_conflicts_fail_closed() {
         &[("left", "^1.0"), ("right", "^1.0")],
         "",
     );
-    assert!(!f.run(&["-y", "install", "diamond"]).status.success());
+    assert!(!f.run(&["-y", "install", "acme/diamond"]).status.success());
     let list = f.ok(&["list"]);
     for id in ["a", "b", "base", "left", "right", "diamond"] {
         assert!(!f.root.join("user/bin").join(id).exists());
         assert!(
-            !list.lines().any(|line| line.starts_with(&format!("{id} "))),
+            !list
+                .lines()
+                .any(|line| line.starts_with(&format!("acme/{id} "))),
             "{list}"
         );
     }
@@ -688,7 +710,7 @@ fn uninstall_script_is_denied_then_executed() {
         "export function uninstall(vg) { vg.killProcess({ name: 'no-such-vaelget-proc', gracefulTimeoutMs: 0, force: true }); }",
     )
     .unwrap();
-    fs::write(dir.join("vpkg.toml"), "[package]\nid = \"script-tool\"\nversion = \"1.0.0\"\n[demands]\nscript = true\nkill_processes = [\"no-such-vaelget-proc\"]\n[install]\nuninstall_script = \"scripts/uninstall.ts\"\nbins = [{ src = \"bin/tool\", name = \"script-tool\" }]\n").unwrap();
+    fs::write(dir.join("vpkg.toml"), "[package]\nid = \"acme/script-tool\"\nversion = \"1.0.0\"\n[demands]\nscript = true\nkill_processes = [\"no-such-vaelget-proc\"]\n[install]\nuninstall_script = \"scripts/uninstall.ts\"\nbins = [{ src = \"bin/tool\", name = \"script-tool\" }]\n").unwrap();
     let archive = f.tmp.path().join("script.vpkg");
     f.ok(&[
         "pack",
@@ -697,11 +719,11 @@ fn uninstall_script_is_denied_then_executed() {
         archive.to_str().unwrap(),
     ]);
     f.ok(&["-y", "install", archive.to_str().unwrap()]);
-    let denied = f.run(&["uninstall", "script-tool", "--deny-scripts"]);
+    let denied = f.run(&["uninstall", "acme/script-tool", "--deny-scripts"]);
     assert!(!denied.status.success());
     assert!(f.root.join("user/bin/script-tool").is_file());
-    f.ok(&["verify", "script-tool"]);
-    f.ok(&["-y", "uninstall", "script-tool"]);
+    f.ok(&["verify", "acme/script-tool"]);
+    f.ok(&["-y", "uninstall", "acme/script-tool"]);
     assert!(!f.root.join("user/bin/script-tool").exists());
 }
 
@@ -717,7 +739,7 @@ fn uninstall_script_with_privileged_module_is_rejected_in_root_sandbox() {
         "import { writeTextFile } from 'vael:fs'; export async function uninstall(vg) { await writeTextFile('/tmp/vget-test', 'ran'); }",
     )
     .unwrap();
-    fs::write(dir.join("vpkg.toml"), "[package]\nid = \"privileged-script-tool\"\nversion = \"1.0.0\"\n[demands]\nscript = true\nscript_modules = [\"vael:fs\"]\n[install]\nuninstall_script = \"scripts/uninstall.ts\"\nbins = [{ src = \"bin/tool\", name = \"privileged-script-tool\" }]\n").unwrap();
+    fs::write(dir.join("vpkg.toml"), "[package]\nid = \"acme/privileged-script-tool\"\nversion = \"1.0.0\"\n[demands]\nscript = true\nscript_modules = [\"vael:fs\"]\n[install]\nuninstall_script = \"scripts/uninstall.ts\"\nbins = [{ src = \"bin/tool\", name = \"privileged-script-tool\" }]\n").unwrap();
     let archive = f.tmp.path().join("privileged-script.vpkg");
     f.ok(&[
         "pack",
@@ -732,7 +754,7 @@ fn uninstall_script_with_privileged_module_is_rejected_in_root_sandbox() {
         "vael:fs",
         archive.to_str().unwrap(),
     ]);
-    let denied = f.run(&["uninstall", "privileged-script-tool"]);
+    let denied = f.run(&["uninstall", "acme/privileged-script-tool"]);
     assert!(!denied.status.success());
     assert!(!String::from_utf8_lossy(&denied.stderr).is_empty());
     assert!(f.root.join("user/bin/privileged-script-tool").is_file());
@@ -747,21 +769,21 @@ fn outdated_and_upgrade_demand_gate() {
         &[],
         "\n[[install.files]]\nsrc = \"old\"\nroot = \"data\"\ndest = \"old\"",
     );
-    f.ok(&["-y", "install", "tool"]);
-    let old = f.root.join("user/data/tool/old");
+    f.ok(&["-y", "install", "acme/tool"]);
+    let old = f.root.join("user/data/acme/tool/old");
     assert!(old.is_file());
     f.publish("tool", "1.1.0", &[], "reboot_required = true");
     let output = f.ok(&["--json", "outdated"]);
     let json: serde_json::Value = serde_json::from_str(&output).unwrap();
     assert!(json.to_string().contains("1.1.0"), "{json}");
-    let blocked = f.run(&["upgrade", "tool"]);
+    let blocked = f.run(&["upgrade", "acme/tool"]);
     assert!(!blocked.status.success());
     assert_eq!(
         fs::read_to_string(f.root.join("user/bin/tool")).unwrap(),
         "tool-1.0.0"
     );
-    f.ok(&["-y", "upgrade", "tool"]);
-    f.ok(&["verify", "tool"]);
+    f.ok(&["-y", "upgrade", "acme/tool"]);
+    f.ok(&["verify", "acme/tool"]);
     assert_eq!(
         fs::read_to_string(f.root.join("user/bin/tool")).unwrap(),
         "tool-1.1.0"
@@ -771,13 +793,13 @@ fn outdated_and_upgrade_demand_gate() {
     f.publish("tool", "1.2.0", &[], "");
     let blocker = f.root.join("user/bin/blocked");
     fs::create_dir(&blocker).unwrap();
-    assert!(!f.run(&["-y", "upgrade", "tool"]).status.success());
+    assert!(!f.run(&["-y", "upgrade", "acme/tool"]).status.success());
     assert_eq!(
         fs::read_to_string(f.root.join("user/bin/tool")).unwrap(),
         "tool-1.1.0"
     );
     assert!(f.root.join("user/bin/new-tool").is_file());
-    f.ok(&["verify", "tool"]);
+    f.ok(&["verify", "acme/tool"]);
     fs::remove_dir(blocker).unwrap();
     f.publish("tool", "2.0.0", &[], "");
     assert!(!f.ok(&["--json", "outdated"]).contains("2.0.0"));
@@ -796,7 +818,7 @@ fn signed_standalone_package_and_unsigned_install_bin_fail_closed() {
     let manifest = tmp.path().join("vpkg.toml");
     fs::write(
         &manifest,
-        "[package]\nid = \"standalone\"\nversion = \"1.0.0\"\nkind = \"package\"\n",
+        "[package]\nid = \"acme/standalone\"\nversion = \"1.0.0\"\nkind = \"package\"\n",
     )
     .unwrap();
     let run = |args: &[&std::ffi::OsStr]| Command::new(vget_bin()).args(args).output().unwrap();
@@ -846,7 +868,7 @@ fn signed_standalone_package_and_unsigned_install_bin_fail_closed() {
         "install-bin".as_ref(),
         binary.as_os_str(),
         "--id".as_ref(),
-        "tool".as_ref(),
+        "acme/tool".as_ref(),
         "--version".as_ref(),
         "1.0.0".as_ref(),
     ]);
@@ -908,7 +930,7 @@ fn registry_manifest_mismatch_is_rejected_before_installation() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let manifest_json = registry.join("packages/s/scope-fixture/vpkg.1.0.0.json");
+    let manifest_json = registry.join("packages/a/acme/scope-fixture/vpkg.1.0.0.json");
     let text = fs::read_to_string(&manifest_json).unwrap();
     assert!(text.contains("Scope fixture"));
     fs::write(
@@ -925,7 +947,7 @@ fn registry_manifest_mismatch_is_rejected_before_installation() {
             .arg(&registry)
             .arg("-y")
             .arg(action)
-            .arg("scope-fixture")
+            .arg("acme/scope-fixture")
             .output()
             .unwrap();
         assert!(
@@ -938,7 +960,7 @@ fn registry_manifest_mismatch_is_rejected_before_installation() {
             "{error}"
         );
     }
-    assert!(!root.join("user/data/scope-fixture").exists());
+    assert!(!root.join("user/data/acme/scope-fixture").exists());
 }
 
 #[test]
@@ -995,7 +1017,7 @@ fn signing_trust_policy_and_reboot_demands_work_end_to_end() {
     for archive in archives {
         assert!(vaelget_vpkg::signature_path_for(&archive).is_file());
     }
-    assert!(bundle.join("vael-cli-1.0.0.toml.sig").is_file());
+    assert!(bundle.join("p8-neotales-vael-cli-1.0.0.toml.sig").is_file());
     ok(run(&[
         "verify-sig".as_ref(),
         artifact.as_os_str(),
@@ -1036,7 +1058,7 @@ fn signing_trust_policy_and_reboot_demands_work_end_to_end() {
     );
     fs::write(&artifact, &original).unwrap();
     fs::create_dir_all(root.join("user")).unwrap();
-    fs::write(root.join("user/config.toml"), format!("[trust]\nrequire_signatures = true\ntrusted_keys = [{{ name = \"release\", public_key = {:?}, packages = [\"hello-*\"] }}]\n", fs::read_to_string(&public).unwrap().trim())).unwrap();
+    fs::write(root.join("user/config.toml"), format!("[trust]\nrequire_signatures = true\ntrusted_keys = [{{ name = \"release\", public_key = {:?}, packages = [\"neotales/hello-*\"] }}]\n", fs::read_to_string(&public).unwrap().trim())).unwrap();
     let install = || {
         run(&[
             "--root".as_ref(),
@@ -1070,7 +1092,7 @@ fn signing_trust_policy_and_reboot_demands_work_end_to_end() {
         .success()
     );
     let manifest = tmp.path().join("reboot.toml");
-    fs::write(&manifest, "schema_version = 1\n[package]\nid = \"reboot-test\"\nname = \"Reboot test\"\nversion = \"1.0.0\"\nkind = \"package\"\n[install]\nreboot_required = true\nreboot_reason = \"driver update\"\n").unwrap();
+    fs::write(&manifest, "schema_version = 1\n[package]\nid = \"acme/reboot-test\"\nname = \"Reboot test\"\nversion = \"1.0.0\"\nkind = \"package\"\n[install]\nreboot_required = true\nreboot_reason = \"driver update\"\n").unwrap();
     let result = run(&["demands".as_ref(), manifest.as_os_str()]);
     assert!(
         result.status.success(),
@@ -1090,7 +1112,7 @@ fn scope_fixture(dir: &std::path::Path, version: &str, install: &str, demands: &
     fs::write(dir.join("files/payload"), version).unwrap();
     let manifest = dir.join("vpkg.toml");
     fs::write(&manifest, format!(
-        "schema_version = 1\n[package]\nid = \"scope-fixture\"\nname = \"Scope fixture\"\nversion = \"{version}\"\nkind = \"package\"\n[demands]\n{demands}\n{install}\n"
+        "schema_version = 1\n[package]\nid = \"acme/scope-fixture\"\nname = \"Scope fixture\"\nversion = \"{version}\"\nkind = \"package\"\n[demands]\n{demands}\n{install}\n"
     )).unwrap();
     let package = dir.join("fixture.vpkg");
     let output = Command::new(vget_bin())
@@ -1114,6 +1136,7 @@ fn scope_run(project: &std::path::Path, root: &std::path::Path, args: &[&str]) -
         .arg(project)
         .arg("--root")
         .arg(root)
+        .env("VAELGET_DISABLE_DEFAULT_FEED", "1")
         .arg("-y")
         .args(args)
         .output()
@@ -1158,7 +1181,7 @@ fn side_by_side_versions_isolate_all_package_roots_in_project_and_user() {
         for r in ["app", "data", "config", "cache"] {
             let file = root
                 .join("vael")
-                .join("installs/vpkg/scope-fixture")
+                .join("installs/vpkg/acme/scope-fixture")
                 .join(version)
                 .join(r)
                 .join("payload");
@@ -1202,9 +1225,9 @@ fn project_staging_and_demanded_tmp_do_not_use_host_tmp() {
         );
     }
     let tmp_root = root.join("vael/tmp");
-    assert!(tmp_root.join("scope-fixture").is_dir());
+    assert!(tmp_root.join("acme/scope-fixture").is_dir());
     assert_eq!(
-        fs::read_dir(tmp_root.join("scope-fixture"))
+        fs::read_dir(tmp_root.join("acme/scope-fixture"))
             .unwrap()
             .count(),
         0
@@ -1225,7 +1248,7 @@ fn managed_env_actions_are_rendered_for_all_shells() {
         "env = true",
     );
     scope_run(&project, &root, &["install", manifest.to_str().unwrap()]);
-    let path = root.join("vael/installs/vpkg/scope-fixture/1.0.0/data/tools");
+    let path = root.join("vael/installs/vpkg/acme/scope-fixture/1.0.0/data/tools");
     for shell in ["bash", "zsh", "fish", "powershell", "nushell"] {
         let output = scope_run(&project, &root, &["env", "--shell", shell]);
         assert!(output.contains("SCOPES_TEST"), "{shell}: {output}");
@@ -1370,7 +1393,7 @@ fn project_scope_install_which_exec_env_side_by_side_and_confinement() {
             Command::new(vget_bin())
                 .args(["pack-bin"])
                 .arg(&script)
-                .args(["--id", "hello", "--version", version, "-o"])
+                .args(["--id", "acme/hello", "--version", version, "-o"])
                 .arg(&package)
                 .status()
                 .unwrap()
@@ -1380,26 +1403,26 @@ fn project_scope_install_which_exec_env_side_by_side_and_confinement() {
     pack_version("1.0.0");
     let pkg = package.to_str().unwrap();
     run(&["install", pkg]);
-    let package_bin = root.join("vael/installs/vpkg/hello/1.0.0/bin/hello");
+    let package_bin = root.join("vael/installs/vpkg/acme/hello/1.0.0/bin/hello");
     assert!(package_bin.is_file());
     assert!(root.join("vael/projects").is_dir());
-    assert!(run(&["list"]).contains("hello"));
-    run(&["verify", "hello"]);
-    assert!(run(&["which", "hello"]).contains("installs/vpkg/hello/1.0.0/bin/hello"));
+    assert!(run(&["list"]).contains("acme/hello"));
+    run(&["verify", "acme/hello"]);
+    assert!(run(&["which", "hello"]).contains("installs/vpkg/acme/hello/1.0.0/bin/hello"));
     assert!(run(&["exec", "--", "hello"]).contains("hello-from-project-v1.0.0"));
-    assert!(run(&["env", "--shell", "bash"]).contains("installs/vpkg/hello/1.0.0/bin"));
-    run(&["uninstall", "hello"]);
+    assert!(run(&["env", "--shell", "bash"]).contains("installs/vpkg/acme/hello/1.0.0/bin"));
+    run(&["uninstall", "acme/hello"]);
     assert!(!package_bin.exists());
     run(&["install", "--side-by-side", pkg]);
     pack_version("2.0.0");
     run(&["install", "--side-by-side", pkg]);
     assert!(run(&["versions"]).contains("2.0.0"));
-    run(&["use", "hello@1.0.0"]);
+    run(&["use", "acme/hello@1.0.0"]);
     let decoy = root.join("vael/shims/hello");
     fs::create_dir_all(decoy.parent().unwrap()).unwrap();
     fs::write(&decoy, b"#!/bin/sh\necho decoy-shim\n").unwrap();
     fs::set_permissions(&decoy, fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(run(&["which", "hello"]).contains("installs/vpkg/hello/1.0.0/bin/hello"));
+    assert!(run(&["which", "hello"]).contains("installs/vpkg/acme/hello/1.0.0/bin/hello"));
     assert!(run(&["exec", "--", "hello"]).contains("hello-from-project-v1.0.0"));
     fs::write(
         root.join("vael/shims/decoy-only"),
@@ -1461,7 +1484,7 @@ fn two_projects_coexist_share_and_refcount_shared_vael_store() {
             .arg(&binary)
             .args([
                 "--id",
-                "hello",
+                "acme/hello",
                 "--version",
                 version,
                 "--name",
@@ -1518,7 +1541,9 @@ fn two_projects_coexist_share_and_refcount_shared_vael_store() {
     }
     for project in &projects {
         let version = "1.0.0";
-        assert!(run(project, &["which", "hello"]).contains(&format!("hello/{version}/bin/hello")));
+        assert!(
+            run(project, &["which", "hello"]).contains(&format!("acme/hello/{version}/bin/hello"))
+        );
         assert_eq!(
             run(project, &["exec", "--", "hello"]).trim(),
             format!("hello-{version}")
@@ -1536,11 +1561,17 @@ fn two_projects_coexist_share_and_refcount_shared_vael_store() {
         &projects[1],
         &["install", "--side-by-side", packages[0].to_str().unwrap()],
     );
-    let v1 = root.join("installs/vpkg/hello/1.0.0/bin/hello");
-    let v2 = root.join("installs/vpkg/hello/2.0.0/bin/hello");
-    run(&projects[0], &["uninstall", "hello", "--version", "1.0.0"]);
+    let v1 = root.join("installs/vpkg/acme/hello/1.0.0/bin/hello");
+    let v2 = root.join("installs/vpkg/acme/hello/2.0.0/bin/hello");
+    run(
+        &projects[0],
+        &["uninstall", "acme/hello", "--version", "1.0.0"],
+    );
     assert!(v1.is_file());
-    run(&projects[1], &["uninstall", "hello", "--version", "1.0.0"]);
+    run(
+        &projects[1],
+        &["uninstall", "acme/hello", "--version", "1.0.0"],
+    );
     assert!(
         !v1.exists(),
         "last side-by-side owner should remove the slot"
@@ -1552,7 +1583,12 @@ fn two_projects_coexist_share_and_refcount_shared_vael_store() {
     );
     run(
         &projects[0],
-        &["--registry", registry.to_str().unwrap(), "upgrade", "hello"],
+        &[
+            "--registry",
+            registry.to_str().unwrap(),
+            "upgrade",
+            "acme/hello",
+        ],
     );
     assert!(
         v1.is_file(),
@@ -1562,7 +1598,7 @@ fn two_projects_coexist_share_and_refcount_shared_vael_store() {
         !v2.exists(),
         "regular project upgrade must not retain an unowned side-by-side slot"
     );
-    run(&projects[0], &["uninstall", "hello"]);
+    run(&projects[0], &["uninstall", "acme/hello"]);
     assert!(
         !v2.exists(),
         "uninstall should remove Project A's 2.0.0 slot"
@@ -1605,7 +1641,7 @@ fn user_single_binary_and_side_by_side_shims_use_local_bin_and_vael_store() {
         "install-bin",
         binary.to_str().unwrap(),
         "--id",
-        "hello-bin",
+        "acme/hello-bin",
         "--version",
         "1.0.0",
         "--name",
@@ -1617,21 +1653,24 @@ fn user_single_binary_and_side_by_side_shims_use_local_bin_and_vael_store() {
         "install-bin",
         binary.to_str().unwrap(),
         "--id",
-        "hello",
+        "acme/hello",
         "--version",
         "1.0.0",
         "--name",
         "hello",
         "--side-by-side",
     ]);
-    assert!(data.join("installs/vpkg/hello/1.0.0/bin/hello").is_file());
+    assert!(
+        data.join("installs/vpkg/acme/hello/1.0.0/bin/hello")
+            .is_file()
+    );
     assert!(home.join(".local/bin/hello").is_file());
 
     run(&[
         "install-bin",
         binary.to_str().unwrap(),
         "--id",
-        "quiet",
+        "acme/quiet",
         "--version",
         "1.0.0",
         "--name",
@@ -1639,7 +1678,10 @@ fn user_single_binary_and_side_by_side_shims_use_local_bin_and_vael_store() {
         "--side-by-side",
         "--no-activate",
     ]);
-    assert!(data.join("installs/vpkg/quiet/1.0.0/bin/quiet").is_file());
+    assert!(
+        data.join("installs/vpkg/acme/quiet/1.0.0/bin/quiet")
+            .is_file()
+    );
     assert!(!home.join(".local/bin/quiet").exists());
 }
 
@@ -1710,7 +1752,7 @@ fn end_to_end_vpkg_pack_registry_meta_install_verify_uninstall() {
     let resolve_out = Command::new(vget_bin())
         .args(["--os", "linux", "--arch", "x86_64", "--registry"])
         .arg(&reg_dir)
-        .args(["registry", "resolve", "hello"])
+        .args(["registry", "resolve", "neotales/hello"])
         .output()
         .unwrap();
     assert!(resolve_out.status.success());
@@ -1723,7 +1765,7 @@ fn end_to_end_vpkg_pack_registry_meta_install_verify_uninstall() {
         .arg(&install_root)
         .args(["--os", "linux", "--arch", "x86_64", "--registry"])
         .arg(&reg_dir)
-        .args(["install", "hello"])
+        .args(["install", "neotales/hello"])
         .output()
         .unwrap();
     assert!(
@@ -1736,17 +1778,17 @@ fn end_to_end_vpkg_pack_registry_meta_install_verify_uninstall() {
     assert!(install_root.join("user/fonts/VaelMono.ttf").is_file());
     assert!(
         install_root
-            .join("user/config/hello-vpkg/hello.conf")
+            .join("user/config/neotales/hello-vpkg/hello.conf")
             .is_file()
     );
     assert!(
         install_root
-            .join("user/desktop/hello-vpkg-hello-vpkg.desktop")
+            .join("user/desktop/p8-neotales-hello-vpkg-hello-vpkg.desktop")
             .is_file()
     );
     assert!(
         install_root
-            .join("user/mime/hello-vpkg-vhello.xml")
+            .join("user/mime/p8-neotales-hello-vpkg-vhello.xml")
             .is_file()
     );
 
@@ -1755,7 +1797,7 @@ fn end_to_end_vpkg_pack_registry_meta_install_verify_uninstall() {
         Command::new(vget_bin())
             .arg("--root")
             .arg(&install_root)
-            .args(["verify", "hello-vpkg"])
+            .args(["verify", "neotales/hello-vpkg"])
             .status()
             .unwrap()
             .success()
@@ -1776,7 +1818,7 @@ fn end_to_end_vpkg_pack_registry_meta_install_verify_uninstall() {
         Command::new(vget_bin())
             .arg("--root")
             .arg(&install_root)
-            .args(["uninstall", "hello-vpkg"])
+            .args(["uninstall", "neotales/hello-vpkg"])
             .status()
             .unwrap()
             .success()
@@ -1785,7 +1827,7 @@ fn end_to_end_vpkg_pack_registry_meta_install_verify_uninstall() {
     assert!(!install_root.join("user/fonts/VaelMono.ttf").exists());
     assert!(
         !install_root
-            .join("user/mime/hello-vpkg-vhello.xml")
+            .join("user/mime/p8-neotales-hello-vpkg-vhello.xml")
             .exists()
     );
 }
@@ -1824,7 +1866,7 @@ fn external_manifest_downloads_verifies_sha256_and_installs() {
             r#"
 schema_version = 1
 [package]
-id = "ext-tool"
+id = "acme/ext-tool"
 name = "External Tool"
 version = "1.0.0"
 kind = "external"
@@ -1872,7 +1914,7 @@ src = "extbin"
             r#"
 schema_version = 1
 [package]
-id = "ext-tool"
+id = "acme/ext-tool"
 name = "External Tool"
 version = "1.0.0"
 kind = "external"
@@ -1934,7 +1976,7 @@ fn validates_example_external_manifest_and_plans_hello_vpkg_without_side_effects
         .unwrap();
     assert!(plan_out.status.success());
     let text = String::from_utf8_lossy(&plan_out.stdout);
-    assert!(text.contains("plan for hello-vpkg 0.1.0"));
+    assert!(text.contains("plan for neotales/hello-vpkg 0.1.0"));
     assert!(text.contains("InstallBin"));
     assert!(text.contains("RegisterFileExtension"));
 }
@@ -1976,17 +2018,17 @@ fn packs_installs_verifies_and_uninstalls_advanced_vpkg_with_demands() {
     assert!(install_root.join("user/bin/adv-daemon").is_file());
     assert!(
         install_root
-            .join("user/data/advanced-vpkg/secrets/token.txt")
+            .join("user/data/neotales/advanced-vpkg/secrets/token.txt")
             .is_file()
     );
     assert!(
         install_root
-            .join("user/services/vaelget-advanced-vpkg-daemon.service")
+            .join("user/services/vaelget-p8-neotales-advanced-vpkg-daemon.service")
             .is_file()
     );
     assert!(
         install_root
-            .join("user/services/vaelget-advanced-vpkg-daemon.timer")
+            .join("user/services/vaelget-p8-neotales-advanced-vpkg-daemon.timer")
             .is_file()
     );
 
@@ -1994,7 +2036,7 @@ fn packs_installs_verifies_and_uninstalls_advanced_vpkg_with_demands() {
         Command::new(vget_bin())
             .arg("--root")
             .arg(&install_root)
-            .args(["verify", "advanced-vpkg"])
+            .args(["verify", "neotales/advanced-vpkg"])
             .status()
             .unwrap()
             .success()
@@ -2004,7 +2046,7 @@ fn packs_installs_verifies_and_uninstalls_advanced_vpkg_with_demands() {
         Command::new(vget_bin())
             .arg("--root")
             .arg(&install_root)
-            .args(["uninstall", "advanced-vpkg"])
+            .args(["uninstall", "neotales/advanced-vpkg"])
             .status()
             .unwrap()
             .success()
@@ -2013,12 +2055,12 @@ fn packs_installs_verifies_and_uninstalls_advanced_vpkg_with_demands() {
     assert!(!install_root.join("user/bin/adv-daemon").exists());
     assert!(
         !install_root
-            .join("user/data/advanced-vpkg/secrets")
+            .join("user/data/neotales/advanced-vpkg/secrets")
             .exists()
     );
     assert!(
         !install_root
-            .join("user/services/vaelget-advanced-vpkg-daemon.service")
+            .join("user/services/vaelget-p8-neotales-advanced-vpkg-daemon.service")
             .exists()
     );
 }
@@ -2040,7 +2082,7 @@ fn cli_demands_pack_bin_side_by_side_use_versions_and_machine_scope() {
         .unwrap();
     assert!(demands_out.status.success());
     let demands_text = String::from_utf8_lossy(&demands_out.stdout);
-    assert!(demands_text.contains("Demands for advanced-vpkg"));
+    assert!(demands_text.contains("Demands for neotales/advanced-vpkg"));
     assert!(demands_text.contains("systemd unit/timer"));
 
     // 2. Policy flags `--deny-scripts` and `--deny-services` reject gated installs cleanly.
@@ -2072,7 +2114,15 @@ fn cli_demands_pack_bin_side_by_side_use_versions_and_machine_scope() {
         Command::new(vget_bin())
             .args(["pack-bin"])
             .arg(&bin_v1)
-            .args(["--id", "tiny", "--version", "1.0.0", "--name", "tiny", "-o"])
+            .args([
+                "--id",
+                "acme/tiny",
+                "--version",
+                "1.0.0",
+                "--name",
+                "tiny",
+                "-o"
+            ])
             .arg(&packed_vpkg)
             .status()
             .unwrap()
@@ -2106,7 +2156,7 @@ fn cli_demands_pack_bin_side_by_side_use_versions_and_machine_scope() {
             .arg(&bin_v2)
             .args([
                 "--id",
-                "tiny",
+                "acme/tiny",
                 "--version",
                 "2.0.0",
                 "--name",
@@ -2121,19 +2171,26 @@ fn cli_demands_pack_bin_side_by_side_use_versions_and_machine_scope() {
     let versions_out = Command::new(vget_bin())
         .arg("--root")
         .arg(&install_root)
-        .args(["versions", "tiny"])
+        .args(["versions", "acme/tiny"])
         .output()
         .unwrap();
     assert!(versions_out.status.success());
     let ver_text = String::from_utf8_lossy(&versions_out.stdout);
-    assert!(ver_text.contains("tiny 1.0.0"));
-    assert!(ver_text.contains("* tiny 2.0.0"));
+    assert!(ver_text.contains("acme/tiny 1.0.0"));
+    assert!(ver_text.contains("* acme/tiny 2.0.0"));
 
     assert!(
         Command::new(vget_bin())
             .arg("--root")
             .arg(&install_root)
-            .args(["--os", "linux", "--arch", "x86_64", "use", "tiny@1.0.0"])
+            .args([
+                "--os",
+                "linux",
+                "--arch",
+                "x86_64",
+                "use",
+                "acme/tiny@1.0.0"
+            ])
             .status()
             .unwrap()
             .success()
@@ -2142,7 +2199,7 @@ fn cli_demands_pack_bin_side_by_side_use_versions_and_machine_scope() {
     assert!(
         shim_after_use
             .replace('\\', "/")
-            .contains("tiny/1.0.0/bin/tiny")
+            .contains("acme/tiny/1.0.0/bin/tiny")
     );
 
     assert!(
@@ -2155,7 +2212,7 @@ fn cli_demands_pack_bin_side_by_side_use_versions_and_machine_scope() {
                 "--arch",
                 "x86_64",
                 "uninstall",
-                "tiny",
+                "acme/tiny",
                 "--version",
                 "1.0.0"
             ])
@@ -2165,14 +2222,14 @@ fn cli_demands_pack_bin_side_by_side_use_versions_and_machine_scope() {
     );
     assert!(
         !install_root
-            .join("user/installs/tiny/1.0.0/bin/tiny")
+            .join("user/installs/acme/tiny/1.0.0/bin/tiny")
             .exists()
     );
     let shim_after_un = fs::read_to_string(install_root.join("user/bin/tiny")).unwrap();
     assert!(
         shim_after_un
             .replace('\\', "/")
-            .contains("tiny/2.0.0/bin/tiny")
+            .contains("acme/tiny/2.0.0/bin/tiny")
     );
 
     // 5. `--scope machine` installs into global/machine sandbox paths.
@@ -2192,7 +2249,7 @@ fn cli_demands_pack_bin_side_by_side_use_versions_and_machine_scope() {
             .arg(&bin_v1)
             .args([
                 "--id",
-                "sys-tiny",
+                "acme/sys-tiny",
                 "--version",
                 "1.0.0",
                 "--name",
@@ -2246,7 +2303,7 @@ export async function install(vg) {{
         r#"
 schema_version = 1
 [package]
-id = "fs-script-pkg"
+id = "acme/fs-script-pkg"
 version = "0.1.0"
 
 [demands]
@@ -2324,17 +2381,17 @@ script = "scripts/install.ts"
     assert!(root_flag.join("user/bin/fstool").is_file());
     assert!(
         root_flag
-            .join("user/services/vaelget-fs-script-pkg-sync.timer")
+            .join("user/services/vaelget-p4-acme-fs-script-pkg-sync.timer")
             .is_file()
     );
     assert!(
         root_flag
-            .join("user/desktop/fs-script-pkg-fs-tool.desktop")
+            .join("user/desktop/p4-acme-fs-script-pkg-fs-tool.desktop")
             .is_file()
     );
     assert!(
         root_flag
-            .join("user/menu/fs-script-pkg-mime-vfs.desktop")
+            .join("user/menu/p4-acme-fs-script-pkg-mime-vfs.desktop")
             .is_file()
     );
 
@@ -2481,7 +2538,7 @@ fn init_render_types_pack_install_and_publish_with_vpkg_ts_and_vts() {
             .success()
     );
     let yaml_text = fs::read_to_string(&yaml_out).unwrap();
-    assert!(yaml_text.contains("id: scaffold-app"));
+    assert!(yaml_text.contains("id: local/scaffold-app"));
 
     // 4. Package dir with `vpkg.vts` + factory `--var`, `pack`, `validate`, `demands`, `plan`, `install`.
     let pkg_dir = tmp.path().join("ts-pkg");
@@ -2492,7 +2549,7 @@ fn init_render_types_pack_install_and_publish_with_vpkg_ts_and_vts() {
         r#"
 export default defineConfig((ctx) => ({
   package: {
-    id: "ts-hello",
+    id: "acme/ts-hello",
     version: ctx.vars.version ?? "0.9.0",
     tags: ["ts", "demo"],
   },
@@ -2574,7 +2631,7 @@ export default defineConfig((ctx) => ({
         Command::new(vget_bin())
             .arg("pack-bin")
             .arg(&child_bin)
-            .args(["--id", "acme-cli-linux-aarch64", "--version", "1.0.0", "-o"])
+            .args(["--id", "acme/cli-linux-aarch64", "--version", "1.0.0", "-o"])
             .arg(&child_vpkg)
             .status()
             .unwrap()
@@ -2610,7 +2667,7 @@ export default defineConfig((ctx) => ({
     let show_out = Command::new(vget_bin())
         .arg("--registry")
         .arg(&reg_dir)
-        .args(["registry", "show", "acme-matrix-meta"])
+        .args(["registry", "show", "acme/matrix-meta"])
         .output()
         .unwrap();
     assert!(show_out.status.success());
@@ -2625,7 +2682,7 @@ export default defineConfig((ctx) => ({
             "aarch64",
             "registry",
             "resolve",
-            "acme-matrix-meta",
+            "acme/matrix-meta",
         ])
         .output()
         .unwrap();
@@ -2635,7 +2692,7 @@ export default defineConfig((ctx) => ({
         String::from_utf8_lossy(&resolve_out.stderr)
     );
     let resolved_text = String::from_utf8_lossy(&resolve_out.stdout);
-    assert!(resolved_text.contains("acme-cli-linux-aarch64"));
+    assert!(resolved_text.contains("acme/cli-linux-aarch64"));
 
     // 6. `vget demands` on a published external package inspects metadata offline without downloading.
     let ext_manifest = tmp.path().join("offline-ext.toml");
@@ -2645,7 +2702,7 @@ export default defineConfig((ctx) => ({
             r#"
 schema_version = 1
 [package]
-id = "offline-ext"
+id = "acme/offline-ext"
 version = "1.0.0"
 kind = "external"
 [demands]
@@ -2675,7 +2732,7 @@ bin = "offline-ext"
     let demands_out = Command::new(vget_bin())
         .arg("--registry")
         .arg(&reg_dir)
-        .args(["demands", "offline-ext"])
+        .args(["demands", "acme/offline-ext"])
         .output()
         .unwrap();
     assert!(
@@ -2706,7 +2763,7 @@ bin = "offline-ext"
         .arg(&net_root)
         .arg("--registry")
         .arg(&reg_dir)
-        .args(["install", "offline-ext"])
+        .args(["install", "acme/offline-ext"])
         .output()
         .unwrap();
     assert!(!blocked_install.status.success());
@@ -2757,12 +2814,12 @@ fn multi_target_vpkg_bundle_validate_render_pack_publish_resolve_and_install() {
         String::from_utf8_lossy(&render_out.stderr)
     );
     for expected_toml in [
-        "vael-cli-linux-x86_64-1.0.0.toml",
-        "vael-cli-linux-x86_64-musl-1.0.0.toml",
-        "vael-cli-linux-aarch64-1.0.0.toml",
-        "vael-cli-macos-aarch64-1.0.0.toml",
-        "vael-cli-windows-x86_64-1.0.0.toml",
-        "vael-cli-1.0.0.toml",
+        "p8-neotales-vael-cli-linux-x86_64-1.0.0.toml",
+        "p8-neotales-vael-cli-linux-x86_64-musl-1.0.0.toml",
+        "p8-neotales-vael-cli-linux-aarch64-1.0.0.toml",
+        "p8-neotales-vael-cli-macos-aarch64-1.0.0.toml",
+        "p8-neotales-vael-cli-windows-x86_64-1.0.0.toml",
+        "p8-neotales-vael-cli-1.0.0.toml",
     ] {
         assert!(
             rendered_dir.join(expected_toml).is_file(),
@@ -2798,23 +2855,23 @@ fn multi_target_vpkg_bundle_validate_render_pack_publish_resolve_and_install() {
         String::from_utf8_lossy(&pack_out.stderr)
     );
     for expected_vpkg in [
-        "vael-cli-linux-x86_64-1.0.0.vpkg",
-        "vael-cli-linux-x86_64-musl-1.0.0.vpkg",
-        "vael-cli-linux-aarch64-1.0.0.vpkg",
-        "vael-cli-macos-aarch64-1.0.0.vpkg",
-        "vael-cli-windows-x86_64-1.0.0.vpkg",
+        "p8-neotales-vael-cli-linux-x86_64-1.0.0.vpkg",
+        "p8-neotales-vael-cli-linux-x86_64-musl-1.0.0.vpkg",
+        "p8-neotales-vael-cli-linux-aarch64-1.0.0.vpkg",
+        "p8-neotales-vael-cli-macos-aarch64-1.0.0.vpkg",
+        "p8-neotales-vael-cli-windows-x86_64-1.0.0.vpkg",
     ] {
         assert!(
             dist_out.join(expected_vpkg).is_file(),
             "missing packed archive {expected_vpkg}"
         );
     }
-    assert!(dist_out.join("vael-cli-1.0.0.toml").is_file());
+    assert!(dist_out.join("p8-neotales-vael-cli-1.0.0.toml").is_file());
 
     // Inspect Linux and Windows archives to verify distinct payloads + shared `files/`.
     let inspect_linux = Command::new(vget_bin())
         .args(["inspect"])
-        .arg(dist_out.join("vael-cli-linux-x86_64-1.0.0.vpkg"))
+        .arg(dist_out.join("p8-neotales-vael-cli-linux-x86_64-1.0.0.vpkg"))
         .output()
         .unwrap();
     assert!(inspect_linux.status.success());
@@ -2824,7 +2881,7 @@ fn multi_target_vpkg_bundle_validate_render_pack_publish_resolve_and_install() {
 
     let inspect_win = Command::new(vget_bin())
         .args(["inspect"])
-        .arg(dist_out.join("vael-cli-windows-x86_64-1.0.0.vpkg"))
+        .arg(dist_out.join("p8-neotales-vael-cli-windows-x86_64-1.0.0.vpkg"))
         .output()
         .unwrap();
     assert!(inspect_win.status.success());
@@ -2873,7 +2930,7 @@ fn multi_target_vpkg_bundle_validate_render_pack_publish_resolve_and_install() {
             cmd.args(["--abi", abi_val]);
         }
         let res = cmd
-            .args(["registry", "resolve", "vael-cli"])
+            .args(["registry", "resolve", "neotales/vael-cli"])
             .output()
             .unwrap();
         assert!(
@@ -2895,7 +2952,14 @@ fn multi_target_vpkg_bundle_validate_render_pack_publish_resolve_and_install() {
         .arg(&sandbox_multi)
         .arg("--registry")
         .arg(&reg_dir)
-        .args(["--os", "linux", "--arch", "x86_64", "install", "vael-cli"])
+        .args([
+            "--os",
+            "linux",
+            "--arch",
+            "x86_64",
+            "install",
+            "neotales/vael-cli",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -2926,10 +2990,10 @@ fn multi_target_vpkg_bundle_validate_render_pack_publish_resolve_and_install() {
         String::from_utf8_lossy(&loop_pack.stderr)
     );
     for expected in [
-        "forge-linux-x86_64-0.4.0.vpkg",
-        "forge-macos-aarch64-0.4.0.vpkg",
-        "forge-windows-x86_64-0.4.0.vpkg",
-        "forge-0.4.0.toml",
+        "p8-neotales-forge-linux-x86_64-0.4.0.vpkg",
+        "p8-neotales-forge-macos-aarch64-0.4.0.vpkg",
+        "p8-neotales-forge-windows-x86_64-0.4.0.vpkg",
+        "p8-neotales-forge-0.4.0.toml",
     ] {
         assert!(loop_dist.join(expected).is_file(), "missing {expected}");
     }
@@ -2952,7 +3016,14 @@ fn multi_target_vpkg_bundle_validate_render_pack_publish_resolve_and_install() {
         .arg(&sandbox_loop)
         .arg("--registry")
         .arg(&reg_dir)
-        .args(["--os", "linux", "--arch", "x86_64", "install", "forge"])
+        .args([
+            "--os",
+            "linux",
+            "--arch",
+            "x86_64",
+            "install",
+            "neotales/forge",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -2963,7 +3034,7 @@ fn multi_target_vpkg_bundle_validate_render_pack_publish_resolve_and_install() {
     assert!(sandbox_loop.join("user/bin/forge").is_file());
     assert!(
         sandbox_loop
-            .join("user/config/forge-linux-x86_64/forge.toml")
+            .join("user/config/neotales/forge-linux-x86_64/forge.toml")
             .is_file()
     );
 }
@@ -2983,7 +3054,10 @@ fn uninstall_dry_run_all_versions_update_alias_dependency_upgrade_and_windows_en
     );
 
     let make_and_publish = |id: &str, version: &str, dep: Option<(&str, &str)>| {
-        let dir = tmp.path().join(format!("{id}-{version}"));
+        let pkg_id = format!("acme/{id}");
+        let (scope, name) = pkg_id.split_once('/').expect("scoped package id");
+        let slug = format!("p{}-{scope}-{name}", scope.len());
+        let dir = tmp.path().join(format!("{slug}-{version}"));
         fs::create_dir_all(dir.join("bin")).unwrap();
         fs::write(
             dir.join(format!("bin/{id}")),
@@ -2992,14 +3066,14 @@ fn uninstall_dry_run_all_versions_update_alias_dependency_upgrade_and_windows_en
         .unwrap();
         let dep_block = match dep {
             Some((dep_id, req)) => {
-                format!("\n[[dependencies]]\nid = \"{dep_id}\"\nversion_req = \"{req}\"\n")
+                format!("\n[[dependencies]]\nid = \"acme/{dep_id}\"\nversion_req = \"{req}\"\n")
             }
             None => String::new(),
         };
         fs::write(
             dir.join("vpkg.toml"),
             format!(
-                "schema_version = 1\n[package]\nid = \"{id}\"\nversion = \"{version}\"\n{dep_block}[[install.bins]]\nsrc = \"bin/{id}\"\n"
+                "schema_version = 1\n[package]\nid = \"{pkg_id}\"\nversion = \"{version}\"\n{dep_block}[[install.bins]]\nsrc = \"bin/{id}\"\n"
             ),
         )
         .unwrap();
@@ -3029,14 +3103,14 @@ fn uninstall_dry_run_all_versions_update_alias_dependency_upgrade_and_windows_en
             .arg(&root)
             .args(["install-bin"])
             .arg(&local_bin)
-            .args(["--id", "local-only", "--version", "1.0.0"])
+            .args(["--id", "acme/local-only", "--version", "1.0.0"])
             .status()
             .unwrap()
             .success()
     );
 
     // Pin libx 1.0.0 via local vpkg dir first so appx 1.0.0 stays on libx 1.0.0, then publish 1.1.0s.
-    let libx10_dir = tmp.path().join("libx-1.0.0");
+    let libx10_dir = tmp.path().join("p4-acme-libx-1.0.0");
     assert!(
         Command::new(vget_bin())
             .arg("--root")
@@ -3047,7 +3121,7 @@ fn uninstall_dry_run_all_versions_update_alias_dependency_upgrade_and_windows_en
             .unwrap()
             .success()
     );
-    let appx10_dir = tmp.path().join("appx-1.0.0");
+    let appx10_dir = tmp.path().join("p4-acme-appx-1.0.0");
     assert!(
         Command::new(vget_bin())
             .arg("--root")
@@ -3086,7 +3160,7 @@ fn uninstall_dry_run_all_versions_update_alias_dependency_upgrade_and_windows_en
         .arg(&root)
         .arg("--registry")
         .arg(&reg)
-        .args(["--dry-run", "update", "appx"])
+        .args(["--dry-run", "update", "acme/appx"])
         .output()
         .unwrap();
     assert!(
@@ -3101,7 +3175,7 @@ fn uninstall_dry_run_all_versions_update_alias_dependency_upgrade_and_windows_en
         .args(["list"])
         .output()
         .unwrap();
-    assert!(String::from_utf8_lossy(&list_before.stdout).contains("appx 1.0.0"));
+    assert!(String::from_utf8_lossy(&list_before.stdout).contains("acme/appx 1.0.0"));
 
     // 3. `vget update appx` upgrades required `libx` (1.0.0 -> 1.1.0) and `appx` (1.0.0 -> 1.1.0) cleanly.
     let up_app = Command::new(vget_bin())
@@ -3109,7 +3183,7 @@ fn uninstall_dry_run_all_versions_update_alias_dependency_upgrade_and_windows_en
         .arg(&root)
         .arg("--registry")
         .arg(&reg)
-        .args(["update", "appx"])
+        .args(["update", "acme/appx"])
         .output()
         .unwrap();
     assert!(
@@ -3124,14 +3198,14 @@ fn uninstall_dry_run_all_versions_update_alias_dependency_upgrade_and_windows_en
         .output()
         .unwrap();
     let after_str = String::from_utf8_lossy(&list_after.stdout);
-    assert!(after_str.contains("libx 1.1.0"), "{after_str}");
-    assert!(after_str.contains("appx 1.1.0"), "{after_str}");
+    assert!(after_str.contains("acme/libx 1.1.0"), "{after_str}");
+    assert!(after_str.contains("acme/appx 1.1.0"), "{after_str}");
 
     // 4. `vget --dry-run uninstall --cascade libx` leaves everything intact.
     let dry_un = Command::new(vget_bin())
         .arg("--root")
         .arg(&root)
-        .args(["--dry-run", "uninstall", "--cascade", "libx"])
+        .args(["--dry-run", "uninstall", "--cascade", "acme/libx"])
         .output()
         .unwrap();
     assert!(
@@ -3168,7 +3242,7 @@ fn uninstall_dry_run_all_versions_update_alias_dependency_upgrade_and_windows_en
                 .arg(&root)
                 .args(["install-bin"])
                 .arg(&sbs_bin)
-                .args(["--id", "sbs-app", "--version", ver, "--side-by-side"])
+                .args(["--id", "acme/sbs-app", "--version", ver, "--side-by-side"])
                 .status()
                 .unwrap()
                 .success()
@@ -3177,7 +3251,7 @@ fn uninstall_dry_run_all_versions_update_alias_dependency_upgrade_and_windows_en
     let hint_err = Command::new(vget_bin())
         .arg("--root")
         .arg(&root)
-        .args(["uninstall", "sbs-app"])
+        .args(["uninstall", "acme/sbs-app"])
         .output()
         .unwrap();
     assert!(!hint_err.status.success());
@@ -3190,7 +3264,7 @@ fn uninstall_dry_run_all_versions_update_alias_dependency_upgrade_and_windows_en
         let dry_sbs = Command::new(vget_bin())
             .arg("--root")
             .arg(&root)
-            .args(["--dry-run", "uninstall", "sbs-app", flag])
+            .args(["--dry-run", "uninstall", "acme/sbs-app", flag])
             .output()
             .unwrap();
         assert!(dry_sbs.status.success(), "dry-run {flag} failed");
@@ -3200,7 +3274,7 @@ fn uninstall_dry_run_all_versions_update_alias_dependency_upgrade_and_windows_en
     let rem_sbs = Command::new(vget_bin())
         .arg("--root")
         .arg(&root)
-        .args(["uninstall", "sbs-app", "--all-versions"])
+        .args(["uninstall", "acme/sbs-app", "--all-versions"])
         .output()
         .unwrap();
     assert!(
@@ -3218,7 +3292,7 @@ fn uninstall_dry_run_all_versions_update_alias_dependency_upgrade_and_windows_en
     fs::write(win_bin_dir.join("bin/winbat.bat"), b"@echo off\r\n").unwrap();
     fs::write(
         win_bin_dir.join("vpkg.toml"),
-        "[package]\nid = \"win-exts\"\nversion = \"1.0.0\"\n[install]\nbins = [\"bin/winapp\", \"bin/wincmd\", \"bin/winbat\"]\n",
+        "[package]\nid = \"acme/win-exts\"\nversion = \"1.0.0\"\n[install]\nbins = [\"bin/winapp\", \"bin/wincmd\", \"bin/winbat\"]\n",
     )
     .unwrap();
     let win_inst = Command::new(vget_bin())
@@ -3315,15 +3389,15 @@ fn registry_index_crawls_examples_with_cron_idempotency_and_signed_feed_verifica
     assert!(feed_dir.join("feed.json").is_file());
     assert!(feed_dir.join("feed.json.sig").is_file());
     assert!(feed_dir.join("catalog.ndjson.zst").is_file());
-    assert!(feed_dir.join("index/va/el/vael-cli.ndjson").is_file());
+    assert!(feed_dir.join("index/n/neotales/vael-cli.ndjson").is_file());
     assert!(
         feed_dir
-            .join("packages/v/vael-cli/vpkg.1.0.0.json")
+            .join("packages/n/neotales/vael-cli/vpkg.1.0.0.json")
             .is_file()
     );
     assert!(
         feed_dir
-            .join("packages/v/vael-cli-linux-x86_64/vael-cli-linux-x86_64-1.0.0.vpkg.sig")
+            .join("packages/n/neotales/vael-cli-linux-x86_64/vael-cli-linux-x86_64-1.0.0.vpkg.sig")
             .is_file()
     );
 
@@ -3395,7 +3469,7 @@ fn registry_index_crawls_examples_with_cron_idempotency_and_signed_feed_verifica
     let hits: serde_json::Value = serde_json::from_slice(&search_out.stdout).unwrap();
     let hit_arr = hits.as_array().unwrap();
     assert_eq!(hit_arr.len(), 6);
-    assert!(hit_arr.iter().any(|h| h["id"] == "vael-cli"));
+    assert!(hit_arr.iter().any(|h| h["id"] == "neotales/vael-cli"));
 
     let sandbox = tmp.path().join("sandbox");
     let install_out = Command::new(vget_bin())
@@ -3406,7 +3480,13 @@ fn registry_index_crawls_examples_with_cron_idempotency_and_signed_feed_verifica
         .arg(&feed_dir)
         .arg("--feed-pubkey")
         .arg(&pub_path)
-        .args(["-y", "install", "vael-cli", "--verify-sig", "--pubkey"])
+        .args([
+            "-y",
+            "install",
+            "neotales/vael-cli",
+            "--verify-sig",
+            "--pubkey",
+        ])
         .arg(&pub_path)
         .output()
         .unwrap();
@@ -3460,14 +3540,14 @@ fn registry_index_consolidates_multi_format_precedence_to_canonical_json() {
     fs::write(pkg_a.join("bin/alpha"), b"#!/bin/sh\necho alpha\n").unwrap();
     fs::write(
         pkg_a.join("vpkg.toml"),
-        "[package]\nid = \"stale-toml\"\nversion = \"0.0.1\"\n[install]\nbin = \"bin/alpha\"\n",
+        "[package]\nid = \"acme/stale-toml\"\nversion = \"0.0.1\"\n[install]\nbin = \"bin/alpha\"\n",
     )
     .unwrap();
     fs::write(
         pkg_a.join("vpkg.vts"),
         r#"
 export default defineConfig({
-  package: { id: "alpha-vts", version: "2.0.0" },
+  package: { id: "acme/alpha-vts", version: "2.0.0" },
   install: { bin: "bin/alpha" },
 });
 "#,
@@ -3480,7 +3560,7 @@ export default defineConfig({
     fs::write(pkg_b.join("bin/beta"), b"#!/bin/sh\necho beta\n").unwrap();
     fs::write(
         pkg_b.join("vpkg.yaml"),
-        "schema_version: 1\npackage:\n  id: beta-yaml\n  version: 1.3.0\ninstall:\n  bin: bin/beta\n",
+        "schema_version: 1\npackage:\n  id: acme/beta-yaml\n  version: 1.3.0\ninstall:\n  bin: bin/beta\n",
     )
     .unwrap();
 
@@ -3489,7 +3569,7 @@ export default defineConfig({
     fs::create_dir_all(&standalone).unwrap();
     fs::write(
         standalone.join("ext-tool.yaml"),
-        "schema_version: 1\npackage:\n  id: ext-yaml\n  version: 3.1.0\n  kind: external\nsources:\n  - os: any\n    arch: any\n    url: https://example.invalid/ext.tar.gz\n    sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        "schema_version: 1\npackage:\n  id: acme/ext-yaml\n  version: 3.1.0\n  kind: external\nsources:\n  - os: any\n    arch: any\n    url: https://example.invalid/ext.tar.gz\n    sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
     )
     .unwrap();
     // Stray unrelated TOML file should be cleanly skipped, never fail the crawl.
@@ -3509,15 +3589,24 @@ export default defineConfig({
         String::from_utf8_lossy(&out.stderr)
     );
 
-    assert!(feed.join("packages/a/alpha-vts/vpkg.2.0.0.json").is_file());
-    assert!(!feed.join("packages/s/stale-toml").exists());
-    assert!(feed.join("packages/b/beta-yaml/vpkg.1.3.0.json").is_file());
-    assert!(feed.join("packages/e/ext-yaml/vpkg.3.1.0.json").is_file());
+    assert!(
+        feed.join("packages/a/acme/alpha-vts/vpkg.2.0.0.json")
+            .is_file()
+    );
+    assert!(!feed.join("packages/a/acme/stale-toml").exists());
+    assert!(
+        feed.join("packages/a/acme/beta-yaml/vpkg.1.3.0.json")
+            .is_file()
+    );
+    assert!(
+        feed.join("packages/a/acme/ext-yaml/vpkg.3.1.0.json")
+            .is_file()
+    );
 
     // Confirm packed `.vpkg` embeds canonical `vpkg.json`.
     let inspect_out = Command::new(vget_bin())
         .args(["inspect", "--json"])
-        .arg(feed.join("packages/b/beta-yaml/beta-yaml-1.3.0.vpkg"))
+        .arg(feed.join("packages/a/acme/beta-yaml/beta-yaml-1.3.0.vpkg"))
         .output()
         .unwrap();
     assert!(inspect_out.status.success());
@@ -3534,7 +3623,7 @@ fn init_validate_render_and_install_support_vjs_and_vts_scripts() {
 
     // 1. `vget init --format vjs` scaffolds `vpkg.vjs` + `vaelget.d.ts`.
     let init_out = Command::new(vget_bin())
-        .args(["init", "--format", "vjs", "--id", "vjs-app"])
+        .args(["init", "--format", "vjs", "--id", "acme/vjs-app"])
         .arg(&vjs_dir)
         .output()
         .unwrap();
@@ -3560,7 +3649,7 @@ fn init_validate_render_and_install_support_vjs_and_vts_scripts() {
         r#"import { defineConfig } from "vaelget:config";
 export default defineConfig({
   schemaVersion: 1,
-  package: { id: "vjs-app", version: "1.0.0", kind: "package" },
+  package: { id: "acme/vjs-app", version: "1.0.0", kind: "package" },
   demands: { script: true },
   install: { script: "scripts/install.vjs" },
 });
@@ -3582,7 +3671,7 @@ export default defineConfig({
         .output()
         .unwrap();
     assert!(rendered.status.success());
-    assert!(String::from_utf8_lossy(&rendered.stdout).contains("\"vjs-app\""));
+    assert!(String::from_utf8_lossy(&rendered.stdout).contains("acme/vjs-app"));
 
     let root = tmp.path().join("sandbox");
     let inst = Command::new(vget_bin())
@@ -3615,14 +3704,14 @@ env:
 tasks:
   bootstrap: "true"
 packages:
-  - scope-tool@1.0.0
-  - id: apt-pkg
+  - acme/scope-tool@1.0.0
+  - id: acme/apt-pkg
     provider: apt
     package: curl
-  - id: scoop-pkg
+  - id: acme/scoop-pkg
     provider: scoop
     package: jq
-  - id: brew-pkg
+  - id: acme/brew-pkg
     provider: brew
     package: jq
 "#,
@@ -3653,10 +3742,10 @@ packages:
             .unwrap()
             .to_owned()
     };
-    assert_eq!(scope_of("scope-tool"), "project");
-    assert_eq!(scope_of("apt-pkg"), "global");
-    assert_eq!(scope_of("scoop-pkg"), "user");
-    assert_eq!(scope_of("brew-pkg"), "user");
+    assert_eq!(scope_of("acme/scope-tool"), "project");
+    assert_eq!(scope_of("acme/apt-pkg"), "global");
+    assert_eq!(scope_of("acme/scoop-pkg"), "user");
+    assert_eq!(scope_of("acme/brew-pkg"), "user");
 }
 
 #[test]
@@ -3664,7 +3753,7 @@ fn dsc_section_apply_installs_local_vpkg_into_project_store_and_env_reports_bin(
     let f = DependencyFixture::new();
     f.publish("local-tool", "1.0.0", &[], "");
     fs::copy(
-        f.tmp.path().join("local-tool-1.0.0.vpkg"),
+        f.tmp.path().join("p4-acme-local-tool-1.0.0.vpkg"),
         f.tmp.path().join("local-tool.vpkg"),
     )
     .unwrap();
@@ -3675,7 +3764,7 @@ fn dsc_section_apply_installs_local_vpkg_into_project_store_and_env_reports_bin(
         &host,
         r#"
 packages:
-  - id: local-tool
+  - id: acme/local-tool
     path: ./local-tool.vpkg
     side_by_side: true
 "#,
@@ -3697,7 +3786,7 @@ packages:
     assert_eq!(result["status"], "converged");
     let version_bin = f
         .root
-        .join("vael/installs/vpkg/local-tool/1.0.0/bin/local-tool");
+        .join("vael/installs/vpkg/acme/local-tool/1.0.0/bin/local-tool");
     assert!(version_bin.is_file(), "missing {version_bin:?}");
     assert!(!f.root.join("user/bin/local-tool").exists());
 
@@ -3719,6 +3808,7 @@ packages:
         .join("vael")
         .join("installs")
         .join("vpkg")
+        .join("acme")
         .join("local-tool")
         .join("1.0.0")
         .join("bin")
@@ -3742,7 +3832,7 @@ env:
 tasks:
   bootstrap: "true"
 packages:
-  - ripgrep@14.1.0
+  - acme/ripgrep@14.1.0
   - brew:jq
 "#,
     )
@@ -3751,7 +3841,7 @@ packages:
     fs::write(
         &workspace,
         r#"
-const packages = ["ripgrep@14.1.0", "brew:jq"];
+const packages = ["acme/ripgrep@14.1.0", "brew:jq"];
 export default {
   name: "workspace",
   tasks: { bootstrap: "true" },
@@ -3791,7 +3881,7 @@ export { packages };
         .iter()
         .map(|p| p["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, vec!["ripgrep", "jq"]);
+    assert_eq!(ids, vec!["acme/ripgrep", "brew/jq"]);
 
     let rendered_toml = f.ok(&[
         "render",
@@ -3807,7 +3897,7 @@ export { packages };
     )
     .unwrap();
     assert_eq!(parsed.packages.len(), 2);
-    assert_eq!(parsed.packages[0].id.as_str(), "ripgrep");
+    assert_eq!(parsed.packages[0].id.as_str(), "acme/ripgrep");
 }
 
 #[test]
@@ -3822,10 +3912,10 @@ fn dsc_manual_and_automatic_resume_recover_nested_section() {
         r#"
 deploy:
   packages:
-    - id: driver-pkg
+    - id: acme/driver-pkg
       reboot: required
-    - id: post-reboot-app
-      depends_on: ["driver-pkg"]
+    - id: acme/post-reboot-app
+      depends_on: ["acme/driver-pkg"]
 "#,
     )
     .unwrap();
@@ -3896,7 +3986,7 @@ fn empty_project_env_has_no_path_entries_and_installed_project_only_version_bin(
 
     f.publish("local-tool", "1.0.0", &[], "");
     fs::copy(
-        f.tmp.path().join("local-tool-1.0.0.vpkg"),
+        f.tmp.path().join("p4-acme-local-tool-1.0.0.vpkg"),
         f.tmp.path().join("local-tool.vpkg"),
     )
     .unwrap();
@@ -3912,6 +4002,7 @@ fn empty_project_env_has_no_path_entries_and_installed_project_only_version_bin(
         .join("vael")
         .join("installs")
         .join("vpkg")
+        .join("acme")
         .join("local-tool")
         .join("1.0.0")
         .join("bin")
@@ -3928,7 +4019,7 @@ fn project_env_rejects_symlinked_env_file() {
     fs::create_dir_all(&project).unwrap();
     f.publish("local-tool", "1.0.0", &[], "");
     fs::copy(
-        f.tmp.path().join("local-tool-1.0.0.vpkg"),
+        f.tmp.path().join("p4-acme-local-tool-1.0.0.vpkg"),
         f.tmp.path().join("local-tool.vpkg"),
     )
     .unwrap();
@@ -3945,7 +4036,7 @@ fn project_env_rejects_symlinked_env_file() {
         r#"[{"key":"PWNED","value":"outside-secret-value"}]"#,
     )
     .unwrap();
-    let env_dir = f.root.join("vael/installs/vpkg/local-tool/1.0.0/env");
+    let env_dir = f.root.join("vael/installs/vpkg/acme/local-tool/1.0.0/env");
     fs::create_dir_all(&env_dir).unwrap();
     std::os::unix::fs::symlink(&outside, env_dir.join("evil.json")).unwrap();
 
@@ -3974,7 +4065,7 @@ fn validate_and_render_define_packages_map_default_export() {
         &workspace,
         r#"
 import { definePackages } from "vaelget:config";
-export default definePackages({ ripgrep: "1.0.0", jq: { provider: "brew" } });
+export default definePackages({ "acme/ripgrep": "1.0.0", "acme/jq": { provider: "brew", package: "jq" } });
 "#,
     )
     .unwrap();
@@ -3994,12 +4085,12 @@ export default definePackages({ ripgrep: "1.0.0", jq: { provider: "brew" } });
         .iter()
         .map(|p| p["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, vec!["jq", "ripgrep"]);
+    assert_eq!(ids, vec!["acme/jq", "acme/ripgrep"]);
     let jq = profile["packages"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|p| p["id"] == "jq")
+        .find(|p| p["id"] == "acme/jq")
         .unwrap();
     assert_eq!(jq["source"]["provider"], "brew");
     assert_eq!(jq["source"]["package"], "jq");
@@ -4042,7 +4133,7 @@ fn dsc_resume_command_preserves_feed_pubkey_and_tampered_feed_fails() {
     let profile = tmp.path().join("machine.toml");
     fs::write(
         &profile,
-        "[machine]\nid = \"feed-reboot\"\n[[packages]]\nid = \"hello-vpkg\"\nreboot = \"required\"\n[[packages]]\nid = \"advanced-vpkg\"\ndepends_on = [\"hello-vpkg\"]\n",
+        "[machine]\nid = \"machine/feed-reboot\"\n[[packages]]\nid = \"neotales/hello-vpkg\"\nreboot = \"required\"\n[[packages]]\nid = \"neotales/advanced-vpkg\"\ndepends_on = [\"neotales/hello-vpkg\"]\n",
     )
     .unwrap();
     let run_apply = |extra: &[&str]| {
@@ -4130,7 +4221,7 @@ fn cli_env_json_and_shells_render_runtime_env_ops_and_exec_receives_env() {
         format!(
             r#"schema_version = 1
 [package]
-id = "env-runtime"
+id = "acme/env-runtime"
 name = "Env Runtime"
 version = "1.0.0"
 kind = "package"
@@ -4211,6 +4302,7 @@ op = "append_path"
         .join("vael")
         .join("installs")
         .join("vpkg")
+        .join("acme")
         .join("env-runtime")
         .join("1.0.0")
         .join("app")
@@ -4231,7 +4323,7 @@ op = "append_path"
     assert_eq!(ops.len(), 5, "{ops:?}");
     assert_eq!(ops[0]["key"], "JAVA_HOME");
     assert_eq!(ops[0]["op"], "set");
-    assert_eq!(ops[0]["source_package"], "env-runtime");
+    assert_eq!(ops[0]["source_package"], "p4-acme-env-runtime");
     assert_eq!(ops[2]["key"], "SDK_DIR");
     assert_eq!(ops[2]["op"], "default");
     assert_eq!(ops[3]["key"], "PRE_PATH");
@@ -4434,6 +4526,7 @@ op = "append_path"
         .join("vael")
         .join("installs")
         .join("vpkg")
+        .join("acme")
         .join("env-runtime")
         .join("1.0.0")
         .join("env");
@@ -4540,16 +4633,20 @@ fn validates_and_installs_runtime_env_vpkg_example_in_project_scope() {
     let pre_use_json: serde_json::Value = serde_json::from_slice(&pre_use_out.stdout).unwrap();
     assert!(pre_use_json["env"].get("JAVA_HOME").is_none());
 
-    scope_run(&project, &sandbox, &["use", "runtime-env-vpkg@0.1.0"]);
+    scope_run(
+        &project,
+        &sandbox,
+        &["use", "neotales/runtime-env-vpkg@0.1.0"],
+    );
 
-    let ver_dir = sandbox.join("vael/installs/vpkg/runtime-env-vpkg/0.1.0");
+    let ver_dir = sandbox.join("vael/installs/vpkg/neotales/runtime-env-vpkg/0.1.0");
     assert!(ver_dir.join("bin/demo-runtime").is_file());
     assert!(!sandbox.join("vael/shims").exists());
     let which_out = scope_run(&project, &sandbox, &["which", "demo-runtime"]);
     assert!(
         which_out
             .replace('\\', "/")
-            .contains("vael/installs/vpkg/runtime-env-vpkg/0.1.0/bin/demo-runtime"),
+            .contains("vael/installs/vpkg/neotales/runtime-env-vpkg/0.1.0/bin/demo-runtime"),
         "{which_out}"
     );
     #[cfg(unix)]
@@ -4655,12 +4752,12 @@ fn install_and_uninstall_multiple_packages() {
     f.publish("beta", "1.0.0", &[], "");
 
     // Multi-target install (text output preserved per package).
-    f.ok(&["-y", "install", "alpha", "beta"]);
+    f.ok(&["-y", "install", "acme/alpha", "acme/beta"]);
     assert!(f.root.join("user/bin/alpha").is_file());
     assert!(f.root.join("user/bin/beta").is_file());
 
     // `--version` with multiple package IDs fails cleanly and removes nothing.
-    let rejected = f.run(&["uninstall", "alpha", "beta", "--version", "1.0.0"]);
+    let rejected = f.run(&["uninstall", "acme/alpha", "acme/beta", "--version", "1.0.0"]);
     assert!(!rejected.status.success());
     let stderr = String::from_utf8_lossy(&rejected.stderr);
     assert!(
@@ -4671,7 +4768,7 @@ fn install_and_uninstall_multiple_packages() {
     assert!(f.root.join("user/bin/beta").is_file());
 
     // Multi-target uninstall.
-    f.ok(&["-y", "uninstall", "alpha", "beta"]);
+    f.ok(&["-y", "uninstall", "acme/alpha", "acme/beta"]);
     assert!(!f.root.join("user/bin/alpha").exists());
     assert!(!f.root.join("user/bin/beta").exists());
 }
@@ -4682,27 +4779,33 @@ fn install_and_uninstall_multiple_packages_json_is_single_array() {
     f.publish("alpha", "1.0.0", &[], "");
     f.publish("beta", "1.0.0", &[], "");
 
-    let installed = dsc_json(f.run(&["--json", "-y", "install", "alpha", "beta"]), 0);
+    let installed = dsc_json(
+        f.run(&["--json", "-y", "install", "acme/alpha", "acme/beta"]),
+        0,
+    );
     let arr = installed.as_array().expect("install --json with 2 targets");
     assert_eq!(arr.len(), 2);
-    assert_eq!(arr[0]["package_id"], "alpha");
-    assert_eq!(arr[1]["package_id"], "beta");
+    assert_eq!(arr[0]["package_id"], "acme/alpha");
+    assert_eq!(arr[1]["package_id"], "acme/beta");
     assert!(f.root.join("user/bin/alpha").is_file());
     assert!(f.root.join("user/bin/beta").is_file());
 
-    let removed = dsc_json(f.run(&["--json", "-y", "uninstall", "alpha", "beta"]), 0);
+    let removed = dsc_json(
+        f.run(&["--json", "-y", "uninstall", "acme/alpha", "acme/beta"]),
+        0,
+    );
     let arr = removed.as_array().expect("uninstall --json with 2 targets");
     assert_eq!(arr.len(), 2);
-    assert_eq!(arr[0]["package_id"], "alpha");
-    assert_eq!(arr[1]["package_id"], "beta");
+    assert_eq!(arr[0]["package_id"], "acme/alpha");
+    assert_eq!(arr[1]["package_id"], "acme/beta");
     assert!(!f.root.join("user/bin/alpha").exists());
     assert!(!f.root.join("user/bin/beta").exists());
 
     // Single-target --json remains a bare object, not an array.
-    f.ok(&["-y", "install", "alpha"]);
-    let single = dsc_json(f.run(&["--json", "-y", "uninstall", "alpha"]), 0);
+    f.ok(&["-y", "install", "acme/alpha"]);
+    let single = dsc_json(f.run(&["--json", "-y", "uninstall", "acme/alpha"]), 0);
     assert!(single.is_object(), "{single}");
-    assert_eq!(single["package_id"], "alpha");
+    assert_eq!(single["package_id"], "acme/alpha");
 }
 
 #[test]
@@ -4710,10 +4813,10 @@ fn install_and_uninstall_duplicate_targets_succeed_once() {
     let f = DependencyFixture::new();
     f.publish("alpha", "1.0.0", &[], "");
 
-    f.ok(&["-y", "install", "alpha", "alpha"]);
+    f.ok(&["-y", "install", "acme/alpha", "acme/alpha"]);
     assert!(f.root.join("user/bin/alpha").is_file());
 
-    f.ok(&["-y", "uninstall", "alpha", "alpha"]);
+    f.ok(&["-y", "uninstall", "acme/alpha", "acme/alpha"]);
     assert!(!f.root.join("user/bin/alpha").exists());
 }
 
@@ -4731,7 +4834,7 @@ import { defineExternalReleases, sourceMatrix } from "vaelget:config";
 
 export default defineExternalReleases({
   package: {
-    id: "mux-tool",
+    id: "acme/mux-tool",
     name: "Mux Tool",
     description: "Multi-version external tool",
     license: "MIT",
@@ -4780,7 +4883,8 @@ export default defineExternalReleases({
     );
     let validate_stdout = String::from_utf8_lossy(&validate.stdout);
     assert!(
-        validate_stdout.contains("valid external releases: mux-tool (2 version(s), latest=1.0.0)"),
+        validate_stdout
+            .contains("valid external releases: acme/mux-tool (2 version(s), latest=1.0.0)"),
         "unexpected validate output: {validate_stdout}"
     );
     let validate_json = Command::new(vget_bin())
@@ -4792,7 +4896,7 @@ export default defineExternalReleases({
     assert!(validate_json.status.success());
     let vjson: serde_json::Value = serde_json::from_slice(&validate_json.stdout).unwrap();
     assert_eq!(vjson["kind"], "external_releases");
-    assert_eq!(vjson["package_id"], "mux-tool");
+    assert_eq!(vjson["package_id"], "acme/mux-tool");
     assert_eq!(vjson["latest"], "1.0.0");
     assert_eq!(vjson["packages"].as_array().unwrap().len(), 2);
 
@@ -4812,7 +4916,7 @@ export default defineExternalReleases({
     );
     let report: serde_json::Value = serde_json::from_slice(&index.stdout).unwrap();
     assert_eq!(report["indexed"].as_array().unwrap().len(), 2);
-    assert!(feed.join("index/mu/x-/mux-tool.ndjson").is_file());
+    assert!(feed.join("index/a/acme/mux-tool.ndjson").is_file());
 
     // 3. Feed verification passes.
     let verify = Command::new(vget_bin())
@@ -4830,7 +4934,7 @@ export default defineExternalReleases({
     let show = Command::new(vget_bin())
         .arg("--registry")
         .arg(&feed)
-        .args(["registry", "show", "mux-tool", "--json"])
+        .args(["registry", "show", "acme/mux-tool", "--json"])
         .output()
         .unwrap();
     assert!(
@@ -4849,7 +4953,7 @@ export default defineExternalReleases({
     let search = Command::new(vget_bin())
         .arg("--registry")
         .arg(&feed)
-        .args(["registry", "search", "mux-tool", "--json"])
+        .args(["registry", "search", "acme/mux-tool", "--json"])
         .output()
         .unwrap();
     assert!(search.status.success());
@@ -4862,7 +4966,14 @@ export default defineExternalReleases({
         .arg("--registry")
         .arg(&feed)
         .args([
-            "--os", "linux", "--arch", "x86_64", "registry", "resolve", "mux-tool", "--json",
+            "--os",
+            "linux",
+            "--arch",
+            "x86_64",
+            "registry",
+            "resolve",
+            "acme/mux-tool",
+            "--json",
         ])
         .output()
         .unwrap();
@@ -4884,7 +4995,7 @@ export default defineExternalReleases({
             "x86_64",
             "registry",
             "resolve",
-            "mux-tool",
+            "acme/mux-tool",
             "--version",
             "=2.0.0",
             "--json",
@@ -4903,7 +5014,7 @@ export default defineExternalReleases({
     let set_latest = Command::new(vget_bin())
         .args(["registry", "set-latest"])
         .arg(&feed)
-        .args(["mux-tool", "2.0.0", "--json"])
+        .args(["acme/mux-tool", "2.0.0", "--json"])
         .output()
         .unwrap();
     assert!(
@@ -4916,7 +5027,7 @@ export default defineExternalReleases({
     let set_again = Command::new(vget_bin())
         .args(["registry", "set-latest"])
         .arg(&feed)
-        .args(["mux-tool", "2.0.0", "--json"])
+        .args(["acme/mux-tool", "2.0.0", "--json"])
         .output()
         .unwrap();
     assert!(set_again.status.success());
@@ -4927,7 +5038,14 @@ export default defineExternalReleases({
         .arg("--registry")
         .arg(&feed)
         .args([
-            "--os", "linux", "--arch", "x86_64", "registry", "resolve", "mux-tool", "--json",
+            "--os",
+            "linux",
+            "--arch",
+            "x86_64",
+            "registry",
+            "resolve",
+            "acme/mux-tool",
+            "--json",
         ])
         .output()
         .unwrap();
@@ -4960,7 +5078,7 @@ fn registry_index_reports_latest_only_update_without_republishing() {
 import { defineExternalReleases, sourceMatrix } from "vaelget:config";
 
 export default defineExternalReleases({
-  package: { id: "mux-tool", name: "Mux Tool", license: "MIT" },
+  package: { id: "acme/mux-tool", name: "Mux Tool", license: "MIT" },
   latest: "__LATEST__",
   releases: {
     "1.0.0": { sha: "a".repeat(64) },
@@ -5002,7 +5120,7 @@ export default defineExternalReleases({
     let first_json: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
     assert_eq!(first_json["indexed"].as_array().unwrap().len(), 2);
     assert_eq!(first_json["latest_updated"].as_array().unwrap().len(), 1);
-    assert_eq!(first_json["latest_updated"][0]["id"], "mux-tool");
+    assert_eq!(first_json["latest_updated"][0]["id"], "acme/mux-tool");
     assert_eq!(first_json["latest_updated"][0]["latest"], "1.0.0");
     let first_snapshot = first_json["snapshot_version"].as_u64().unwrap();
 
@@ -5019,7 +5137,7 @@ export default defineExternalReleases({
     assert_eq!(second_json["unchanged"].as_array().unwrap().len(), 2);
     assert_eq!(
         second_json["latest_updated"],
-        serde_json::json!([{ "id": "mux-tool", "latest": "2.0.0" }])
+        serde_json::json!([{ "id": "acme/mux-tool", "latest": "2.0.0" }])
     );
     let second_snapshot = second_json["snapshot_version"].as_u64().unwrap();
     assert!(
@@ -5040,8 +5158,8 @@ import { defineBundle } from "vaelget:config";
 
 export default defineBundle({
   packages: [
-    { manifest: { package: { id: "one", version: "1.0.0", kind: "external" }, sources: [{ os: "linux", arch: "x86_64", url: "https://example.com/1", sha256: "a".repeat(64), format: "tar.gz" }] } },
-    { manifest: { package: { id: "two", version: "1.0.0", kind: "external" }, sources: [{ os: "linux", arch: "x86_64", url: "https://example.com/2", sha256: "b".repeat(64), format: "tar.gz" }] } },
+    { manifest: { package: { id: "acme/one", version: "1.0.0", kind: "external" }, sources: [{ os: "linux", arch: "x86_64", url: "https://example.com/1", sha256: "a".repeat(64), format: "tar.gz" }] } },
+    { manifest: { package: { id: "acme/two", version: "1.0.0", kind: "external" }, sources: [{ os: "linux", arch: "x86_64", url: "https://example.com/2", sha256: "b".repeat(64), format: "tar.gz" }] } },
   ],
   latest: "1.0.0",
 });
@@ -5076,12 +5194,12 @@ fn registry_install_without_version_honors_explicit_latest_pin() {
         Command::new(vget_bin())
             .args(["registry", "set-latest"])
             .arg(&f.registry)
-            .args(["pin-install", "1.0.0"])
+            .args(["acme/pin-install", "1.0.0"])
             .status()
             .unwrap()
             .success()
     );
-    f.ok(&["-y", "install", "pin-install"]);
+    f.ok(&["-y", "install", "acme/pin-install"]);
     let installed = fs::read_to_string(f.root.join("user/bin/pin-install")).unwrap();
     assert_eq!(installed, "pin-install-1.0.0");
 }
@@ -5090,9 +5208,9 @@ fn registry_install_without_version_honors_explicit_latest_pin() {
 fn uninstall_prevalidates_targets_before_removing_anything() {
     let f = DependencyFixture::new();
     f.publish("alpha", "1.0.0", &[], "");
-    f.ok(&["-y", "install", "alpha"]);
+    f.ok(&["-y", "install", "acme/alpha"]);
 
-    let rejected = f.run(&["-y", "uninstall", "alpha", "missing"]);
+    let rejected = f.run(&["-y", "uninstall", "acme/alpha", "acme/missing"]);
     assert!(!rejected.status.success());
     let stderr = String::from_utf8_lossy(&rejected.stderr);
     assert!(stderr.contains("missing"), "{stderr}");
@@ -5109,12 +5227,12 @@ fn install_partial_multi_target_failure_reports_completed_failed_and_not_attempt
     f.publish("alpha", "1.0.0", &[], "");
     f.publish("beta", "1.0.0", &[], "");
 
-    let failed = f.run(&["-y", "install", "alpha", "missing", "beta"]);
+    let failed = f.run(&["-y", "install", "acme/alpha", "acme/missing", "acme/beta"]);
     assert!(!failed.status.success());
     let stderr = String::from_utf8_lossy(&failed.stderr);
-    assert!(stderr.contains("completed: [alpha]"), "{stderr}");
-    assert!(stderr.contains("failed: missing"), "{stderr}");
-    assert!(stderr.contains("not attempted: [beta]"), "{stderr}");
+    assert!(stderr.contains("completed: [acme/alpha]"), "{stderr}");
+    assert!(stderr.contains("failed: acme/missing"), "{stderr}");
+    assert!(stderr.contains("not attempted: [acme/beta]"), "{stderr}");
     assert!(f.root.join("user/bin/alpha").is_file());
     assert!(!f.root.join("user/bin/beta").exists());
 
@@ -5123,14 +5241,727 @@ fn install_partial_multi_target_failure_reports_completed_failed_and_not_attempt
     g.publish("alpha", "1.0.0", &[], "");
     g.publish("beta", "1.0.0", &[], "");
 
-    let failed = g.run(&["--json", "-y", "install", "alpha", "missing", "beta"]);
+    let failed = g.run(&[
+        "--json",
+        "-y",
+        "install",
+        "acme/alpha",
+        "acme/missing",
+        "acme/beta",
+    ]);
     assert!(!failed.status.success());
     let stdout = String::from_utf8_lossy(&failed.stdout);
     assert!(stdout.trim().is_empty(), "stdout: {stdout}");
     let stderr = String::from_utf8_lossy(&failed.stderr);
-    assert!(stderr.contains("completed: [alpha]"), "{stderr}");
-    assert!(stderr.contains("failed: missing"), "{stderr}");
-    assert!(stderr.contains("not attempted: [beta]"), "{stderr}");
+    assert!(stderr.contains("completed: [acme/alpha]"), "{stderr}");
+    assert!(stderr.contains("failed: acme/missing"), "{stderr}");
+    assert!(stderr.contains("not attempted: [acme/beta]"), "{stderr}");
     assert!(g.root.join("user/bin/alpha").is_file());
     assert!(!g.root.join("user/bin/beta").exists());
+}
+
+#[test]
+fn registry_aliases_tags_search_and_approved_alias_install_uninstall() {
+    let tmp = tempdir().unwrap();
+    let curated = tmp.path().join("curated");
+    let feed = tmp.path().join("feed");
+
+    let jq_dir = curated.join("jq");
+    fs::create_dir_all(jq_dir.join("bin")).unwrap();
+    fs::write(jq_dir.join("bin/jq"), b"#!/bin/sh\necho jq\n").unwrap();
+    fs::write(
+        jq_dir.join("vpkg.toml"),
+        r#"schema_version = 1
+[package]
+id = "jqlang/jq"
+name = "jq"
+version = "1.0.0"
+kind = "package"
+aliases = ["jq"]
+tags = ["json", "cli"]
+[install]
+bins = ["bin/jq"]
+"#,
+    )
+    .unwrap();
+
+    let tool_dir = curated.join("tool");
+    fs::create_dir_all(tool_dir.join("bin")).unwrap();
+    fs::write(tool_dir.join("bin/tool"), b"#!/bin/sh\necho tool\n").unwrap();
+    fs::write(
+        tool_dir.join("vpkg.toml"),
+        r#"schema_version = 1
+[package]
+id = "acme/tool"
+name = "tool"
+version = "1.0.0"
+kind = "package"
+aliases = ["tool"]
+tags = ["cli"]
+[install]
+bins = ["bin/tool"]
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        curated.join("aliases.toml"),
+        "[aliases]\njq = \"jqlang/jq\"\n",
+    )
+    .unwrap();
+
+    let index = Command::new(vget_bin())
+        .args(["registry", "index"])
+        .arg(&curated)
+        .arg("--out")
+        .arg(&feed)
+        .args(["--name", "alias-feed", "--aliases"])
+        .arg(curated.join("aliases.toml"))
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        index.status.success(),
+        "registry index failed: {}",
+        String::from_utf8_lossy(&index.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&index.stdout).unwrap();
+    assert_eq!(report["aliases_updated"], true);
+    assert!(curated.join("aliases.toml").is_file());
+    assert!(!feed.join("packages.json").exists());
+
+    // Approved aliases list contains only the curated `jq` alias, never the
+    // manifest-declared `tool` alias from `acme/tool`.
+    let aliases_out = Command::new(vget_bin())
+        .arg("--registry")
+        .arg(&feed)
+        .args(["registry", "aliases", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        aliases_out.status.success(),
+        "registry aliases failed: {}",
+        String::from_utf8_lossy(&aliases_out.stderr)
+    );
+    let aliases: serde_json::Value = serde_json::from_slice(&aliases_out.stdout).unwrap();
+    assert_eq!(aliases.as_array().unwrap().len(), 1);
+    assert_eq!(aliases[0]["alias"], "jq");
+    assert_eq!(aliases[0]["id"], "jqlang/jq");
+
+    // Tags index lists tags with package counts and `search --tag` uses AND semantics.
+    let tags_out = Command::new(vget_bin())
+        .arg("--registry")
+        .arg(&feed)
+        .args(["registry", "tags", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        tags_out.status.success(),
+        "registry tags failed: {}",
+        String::from_utf8_lossy(&tags_out.stderr)
+    );
+    let tags: serde_json::Value = serde_json::from_slice(&tags_out.stdout).unwrap();
+    let tag_entries = tags.as_array().unwrap();
+    assert_eq!(tag_entries.len(), 2);
+    assert!(
+        tag_entries
+            .iter()
+            .any(|entry| entry["tag"] == "cli" && entry["packages"].as_array().unwrap().len() == 2)
+    );
+
+    let search_cli = Command::new(vget_bin())
+        .arg("--registry")
+        .arg(&feed)
+        .args(["registry", "search", "--tag", "cli", "--json"])
+        .output()
+        .unwrap();
+    assert!(search_cli.status.success());
+    let hits: serde_json::Value = serde_json::from_slice(&search_cli.stdout).unwrap();
+    assert_eq!(hits.as_array().unwrap().len(), 2);
+
+    let search_json = Command::new(vget_bin())
+        .arg("--registry")
+        .arg(&feed)
+        .args([
+            "registry", "search", "--tag", "cli", "--tag", "json", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(search_json.status.success());
+    let hits: serde_json::Value = serde_json::from_slice(&search_json.stdout).unwrap();
+    assert_eq!(hits.as_array().unwrap().len(), 1);
+    assert_eq!(hits[0]["id"], "jqlang/jq");
+
+    let invalid_tag = Command::new(vget_bin())
+        .arg("--registry")
+        .arg(&feed)
+        .args(["registry", "search", "--tag", "BAD_TAG"])
+        .output()
+        .unwrap();
+    assert!(!invalid_tag.status.success());
+
+    // `approve-alias` rejects conflicts without `--force`, supports reassignment, and `revoke-alias` removes it.
+    let approve_other = Command::new(vget_bin())
+        .args(["registry", "approve-alias"])
+        .arg(&feed)
+        .args(["tool2", "acme/tool"])
+        .output()
+        .unwrap();
+    assert!(approve_other.status.success());
+    let conflict = Command::new(vget_bin())
+        .args(["registry", "approve-alias"])
+        .arg(&feed)
+        .args(["tool2", "jqlang/jq"])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    let forced = Command::new(vget_bin())
+        .args(["registry", "approve-alias"])
+        .arg(&feed)
+        .args(["tool2", "jqlang/jq", "--force"])
+        .output()
+        .unwrap();
+    assert!(forced.status.success());
+    let revoked = Command::new(vget_bin())
+        .args(["registry", "revoke-alias"])
+        .arg(&feed)
+        .args(["tool2"])
+        .output()
+        .unwrap();
+    assert!(revoked.status.success());
+    let aliases_out = Command::new(vget_bin())
+        .arg("--registry")
+        .arg(&feed)
+        .args(["registry", "aliases", "--json"])
+        .output()
+        .unwrap();
+    let aliases: serde_json::Value = serde_json::from_slice(&aliases_out.stdout).unwrap();
+    assert_eq!(aliases.as_array().unwrap().len(), 1);
+
+    // Approved alias installs and uninstalls cleanly; unapproved manifest aliases fail closed.
+    let root = tmp.path().join("root");
+    let install_jq = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .arg("--registry")
+        .arg(&feed)
+        .args(["-y", "install", "jq"])
+        .output()
+        .unwrap();
+    assert!(
+        install_jq.status.success(),
+        "alias install failed: {}",
+        String::from_utf8_lossy(&install_jq.stderr)
+    );
+    assert!(root.join("user/bin/jq").is_file());
+
+    let unapproved = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .arg("--registry")
+        .arg(&feed)
+        .args(["-y", "install", "tool"])
+        .output()
+        .unwrap();
+    assert!(!unapproved.status.success());
+    let stderr = String::from_utf8_lossy(&unapproved.stderr);
+    assert!(
+        stderr.contains("tool") && stderr.contains("not approved"),
+        "{stderr}"
+    );
+
+    let approve_tool = Command::new(vget_bin())
+        .args(["registry", "approve-alias"])
+        .arg(&feed)
+        .args(["tool", "acme/tool"])
+        .output()
+        .unwrap();
+    assert!(approve_tool.status.success());
+    let install_tool = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .arg("--registry")
+        .arg(&feed)
+        .args(["-y", "install", "tool"])
+        .output()
+        .unwrap();
+    assert!(
+        install_tool.status.success(),
+        "approved alias install failed: {}",
+        String::from_utf8_lossy(&install_tool.stderr)
+    );
+    assert!(root.join("user/bin/tool").is_file());
+
+    let uninstall_jq = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .arg("--registry")
+        .arg(&feed)
+        .args(["uninstall", "jq"])
+        .output()
+        .unwrap();
+    assert!(
+        uninstall_jq.status.success(),
+        "alias uninstall failed: {}",
+        String::from_utf8_lossy(&uninstall_jq.stderr)
+    );
+    assert!(!root.join("user/bin/jq").exists());
+}
+
+#[test]
+fn registry_config_feeds_list_add_set_default_remove_and_default_install() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let curated = tmp.path().join("curated");
+    let feed = tmp.path().join("feed");
+
+    let pkg_dir = curated.join("alpha");
+    fs::create_dir_all(pkg_dir.join("bin")).unwrap();
+    fs::write(pkg_dir.join("bin/alpha"), b"#!/bin/sh\necho alpha\n").unwrap();
+    fs::write(
+        pkg_dir.join("vpkg.toml"),
+        r#"schema_version = 1
+[package]
+id = "acme/alpha"
+name = "alpha"
+version = "1.0.0"
+kind = "package"
+[install]
+bins = ["bin/alpha"]
+"#,
+    )
+    .unwrap();
+    let index = Command::new(vget_bin())
+        .args(["registry", "index"])
+        .arg(&curated)
+        .arg("--out")
+        .arg(&feed)
+        .args(["--name", "local-feed"])
+        .output()
+        .unwrap();
+    assert!(
+        index.status.success(),
+        "registry index failed: {}",
+        String::from_utf8_lossy(&index.stderr)
+    );
+
+    // Built-in default feed is listed as default before any configured feeds exist.
+    let list_initial = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["registry", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        list_initial.status.success(),
+        "registry list failed: {}",
+        String::from_utf8_lossy(&list_initial.stderr)
+    );
+    let initial: serde_json::Value = serde_json::from_slice(&list_initial.stdout).unwrap();
+    assert!(
+        initial
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["name"] == "vaelget" && entry["default"] == true)
+    );
+
+    let add = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["registry", "add", "local"])
+        .arg(feed.to_str().unwrap())
+        .arg("--default")
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        add.status.success(),
+        "registry add failed: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    let cfg_path = root.join("user/config.toml");
+    assert!(cfg_path.is_file());
+    let cfg_text = fs::read_to_string(&cfg_path).unwrap();
+    assert!(cfg_text.contains("name = \"local\""), "{cfg_text}");
+    assert!(cfg_text.contains("default = true"), "{cfg_text}");
+
+    let list_after_add = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["registry", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(list_after_add.status.success());
+    let entries: serde_json::Value = serde_json::from_slice(&list_after_add.stdout).unwrap();
+    let local_entry = entries
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "local")
+        .expect("configured feed listed");
+    assert_eq!(local_entry["default"], true);
+
+    // Installing without `--registry` uses the configured default feed.
+    let install = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["-y", "install", "acme/alpha"])
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "default-feed install failed: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    assert!(root.join("user/bin/alpha").is_file());
+
+    // `set-default` switches to the built-in feed and clears conflicting feed defaults.
+    let set_default = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["registry", "set-default", "vaelget"])
+        .output()
+        .unwrap();
+    assert!(
+        set_default.status.success(),
+        "set-default failed: {}",
+        String::from_utf8_lossy(&set_default.stderr)
+    );
+    let list_after_default = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["registry", "list", "--json"])
+        .output()
+        .unwrap();
+    let entries: serde_json::Value = serde_json::from_slice(&list_after_default.stdout).unwrap();
+    let builtin = entries
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "vaelget")
+        .unwrap();
+    assert_eq!(builtin["default"], true);
+    let local_entry = entries
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "local")
+        .unwrap();
+    assert_eq!(local_entry["default"], false);
+
+    // `remove` deletes the configured feed and clears default_feed when matching.
+    let set_local = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["registry", "set-default", "local"])
+        .output()
+        .unwrap();
+    assert!(set_local.status.success());
+    let remove = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["registry", "remove", "local"])
+        .output()
+        .unwrap();
+    assert!(
+        remove.status.success(),
+        "remove failed: {}",
+        String::from_utf8_lossy(&remove.stderr)
+    );
+    let cfg_text = fs::read_to_string(&cfg_path).unwrap();
+    assert!(!cfg_text.contains("name = \"local\""), "{cfg_text}");
+    assert!(!cfg_text.contains("default_feed = \"local\""), "{cfg_text}");
+
+    // Unknown names fail closed.
+    assert!(
+        !Command::new(vget_bin())
+            .arg("--root")
+            .arg(&root)
+            .args(["registry", "remove", "local"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        !Command::new(vget_bin())
+            .arg("--root")
+            .arg(&root)
+            .args(["registry", "set-default", "missing"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // `--no-default-feed` and the environment switch hide/disable the built-in feed.
+    let list_disabled = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .arg("--no-default-feed")
+        .args(["registry", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(list_disabled.status.success());
+    let entries: serde_json::Value = serde_json::from_slice(&list_disabled.stdout).unwrap();
+    assert!(entries.as_array().unwrap().is_empty(), "{entries}");
+
+    let list_env_disabled = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .env("VAELGET_DISABLE_DEFAULT_FEED", "1")
+        .args(["registry", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(list_env_disabled.status.success());
+    let entries: serde_json::Value = serde_json::from_slice(&list_env_disabled.stdout).unwrap();
+    assert!(entries.as_array().unwrap().is_empty(), "{entries}");
+}
+
+#[test]
+fn registry_aliases_file_accepts_json_and_rejects_duplicates_invalid_or_unscoped() {
+    let tmp = tempdir().unwrap();
+    let curated = tmp.path().join("curated");
+    let pkg_dir = curated.join("pkg");
+    fs::create_dir_all(pkg_dir.join("bin")).unwrap();
+    fs::write(pkg_dir.join("bin/pkg"), b"#!/bin/sh\necho pkg\n").unwrap();
+    fs::write(
+        pkg_dir.join("vpkg.toml"),
+        r#"schema_version = 1
+[package]
+id = "jqlang/jq"
+name = "jq"
+version = "1.0.0"
+kind = "package"
+[install]
+bins = ["bin/pkg"]
+"#,
+    )
+    .unwrap();
+
+    let aliases_json = curated.join("aliases.json");
+    fs::write(&aliases_json, "{\"aliases\":{\"jq\":\"jqlang/jq\"}}\n").unwrap();
+    let feed = tmp.path().join("feed");
+    let index = Command::new(vget_bin())
+        .args(["registry", "index"])
+        .arg(&curated)
+        .arg("--out")
+        .arg(&feed)
+        .args(["--aliases"])
+        .arg(&aliases_json)
+        .output()
+        .unwrap();
+    assert!(
+        index.status.success(),
+        "aliases.json index failed: {}",
+        String::from_utf8_lossy(&index.stderr)
+    );
+    let aliases = Command::new(vget_bin())
+        .arg("--registry")
+        .arg(&feed)
+        .args(["registry", "aliases", "--json"])
+        .output()
+        .unwrap();
+    assert!(aliases.status.success());
+    let entries: serde_json::Value = serde_json::from_slice(&aliases.stdout).unwrap();
+    assert_eq!(entries[0]["alias"], "jq");
+    assert_eq!(entries[0]["id"], "jqlang/jq");
+
+    for (name, content) in [
+        ("dup.json", "{\"jq\":\"jqlang/jq\",\"jq\":\"acme/other\"}\n"),
+        ("unscoped.json", "{\"jq\":\"jq\"}\n"),
+        ("invalid-alias.json", "{\"Bad_Alias\":\"jqlang/jq\"}\n"),
+        (
+            "fallback-invalid.json",
+            "{\"aliases\":{\"jq\":\"jqlang/jq\"},\"x\":\"a/b\"}\n",
+        ),
+    ] {
+        let bad = tmp.path().join(name);
+        fs::write(&bad, content).unwrap();
+        let out = Command::new(vget_bin())
+            .args(["registry", "index"])
+            .arg(&curated)
+            .arg("--out")
+            .arg(tmp.path().join("feed-bad"))
+            .args(["--aliases"])
+            .arg(&bad)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{name} unexpectedly succeeded");
+    }
+}
+
+#[test]
+fn approved_alias_precedence_blocks_wrong_basename_uninstall() {
+    let f = DependencyFixture::new();
+    f.publish("other/tool", "1.0.0", &[], "");
+    f.publish("acme/tool", "1.0.0", &[], "");
+    f.ok(&[
+        "registry",
+        "approve-alias",
+        f.registry.to_str().unwrap(),
+        "tool",
+        "acme/tool",
+    ]);
+    f.ok(&["-y", "install", "other/tool"]);
+    assert!(f.root.join("user/bin/tool").is_file());
+
+    let rejected = f.run(&["uninstall", "tool"]);
+    assert!(!rejected.status.success());
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(stderr.contains("approved alias"), "{stderr}");
+    assert!(stderr.contains("acme/tool"), "{stderr}");
+    assert!(stderr.contains("other/tool"), "{stderr}");
+    assert!(
+        f.root.join("user/bin/tool").is_file(),
+        "other/tool must remain installed after fail-closed alias resolution"
+    );
+}
+
+#[test]
+fn configured_default_feed_aliases_work_with_default_feed_switches_disabled() {
+    let f = DependencyFixture::new();
+    f.publish("tool", "1.0.0", &[], "");
+    f.ok(&[
+        "registry",
+        "approve-alias",
+        f.registry.to_str().unwrap(),
+        "tool",
+        "acme/tool",
+    ]);
+    let add = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&f.root)
+        .args(["registry", "add", "local"])
+        .arg(f.registry.to_str().unwrap())
+        .arg("--default")
+        .output()
+        .unwrap();
+    assert!(
+        add.status.success(),
+        "registry add failed: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+
+    // Configured-feed alias resolution works with the CLI switch disabling only the built-in feed.
+    f.ok(&["-y", "install", "acme/tool"]);
+    assert!(f.root.join("user/bin/tool").is_file());
+    let disabled_cli = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&f.root)
+        .arg("--no-default-feed")
+        .args(["uninstall", "tool"])
+        .env_remove("VAELGET_DISABLE_DEFAULT_FEED")
+        .output()
+        .unwrap();
+    assert!(
+        disabled_cli.status.success(),
+        "--no-default-feed configured alias uninstall failed: {}",
+        String::from_utf8_lossy(&disabled_cli.stderr)
+    );
+    assert!(!f.root.join("user/bin/tool").exists());
+
+    // Same with the environment switch.
+    f.ok(&["-y", "install", "acme/tool"]);
+    assert!(f.root.join("user/bin/tool").is_file());
+    let disabled_env = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&f.root)
+        .args(["uninstall", "tool"])
+        .env("VAELGET_DISABLE_DEFAULT_FEED", "1")
+        .output()
+        .unwrap();
+    assert!(
+        disabled_env.status.success(),
+        "VAELGET_DISABLE_DEFAULT_FEED configured alias uninstall failed: {}",
+        String::from_utf8_lossy(&disabled_env.stderr)
+    );
+    assert!(!f.root.join("user/bin/tool").exists());
+}
+
+#[test]
+fn uninstall_deduplicates_alias_and_scoped_target_after_resolution() {
+    let f = DependencyFixture::new();
+    f.publish("tool", "1.0.0", &[], "");
+    f.ok(&[
+        "registry",
+        "approve-alias",
+        f.registry.to_str().unwrap(),
+        "tool",
+        "acme/tool",
+    ]);
+    f.ok(&["-y", "install", "tool"]);
+    assert!(f.root.join("user/bin/tool").is_file());
+
+    f.ok(&["-y", "uninstall", "tool", "acme/tool"]);
+    assert!(!f.root.join("user/bin/tool").exists());
+}
+
+#[test]
+fn local_commands_reject_inline_at_version_for_uninstall_verify_and_versions() {
+    let f = DependencyFixture::new();
+    f.publish("tool", "1.0.0", &[], "");
+    f.ok(&["-y", "install", "acme/tool"]);
+    assert!(f.root.join("user/bin/tool").is_file());
+
+    let uninstall = f.run(&["uninstall", "acme/tool@1.0.0"]);
+    assert!(!uninstall.status.success());
+    let stderr = String::from_utf8_lossy(&uninstall.stderr);
+    assert!(stderr.contains("--version"), "{stderr}");
+    assert!(f.root.join("user/bin/tool").is_file());
+
+    let verify = f.run(&["verify", "acme/tool@1.0.0"]);
+    assert!(!verify.status.success());
+    let stderr = String::from_utf8_lossy(&verify.stderr);
+    assert!(stderr.contains("@version"), "{stderr}");
+
+    let versions = f.run(&["versions", "acme/tool@1.0.0"]);
+    assert!(!versions.status.success());
+    let stderr = String::from_utf8_lossy(&versions.stderr);
+    assert!(stderr.contains("@version"), "{stderr}");
+    assert!(f.root.join("user/bin/tool").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn registry_index_rejects_symlinked_aliases_file_fail_closed() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempdir().unwrap();
+    let curated = tmp.path().join("curated");
+    let pkg_dir = curated.join("pkg");
+    fs::create_dir_all(pkg_dir.join("bin")).unwrap();
+    fs::write(pkg_dir.join("bin/pkg"), b"#!/bin/sh\necho pkg\n").unwrap();
+    fs::write(
+        pkg_dir.join("vpkg.toml"),
+        r#"schema_version = 1
+[package]
+id = "jqlang/jq"
+name = "jq"
+version = "1.0.0"
+kind = "package"
+[install]
+bins = ["bin/pkg"]
+"#,
+    )
+    .unwrap();
+    let aliases_real = tmp.path().join("aliases.toml");
+    fs::write(&aliases_real, "[aliases]\njq = \"jqlang/jq\"\n").unwrap();
+    let aliases_link = tmp.path().join("aliases-link.toml");
+    symlink(&aliases_real, &aliases_link).unwrap();
+
+    let out = Command::new(vget_bin())
+        .args(["registry", "index"])
+        .arg(&curated)
+        .arg("--out")
+        .arg(tmp.path().join("feed"))
+        .arg("--aliases")
+        .arg(&aliases_link)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("non-symlink") || stderr.contains("aliases file"),
+        "{stderr}"
+    );
 }

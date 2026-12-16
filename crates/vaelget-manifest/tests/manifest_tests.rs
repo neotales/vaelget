@@ -15,7 +15,7 @@ fn demand_diff_detects_additions_and_risk_escalation() {
         declared: true,
     };
     let previous = DemandsReport {
-        package_id: vaelget_core::PackageId::new("test").unwrap(),
+        package_id: vaelget_core::PackageId::new("neotales/test").unwrap(),
         version: "1.0.0".into(),
         scope: InstallScope::User,
         target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
@@ -38,7 +38,7 @@ fn demand_diff_detects_additions_and_risk_escalation() {
 
 #[test]
 fn manifest_demand_addition_requires_reapproval() {
-    let base = "[package]\nid = 'test'\nversion = '1.0.0'\n";
+    let base = "[package]\nid = 'neotales/test'\nversion = '1.0.0'\n";
     let old = VaelManifest::parse(base, ManifestFormat::Toml).unwrap();
     let new = VaelManifest::parse(
         &format!("{base}\n[demands]\nservices = true\n"),
@@ -75,7 +75,7 @@ fn parses_and_resolves_metapackage_by_target_specificity() {
 schema_version = 1
 
 [package]
-id = "ripgrep"
+id = "neotales/ripgrep"
 name = "ripgrep"
 version = "14.1.0"
 kind = "meta"
@@ -84,20 +84,20 @@ kind = "meta"
 os = "linux"
 arch = "x86_64"
 abi = "musl"
-package = "ripgrep-linux-x86_64-musl"
+package = "neotales/ripgrep-linux-x86_64-musl"
 version = "^14.1.0"
 
 [[targets]]
 os = "linux"
 arch = "x86_64"
-package = "ripgrep-linux-x86_64"
+package = "neotales/ripgrep-linux-x86_64"
 
 [[targets]]
 os = "windows"
 arch = "x86_64"
 [targets.ospm]
 provider = "winget"
-package = "BurntSushi.ripgrep.MSVC"
+package = "neotales/BurntSushi.ripgrep.MSVC"
 "#;
 
     let manifest = VaelManifest::parse(toml, ManifestFormat::Toml).unwrap();
@@ -112,7 +112,7 @@ package = "BurntSushi.ripgrep.MSVC"
             .as_ref()
             .unwrap()
             .as_str(),
-        "ripgrep-linux-x86_64-musl"
+        "neotales/ripgrep-linux-x86_64-musl"
     );
 
     let gnu = TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, Some("gnu".into())).unwrap();
@@ -124,7 +124,7 @@ package = "BurntSushi.ripgrep.MSVC"
             .as_ref()
             .unwrap()
             .as_str(),
-        "ripgrep-linux-x86_64"
+        "neotales/ripgrep-linux-x86_64"
     );
 
     let win = TargetTriple::new(TargetOs::Windows, TargetArch::X86_64, None).unwrap();
@@ -148,7 +148,7 @@ fn resolve_errors_distinguish_missing_target_from_ambiguous_tie() {
         r#"
 schema_version = 1
 [package]
-id = "demo"
+id = "neotales/demo"
 version = "1.0.0"
 kind = "external"
 [[sources]]
@@ -198,13 +198,13 @@ format = "tar.gz"
     let meta = r#"
 schema_version = 1
 [package]
-id = "meta-demo"
+id = "neotales/meta-demo"
 version = "1.0.0"
 kind = "meta"
 [[targets]]
 os = "macos"
 arch = "aarch64"
-package = "demo-mac-arm"
+package = "neotales/demo-mac-arm"
 "#;
     let manifest = VaelManifest::parse(meta, ManifestFormat::Toml).unwrap();
     let err = manifest.resolve_meta_target(&mac_x86).unwrap_err();
@@ -221,7 +221,7 @@ fn external_manifest_requires_sha256_and_compiles_actions() {
     let missing_sha = r#"
 schema_version = 1
 [package]
-id = "demo"
+id = "neotales/demo"
 name = "Demo"
 version = "1.0.0"
 kind = "external"
@@ -236,7 +236,7 @@ url = "https://example.org/demo.tar.gz"
         r#"
 schema_version = 1
 [package]
-id = "demo"
+id = "neotales/demo"
 name = "Demo"
 version = "1.0.0"
 kind = "external"
@@ -315,7 +315,7 @@ fn supports_minimal_binary_shorthand_platform_filters_and_demands_report() {
     // Ultra-minimal manifest (no schema_version, no package.name, shorthand install.bin + bins)
     let minimal_toml = r#"
 [package]
-id = "quick-tool"
+id = "neotales/quick-tool"
 version = "0.4.2"
 
 [demands]
@@ -353,7 +353,7 @@ trigger = { kind = "weekly", weekday = 0, hour = 2, minute = 15 }
 
     let manifest = VaelManifest::parse(minimal_toml, ManifestFormat::Toml).unwrap();
     assert_eq!(manifest.schema_version, 1);
-    assert_eq!(manifest.package.name, "quick-tool");
+    assert_eq!(manifest.package.name, "neotales/quick-tool");
 
     let mut vars = BTreeMap::new();
     vars.insert("version".into(), "0.4.2".into());
@@ -429,7 +429,7 @@ trigger = { kind = "weekly", weekday = 0, hour = 2, minute = 15 }
 fn validates_script_modules_scheduled_tasks_and_kill_processes() {
     let valid_toml = r#"
 [package]
-id = "app-with-caps"
+id = "neotales/app-with-caps"
 version = "1.0.0"
 
 [demands]
@@ -490,7 +490,7 @@ trigger = { kind = "interval", seconds = 3600 }
     // Unknown vael:* module is rejected.
     let bad_mod = r#"
 [package]
-id = "bad"
+id = "neotales/bad"
 version = "1.0.0"
 [demands]
 script = true
@@ -503,7 +503,7 @@ script = "install.js"
     // Critical OS system process names are rejected.
     let bad_kill = r#"
 [package]
-id = "bad"
+id = "neotales/bad"
 version = "1.0.0"
 [demands]
 kill_processes = ["systemd"]
@@ -520,7 +520,7 @@ fn roundtrips_rich_manifests_across_toml_yaml_and_json() {
 schema_version = 1
 
 [package]
-id = "rich-app"
+id = "neotales/rich-app"
 name = "Rich App"
 version = "1.2.3"
 kind = "package"
@@ -548,7 +548,7 @@ allow_acl = true
 allow_extract = true
 
 [[dependencies]]
-id = "dep-core"
+id = "neotales/dep-core"
 version_req = "^1.0"
 os = ["linux"]
 optional = true
@@ -618,7 +618,7 @@ value = { type = "dword", data = 1 }
         r#"
 schema_version = 1
 [package]
-id = "ext-gh"
+id = "neotales/ext-gh"
 version = "0.5.0"
 kind = "external"
 [[sources]]
@@ -651,7 +651,7 @@ fn enforces_reserved_bin_names_desktop_menu_mime_demands_and_acl_scope() {
     // 1. Reserved system binary shadowing is rejected on install_bin.
     let bad_bin = r#"
 [package]
-id = "evil-shadow"
+id = "neotales/evil-shadow"
 version = "0.1.0"
 [install]
 bins = [{ src = "bin/payload", name = "sudo" }]
@@ -664,14 +664,14 @@ bins = [{ src = "bin/payload", name = "sudo" }]
         "[[install.menu_entries]]\nname = \"App\"\nexec = \"app\"",
         "[[install.file_extensions]]\nextension = \".xdemo\"\nmime_type = \"application/x-demo\"\napp_name = \"App\"\nexec = \"app\"",
     ] {
-        let m = format!("[package]\nid = \"gate\"\nversion = \"1.0.0\"\n{snippet}\n");
+        let m = format!("[package]\nid = \"neotales/gate\"\nversion = \"1.0.0\"\n{snippet}\n");
         assert!(VaelManifest::parse(&m, ManifestFormat::Toml).is_err());
     }
 
     // 3. Windows ACL granting Administrators/System in User scope is rejected.
     let bad_acl = r#"
 [package]
-id = "acl-scope"
+id = "neotales/acl-scope"
 version = "1.0.0"
 
 [[demands.folders]]
@@ -691,7 +691,7 @@ grants = [{ principal = "administrators", access = "modify" }]
     // 4. DemandsReport flags unowned external `exec` references with Medium risk.
     let unowned = r#"
 [package]
-id = "unowned-exec"
+id = "neotales/unowned-exec"
 version = "1.0.0"
 [demands]
 services = true
@@ -927,7 +927,7 @@ fn project_scope_rejects_host_mutations_and_allows_local_actions() {
 
 #[test]
 fn reboot_requirement_round_trip_and_validation() {
-    let raw = "[package]\nid = \"reboot-test\"\nversion = \"1.0.0\"\n[install]\nreboot_required = true\nreboot_reason = \"Driver update\"\n";
+    let raw = "[package]\nid = \"neotales/reboot-test\"\nversion = \"1.0.0\"\n[install]\nreboot_required = true\nreboot_reason = \"Driver update\"\n";
     let manifest = VaelManifest::parse(raw, ManifestFormat::Toml).unwrap();
     let round =
         VaelManifest::parse(&manifest.to_toml_string().unwrap(), ManifestFormat::Toml).unwrap();
@@ -958,21 +958,21 @@ fn machine_profile_roundtrip_and_order() {
     use vaelget_manifest::{MachineProfile, ManifestFormat};
     let raw = r#"
 [machine]
-id = "workstation"
+id = "neotales/workstation"
 [defaults]
 scope = "machine"
 [[packages]]
-id = "editor"
-depends_on = ["git"]
+id = "neotales/editor"
+depends_on = ["neotales/git"]
 scope = "project"
 [[packages]]
-id = "git"
+id = "neotales/git"
 scope = "user"
 [[packages]]
-id = "other"
+id = "neotales/other"
 "#;
     let p = MachineProfile::parse(raw, ManifestFormat::Toml).unwrap();
-    assert_eq!(p.machine.name, "workstation");
+    assert_eq!(p.machine.name, "neotales/workstation");
     assert_eq!(p.defaults.scope, InstallScope::Global);
     assert_eq!(
         p.ordered_packages_for_target(&TargetTriple::current())
@@ -980,7 +980,7 @@ id = "other"
             .iter()
             .map(|p| p.id.as_str())
             .collect::<Vec<_>>(),
-        ["git", "other", "editor"]
+        ["neotales/git", "neotales/other", "neotales/editor"]
     );
     for (raw, format) in [
         (p.to_toml_string().unwrap(), ManifestFormat::Toml),
@@ -996,30 +996,33 @@ fn machine_profile_rejects_invalid_graph_and_paths() {
     use vaelget_manifest::{MachineProfile, ManifestFormat};
     let parse = |packages: &str| {
         MachineProfile::parse(
-            &format!(r#"{{"machine":{{"id":"test"}},"packages":{packages}}}"#),
+            &format!(r#"{{"machine":{{"id":"neotales/test"}},"packages":{packages}}}"#),
             ManifestFormat::Json,
         )
         .unwrap_err()
         .to_string()
     };
-    assert!(parse(r#"[{"id":"a"},{"id":"a"}]"#).contains("duplicate"));
-    assert!(parse(r#"[{"id":"a","depends_on":["b"]}]"#).contains("unknown"));
+    assert!(parse(r#"[{"id":"neotales/a"},{"id":"neotales/a"}]"#).contains("duplicate"));
+    assert!(parse(r#"[{"id":"neotales/a","depends_on":["neotales/b"]}]"#).contains("unknown"));
     assert!(
-        parse(r#"[{"id":"a","depends_on":["b"]},{"id":"b","depends_on":["a"]}]"#).contains("cycle")
+        parse(r#"[{"id":"neotales/a","depends_on":["neotales/b"]},{"id":"neotales/b","depends_on":["neotales/a"]}]"#).contains("cycle")
     );
-    assert!(parse(r#"[{"id":"a","source":{"type":"vpkg","path":"../escape"}}]"#).contains("path"));
-    assert!(parse(r#"[{"id":"a","version":"invalid"}]"#).contains("version"));
+    assert!(
+        parse(r#"[{"id":"neotales/a","source":{"type":"vpkg","path":"../escape"}}]"#)
+            .contains("path")
+    );
+    assert!(parse(r#"[{"id":"neotales/a","version":"invalid"}]"#).contains("version"));
 }
 
 #[test]
 fn machine_profile_rejects_ambiguous_sources() {
     use vaelget_manifest::{MachineProfile, ManifestFormat};
     for raw in [
-        r#"{"machine":{"id":"test"},"registries":[{"name":"r","location":"x"},{"name":"r","location":"y"}]}"#,
-        r#"{"machine":{"id":"test"},"registries":[{"name":"r","location":" "}]}"#,
-        r#"{"machine":{"id":"test"},"packages":[{"id":"a","source":{"type":"vpkg","registry":"missing"}}]}"#,
-        r#"{"machine":{"id":"test"},"registries":[{"name":"r","location":"x"}],"packages":[{"id":"a","source":{"type":"vpkg","path":"a","registry":"r"}}]}"#,
-        r#"{"machine":{"id":"test"},"packages":[{"id":"a","source":{"type":"ospm","provider":"apt","package":" "}}]}"#,
+        r#"{"machine":{"id":"neotales/test"},"registries":[{"name":"r","location":"x"},{"name":"r","location":"y"}]}"#,
+        r#"{"machine":{"id":"neotales/test"},"registries":[{"name":"r","location":" "}]}"#,
+        r#"{"machine":{"id":"neotales/test"},"packages":[{"id":"neotales/a","source":{"type":"vpkg","registry":"missing"}}]}"#,
+        r#"{"machine":{"id":"neotales/test"},"registries":[{"name":"r","location":"x"}],"packages":[{"id":"neotales/a","source":{"type":"vpkg","path":"a","registry":"r"}}]}"#,
+        r#"{"machine":{"id":"neotales/test"},"packages":[{"id":"neotales/a","source":{"type":"ospm","provider":"apt","package":" "}}]}"#,
     ] {
         assert!(
             MachineProfile::parse(raw, ManifestFormat::Json).is_err(),
@@ -1034,13 +1037,16 @@ fn machine_profile_orders_deep_graph_without_recursion() {
     let mut packages = Vec::new();
     for i in 0..5000 {
         packages.push(if i == 0 {
-            r#"{"id":"p0"}"#.to_string()
+            r#"{"id":"neotales/p0"}"#.to_string()
         } else {
-            format!(r#"{{"id":"p{i}","depends_on":["p{}"]}}"#, i - 1)
+            format!(
+                r#"{{"id":"neotales/p{i}","depends_on":["neotales/p{}"]}}"#,
+                i - 1
+            )
         });
     }
     let raw = format!(
-        r#"{{"machine":{{"id":"test"}},"packages":[{}]}}"#,
+        r#"{{"machine":{{"id":"neotales/test"}},"packages":[{}]}}"#,
         packages.join(",")
     );
     let profile = MachineProfile::parse(&raw, ManifestFormat::Json).unwrap();
@@ -1052,20 +1058,20 @@ fn machine_profile_validates_schema_and_filters_targets() {
     use vaelget_core::{TargetArch, TargetOs, TargetTriple};
     use vaelget_manifest::{MachineProfile, ManifestFormat, RebootPolicy};
     let invalid = [
-        r#"{"schema_version":2,"machine":{"id":"test"}}"#,
-        r#"{"machine":{"id":"test","extra":true}}"#,
-        r#"{"machine":{"id":"test"},"packages":[{"id":"a","source":{"type":"vpkg","path":"a\nb"}}]}"#,
+        r#"{"schema_version":2,"machine":{"id":"neotales/test"}}"#,
+        r#"{"machine":{"id":"neotales/test","extra":true}}"#,
+        r#"{"machine":{"id":"neotales/test"},"packages":[{"id":"neotales/a","source":{"type":"vpkg","path":"a\nb"}}]}"#,
     ];
     for raw in invalid {
         assert!(MachineProfile::parse(raw, ManifestFormat::Json).is_err());
     }
-    let raw = r#"{"machine":{"id":"test"},"packages":[{"id":"first","os":["windows"]},{"id":"second","depends_on":["first"],"arch":["x86_64"]},{"id":"third","arch":["arm"]}]}"#;
+    let raw = r#"{"machine":{"id":"neotales/test"},"packages":[{"id":"neotales/first","os":["windows"]},{"id":"neotales/second","depends_on":["neotales/first"],"arch":["x86_64"]},{"id":"neotales/third","arch":["arm"]}]}"#;
     let profile = MachineProfile::parse(raw, ManifestFormat::Json).unwrap();
     let target = TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap();
     let ordered = profile.ordered_packages_for_target(&target).unwrap();
     assert_eq!(
         ordered.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
-        ["second"]
+        ["neotales/second"]
     );
     for policy in ["defer", "prompt", "auto", "never"] {
         assert_eq!(policy.parse::<RebootPolicy>().unwrap().to_string(), policy);
@@ -1092,7 +1098,7 @@ fn machine_profile_concise_packages_and_scope_resolution() {
     assert_eq!(ospm_provider_scopes("unknown-thing").1.len(), 2);
 
     // Concise list: bare, provider, @latest bare, vpkg:, and local path.
-    let raw = r#"{"packages":["ripgrep","cargo:rg@0.1.0","fd@latest","vpkg:bat@0.24.0","./tools/my-tool.vpkg"]}"#;
+    let raw = r#"{"packages":["neotales/ripgrep","cargo:rg@0.1.0","neotales/fd@latest","vpkg:neotales/bat@0.24.0","./tools/my-tool.vpkg"]}"#;
     let p = MachineProfile::parse_section(
         raw,
         ManifestFormat::Json,
@@ -1101,11 +1107,11 @@ fn machine_profile_concise_packages_and_scope_resolution() {
             .with_fallback_id("My Machine!"),
     )
     .unwrap();
-    assert_eq!(p.machine.id.as_str(), "my-machine");
+    assert_eq!(p.machine.id.as_str(), "machine/my-machine");
     assert_eq!(p.defaults.scope, InstallScope::Project);
     let by_id = |id: &str| p.packages.iter().find(|x| x.id.as_str() == id).unwrap();
     assert!(matches!(
-        by_id("ripgrep").source,
+        by_id("neotales/ripgrep").source,
         DesiredPackageSource::Vpkg {
             package: None,
             path: None,
@@ -1113,56 +1119,56 @@ fn machine_profile_concise_packages_and_scope_resolution() {
         }
     ));
     assert!(
-        matches!(&by_id("rg").source, DesiredPackageSource::Ospm { provider, package } if provider.as_str()=="cargo" && package=="rg")
+        matches!(&by_id("cargo/rg").source, DesiredPackageSource::Ospm { provider, package } if provider.as_str()=="cargo" && package=="rg")
     );
-    assert_eq!(by_id("rg").version.as_deref(), Some("0.1.0"));
-    assert_eq!(by_id("fd").ensure, EnsureState::Latest);
-    assert_eq!(by_id("fd").version, None);
+    assert_eq!(by_id("cargo/rg").version.as_deref(), Some("0.1.0"));
+    assert_eq!(by_id("neotales/fd").ensure, EnsureState::Latest);
+    assert_eq!(by_id("neotales/fd").version, None);
     assert!(
-        matches!(&by_id("bat").source, DesiredPackageSource::Vpkg { package: Some(pkg), .. } if pkg.as_str()=="bat")
+        matches!(&by_id("neotales/bat").source, DesiredPackageSource::Vpkg { package: Some(pkg), .. } if pkg.as_str()=="neotales/bat")
     );
     assert!(
-        matches!(&by_id("my-tool").source, DesiredPackageSource::Vpkg { path: Some(path), .. } if path=="tools/my-tool.vpkg")
+        matches!(&by_id("local/my-tool").source, DesiredPackageSource::Vpkg { path: Some(path), .. } if path=="tools/my-tool.vpkg")
     );
 
     // Map form with special strings and provider shorthand value.
-    let raw = r#"{"packages":{"alpha":"","beta":"latest","gamma":"absent","delta":"*","epsilon":"1.2.3","zeta":"apt:curl@8.0"}}"#;
+    let raw = r#"{"packages":{"neotales/alpha":"","neotales/beta":"latest","neotales/gamma":"absent","neotales/delta":"*","neotales/epsilon":"1.2.3","neotales/zeta":"apt:curl@8.0"}}"#;
     let p = MachineProfile::parse(raw, ManifestFormat::Json).unwrap();
     let by_id = |id: &str| p.packages.iter().find(|x| x.id.as_str() == id).unwrap();
-    assert_eq!(by_id("beta").ensure, EnsureState::Latest);
-    assert_eq!(by_id("gamma").ensure, EnsureState::Absent);
-    assert_eq!(by_id("epsilon").version.as_deref(), Some("1.2.3"));
+    assert_eq!(by_id("neotales/beta").ensure, EnsureState::Latest);
+    assert_eq!(by_id("neotales/gamma").ensure, EnsureState::Absent);
+    assert_eq!(by_id("neotales/epsilon").version.as_deref(), Some("1.2.3"));
     assert!(
-        matches!(&by_id("zeta").source, DesiredPackageSource::Ospm { provider, .. } if provider.as_str()=="apt")
+        matches!(&by_id("neotales/zeta").source, DesiredPackageSource::Ospm { provider, .. } if provider.as_str()=="apt")
     );
     // apt with no explicit scope resolves to Global regardless of default.
     assert_eq!(
-        by_id("zeta")
+        by_id("neotales/zeta")
             .effective_scope(InstallScope::Project)
             .unwrap(),
         InstallScope::Global
     );
     assert_eq!(
-        by_id("alpha")
+        by_id("neotales/alpha")
             .effective_scope(InstallScope::Project)
             .unwrap(),
         InstallScope::Project
     );
 
     // Flat detailed form, registries map, camelCase defaults.
-    let raw = r#"{"schemaVersion":1,"defaults":{"scope":"project","rebootPolicy":"auto","allowMajorUpgrades":true},"registries":{"corp":"https://example.invalid/reg"},"packages":[{"provider":"cargo","package":"ripgrep","id":"rg","os":"linux","arch":["x86_64"]}]}"#;
+    let raw = r#"{"schemaVersion":1,"defaults":{"scope":"project","rebootPolicy":"auto","allowMajorUpgrades":true},"registries":{"corp":"https://example.invalid/reg"},"packages":[{"provider":"cargo","package":"ripgrep","id":"neotales/rg","os":"linux","arch":["x86_64"]}]}"#;
     let p = MachineProfile::parse(raw, ManifestFormat::Json).unwrap();
     assert_eq!(p.defaults.scope, InstallScope::Project);
     assert_eq!(p.registries[0].name, "corp");
-    assert_eq!(p.packages[0].id.as_str(), "rg");
+    assert_eq!(p.packages[0].id.as_str(), "neotales/rg");
     assert!(p.packages[0].os.is_some() && p.packages[0].arch.is_some());
 
     // Both source and flat fields fail closed; unknown detailed field fails closed.
     for bad in [
-        r#"{"machine":{"id":"t"},"packages":[{"id":"a","source":{"type":"vpkg"},"provider":"cargo"}]}"#,
-        r#"{"machine":{"id":"t"},"packages":[{"id":"a","bogus":1}]}"#,
-        r#"{"machine":{"id":"t"},"packages":["../escape"]}"#,
-        r#"{"machine":{"id":"t"},"packages":["/abs/tool.vpkg"]}"#,
+        r#"{"machine":{"id":"neotales/t"},"packages":[{"id":"neotales/a","source":{"type":"vpkg"},"provider":"cargo"}]}"#,
+        r#"{"machine":{"id":"neotales/t"},"packages":[{"id":"neotales/a","bogus":1}]}"#,
+        r#"{"machine":{"id":"neotales/t"},"packages":["../escape"]}"#,
+        r#"{"machine":{"id":"neotales/t"},"packages":["/abs/tool.vpkg"]}"#,
     ] {
         assert!(
             MachineProfile::parse(bad, ManifestFormat::Json).is_err(),
@@ -1176,33 +1182,35 @@ fn machine_profile_section_extraction_and_provider_scope_validation() {
     use vaelget_manifest::{MachineParseOptions, MachineProfile, ManifestFormat};
 
     // Loose outer envelope: explicit vaelget section, foreign siblings ignored.
-    let raw = r#"{"name":"host","vaelget":{"machine":{"id":"ws"},"packages":["ripgrep"]},"tasks":[{"run":"x"}]}"#;
+    let raw = r#"{"name":"host","vaelget":{"machine":{"id":"neotales/ws"},"packages":["neotales/ripgrep"]},"tasks":[{"run":"x"}]}"#;
     let p = MachineProfile::parse(raw, ManifestFormat::Json).unwrap();
-    assert_eq!(p.machine.id.as_str(), "ws");
+    assert_eq!(p.machine.id.as_str(), "neotales/ws");
     assert_eq!(p.packages.len(), 1);
 
     // Foreign siblings with packages: only packages extracted.
-    let raw = r#"{"tasks":[],"packages":["ripgrep"],"env":{}}"#;
+    let raw = r#"{"tasks":[],"packages":["neotales/ripgrep"],"env":{}}"#;
     let p = MachineProfile::parse(raw, ManifestFormat::Json).unwrap();
-    assert_eq!(p.machine.id.as_str(), "profile");
-    assert_eq!(p.packages[0].id.as_str(), "ripgrep");
+    assert_eq!(p.machine.id.as_str(), "machine/profile");
+    assert_eq!(p.packages[0].id.as_str(), "neotales/ripgrep");
 
     // Explicit section path into nested deploy.packages (list).
-    let raw = r#"{"deploy":{"packages":[{"id":"a"}]}}"#;
+    let raw = r#"{"deploy":{"packages":[{"id":"neotales/a"}]}}"#;
     let opts = MachineParseOptions::default().with_section("deploy.packages");
     let p = MachineProfile::parse_section(raw, ManifestFormat::Json, &opts).unwrap();
-    assert_eq!(p.packages[0].id.as_str(), "a");
+    assert_eq!(p.packages[0].id.as_str(), "neotales/a");
     // Missing section fails closed.
     let opts = MachineParseOptions::default().with_section("deploy.missing");
     assert!(MachineProfile::parse_section(raw, ManifestFormat::Json, &opts).is_err());
 
     // Package manifest collision and empty object fail closed.
-    assert!(MachineProfile::parse(r#"{"package":{"id":"x"}}"#, ManifestFormat::Json).is_err());
+    assert!(
+        MachineProfile::parse(r#"{"package":{"id":"neotales/x"}}"#, ManifestFormat::Json).is_err()
+    );
     assert!(MachineProfile::parse(r#"{}"#, ManifestFormat::Json).is_err());
     // Standalone typo at root fails closed.
     assert!(
         MachineProfile::parse(
-            r#"{"machine":{"id":"t"},"pakages":[]}"#,
+            r#"{"machine":{"id":"neotales/t"},"pakages":[]}"#,
             ManifestFormat::Json
         )
         .is_err()
@@ -1217,7 +1225,7 @@ fn machine_profile_section_extraction_and_provider_scope_validation() {
         ("unknown-pm", "project"),
     ] {
         let raw = format!(
-            r#"{{"machine":{{"id":"t"}},"packages":[{{"id":"a","provider":"{provider}","package":"x","scope":"{scope}"}}]}}"#
+            r#"{{"machine":{{"id":"neotales/t"}},"packages":[{{"id":"neotales/a","provider":"{provider}","package":"x","scope":"{scope}"}}]}}"#
         );
         let err = MachineProfile::parse(&raw, ManifestFormat::Json)
             .unwrap_err()
@@ -1232,7 +1240,7 @@ fn machine_profile_section_extraction_and_provider_scope_validation() {
         ("cargo", "project"),
     ] {
         let raw = format!(
-            r#"{{"machine":{{"id":"t"}},"packages":[{{"id":"a","provider":"{provider}","package":"x","scope":"{scope}"}}]}}"#
+            r#"{{"machine":{{"id":"neotales/t"}},"packages":[{{"id":"neotales/a","provider":"{provider}","package":"x","scope":"{scope}"}}]}}"#
         );
         assert!(
             MachineProfile::parse(&raw, ManifestFormat::Json).is_ok(),
@@ -1241,23 +1249,23 @@ fn machine_profile_section_extraction_and_provider_scope_validation() {
     }
 
     // from_json_value applies bounds and section options.
-    let value: serde_json::Value = serde_json::json!({"packages": {"a": "latest"}});
+    let value: serde_json::Value = serde_json::json!({"packages": {"neotales/a": "latest"}});
     let p = MachineProfile::from_json_value(&value, &MachineParseOptions::default()).unwrap();
-    assert_eq!(p.packages[0].id.as_str(), "a");
+    assert_eq!(p.packages[0].id.as_str(), "neotales/a");
 
     // TOML concise [[packages]] strings + [packages] map.
-    let toml = "packages=[\"ripgrep\", \"cargo:rg\"]\n[machine]\nid=\"ws\"\n";
+    let toml = "packages=[\"neotales/ripgrep\", \"cargo:rg\"]\n[machine]\nid=\"neotales/ws\"\n";
     let p = MachineProfile::parse(toml, ManifestFormat::Toml).unwrap();
     assert_eq!(p.packages.len(), 2);
 
     // TOML map form under [packages].
-    let toml = "[machine]\nid=\"ws\"\n[packages]\nripgrep=\"latest\"\nfd=\"^1.0\"\n";
+    let toml = "[machine]\nid=\"neotales/ws\"\n[packages]\n\"neotales/ripgrep\"=\"latest\"\n\"neotales/fd\"=\"^1.0\"\n";
     let p = MachineProfile::parse(toml, ManifestFormat::Toml).unwrap();
     assert_eq!(p.packages.len(), 2);
-    assert_eq!(p.packages[0].id.as_str(), "fd"); // serde_json maps are key-sorted
+    assert_eq!(p.packages[0].id.as_str(), "neotales/fd"); // serde_json maps are key-sorted
 
     // YAML concise list + registries map + camelCase defaults.
-    let yaml = "machine:\n  id: ws\ndefaults:\n  rebootPolicy: auto\nregistries:\n  corp: https://example.invalid/r\npackages:\n  - ripgrep\n  - cargo:rg@0.1.0\n";
+    let yaml = "machine:\n  id: neotales/ws\ndefaults:\n  rebootPolicy: auto\nregistries:\n  corp: https://example.invalid/r\npackages:\n  - neotales/ripgrep\n  - cargo:rg@0.1.0\n";
     let p = MachineProfile::parse(yaml, ManifestFormat::Yaml).unwrap();
     assert_eq!(p.packages.len(), 2);
     assert_eq!(p.registries[0].name, "corp");
@@ -1271,32 +1279,32 @@ fn machine_profile_unit4_regressions() {
     // M1: standalone envelope keys must not be silently discarded.
     assert!(
         MachineProfile::parse(
-            r#"{"schema_version":2,"machine":{"id":"prod"},"defaults":{"scope":"global"},"pakages":[],"packages":["curl"]}"#,
+            r#"{"schema_version":2,"machine":{"id":"neotales/prod"},"defaults":{"scope":"global"},"pakages":[],"packages":["neotales/curl"]}"#,
             ManifestFormat::Json
         )
         .is_err()
     );
     // Foreign host keys alone still extract only packages.
     let host = MachineProfile::parse(
-        r#"{"env":{"A":"1"},"tasks":[],"packages":["curl"]}"#,
+        r#"{"env":{"A":"1"},"tasks":[],"packages":["neotales/curl"]}"#,
         ManifestFormat::Json,
     )
     .unwrap();
-    assert_eq!(host.packages[0].id.as_str(), "curl");
+    assert_eq!(host.packages[0].id.as_str(), "neotales/curl");
 
     // M3: conflicting aliases fail closed.
     for raw in [
-        r#"{"schema_version":1,"schemaVersion":2,"machine":{"id":"t"},"packages":["a"]}"#,
-        r#"{"machine":{"id":"t"},"packages":["a"],"tools":["b"]}"#,
-        r#"{"packages":["a"],"tools":["b"]}"#,
-        r#"{"machine":{"id":"t"},"defaults":{"reboot_policy":"defer","rebootPolicy":"auto"},"packages":[]}"#,
-        r#"{"machine":{"id":"t"},"defaults":{"allow_major_upgrades":true,"allowMajorUpgrades":false},"packages":[]}"#,
-        r#"{"machine":{"id":"t"},"packages":[{"id":"a","scope":"user","target":"global"}]}"#,
-        r#"{"packages":{"a":{"scope":"user","target":"global"}}}"#,
-        r#"{"machine":{"id":"t"},"packages":[{"id":"a","depends_on":[],"dependsOn":[]}]}"#,
-        r#"{"machine":{"id":"t"},"packages":[{"id":"a","reboot_reason":"x","rebootReason":"y"}]}"#,
-        r#"{"machine":{"id":"t"},"packages":[{"id":"a","accept_demands":[],"acceptDemands":[]}]}"#,
-        r#"{"machine":{"id":"t"},"packages":[{"id":"a","side_by_side":true,"sideBySide":false}]}"#,
+        r#"{"schema_version":1,"schemaVersion":2,"machine":{"id":"neotales/t"},"packages":["neotales/a"]}"#,
+        r#"{"machine":{"id":"neotales/t"},"packages":["neotales/a"],"tools":["neotales/b"]}"#,
+        r#"{"packages":["neotales/a"],"tools":["neotales/b"]}"#,
+        r#"{"machine":{"id":"neotales/t"},"defaults":{"reboot_policy":"defer","rebootPolicy":"auto"},"packages":[]}"#,
+        r#"{"machine":{"id":"neotales/t"},"defaults":{"allow_major_upgrades":true,"allowMajorUpgrades":false},"packages":[]}"#,
+        r#"{"machine":{"id":"neotales/t"},"packages":[{"id":"neotales/a","scope":"user","target":"global"}]}"#,
+        r#"{"packages":{"neotales/a":{"scope":"user","target":"global"}}}"#,
+        r#"{"machine":{"id":"neotales/t"},"packages":[{"id":"neotales/a","depends_on":[],"dependsOn":[]}]}"#,
+        r#"{"machine":{"id":"neotales/t"},"packages":[{"id":"neotales/a","reboot_reason":"x","rebootReason":"y"}]}"#,
+        r#"{"machine":{"id":"neotales/t"},"packages":[{"id":"neotales/a","accept_demands":[],"acceptDemands":[]}]}"#,
+        r#"{"machine":{"id":"neotales/t"},"packages":[{"id":"neotales/a","side_by_side":true,"sideBySide":false}]}"#,
     ] {
         assert!(
             MachineProfile::parse(raw, ManifestFormat::Json).is_err(),
@@ -1306,21 +1314,21 @@ fn machine_profile_unit4_regressions() {
 
     // M2: provider-qualified map keys preserve provider (string + object).
     let p = MachineProfile::parse(
-        r#"{"packages":{"apt:curl":"latest","brew:jq":{"version":"1.7","os":"macos"},"vpkg:my-app":"1.0.0"}}"#,
+        r#"{"packages":{"apt:curl":"latest","brew:jq":{"version":"1.7","os":"macos"},"vpkg:neotales/my-app":"1.0.0"}}"#,
         ManifestFormat::Json,
     )
     .unwrap();
     let by_id = |id: &str| p.packages.iter().find(|x| x.id.as_str() == id).unwrap();
     assert!(
-        matches!(&by_id("curl").source, DesiredPackageSource::Ospm { provider, package } if provider.as_str()=="apt" && package=="curl")
+        matches!(&by_id("apt/curl").source, DesiredPackageSource::Ospm { provider, package } if provider.as_str()=="apt" && package=="curl")
     );
     assert!(matches!(
-        &by_id("jq").source,
+        &by_id("brew/jq").source,
         DesiredPackageSource::Ospm { provider, package } if provider.as_str()=="brew" && package=="jq"
     ));
-    assert_eq!(by_id("jq").version.as_deref(), Some("1.7"));
+    assert_eq!(by_id("brew/jq").version.as_deref(), Some("1.7"));
     assert!(
-        matches!(&by_id("my-app").source, DesiredPackageSource::Vpkg { package: Some(pkg), .. } if pkg.as_str()=="my-app")
+        matches!(&by_id("neotales/my-app").source, DesiredPackageSource::Vpkg { package: Some(pkg), .. } if pkg.as_str()=="neotales/my-app")
     );
     for raw in [
         r#"{"packages":{"apt:curl":"brew:jq"}}"#,
@@ -1329,7 +1337,7 @@ fn machine_profile_unit4_regressions() {
         r#"{"packages":{"brew:jq":{"provider":"apt","package":"curl"}}}"#,
         r#"{"packages":{"apt:curl":{"path":"../evil"}}}"#,
         r#"{"packages":{"apt:curl":{"registry":"r"}}}"#,
-        r#"{"packages":{"apt:curl":{"source":{"type":"vpkg","package":"curl"}}}}"#,
+        r#"{"packages":{"apt:curl":{"source":{"type":"vpkg","package":"neotales/curl"}}}}"#,
     ] {
         assert!(
             MachineProfile::parse(raw, ManifestFormat::Json).is_err(),
@@ -1339,16 +1347,16 @@ fn machine_profile_unit4_regressions() {
 
     // M4: OSPM flat entries reject path/registry.
     for raw in [
-        r#"{"packages":[{"id":"curl","provider":"apt","path":"../evil","registry":"r"}]}"#,
-        r#"{"packages":[{"id":"curl","provider":"apt","path":"../evil"}]}"#,
-        r#"{"packages":[{"id":"curl","provider":"apt","registry":"r"}]}"#,
+        r#"{"packages":[{"id":"neotales/curl","provider":"apt","path":"../evil","registry":"r"}]}"#,
+        r#"{"packages":[{"id":"neotales/curl","provider":"apt","path":"../evil"}]}"#,
+        r#"{"packages":[{"id":"neotales/curl","provider":"apt","registry":"r"}]}"#,
         r#"{"packages":{"apt:curl":{"provider":"apt","path":"x"}}}"#,
         // M4 nested/flat conflict: nested OSPM source plus any flat source field.
-        r#"{"packages":[{"id":"curl","source":{"type":"ospm","provider":"apt","package":"curl"},"path":"../evil"}]}"#,
-        r#"{"packages":[{"id":"curl","source":{"type":"ospm","provider":"apt","package":"curl"},"registry":"r"}]}"#,
-        r#"{"packages":[{"id":"curl","source":{"type":"ospm","provider":"apt","package":"curl"},"provider":"apt"}]}"#,
-        r#"{"packages":[{"id":"curl","source":{"type":"ospm","provider":"apt","package":"curl"},"package":"curl"}]}"#,
-        r#"{"packages":[{"id":"curl","source":{"type":"vpkg","package":"curl"},"provider":"vpkg"}]}"#,
+        r#"{"packages":[{"id":"neotales/curl","source":{"type":"ospm","provider":"apt","package":"curl"},"path":"../evil"}]}"#,
+        r#"{"packages":[{"id":"neotales/curl","source":{"type":"ospm","provider":"apt","package":"curl"},"registry":"r"}]}"#,
+        r#"{"packages":[{"id":"neotales/curl","source":{"type":"ospm","provider":"apt","package":"curl"},"provider":"apt"}]}"#,
+        r#"{"packages":[{"id":"neotales/curl","source":{"type":"ospm","provider":"apt","package":"curl"},"package":"curl"}]}"#,
+        r#"{"packages":[{"id":"neotales/curl","source":{"type":"vpkg","package":"neotales/curl"},"provider":"vpkg"}]}"#,
     ] {
         assert!(
             MachineProfile::parse(raw, ManifestFormat::Json).is_err(),
@@ -1363,7 +1371,7 @@ fn script_paths_accept_vts_ts_mts_vjs_js_and_mjs() {
         [("vts", "vjs"), ("ts", "js"), ("mts", "mjs"), ("VTS", "VJS")]
     {
         let toml = format!(
-            "[package]\nid = \"script-ext-test\"\nversion = \"1.0.0\"\n[demands]\nscript = true\n[install]\nscript = \"scripts/install.{install_ext}\"\nuninstall_script = \"scripts/remove.{uninstall_ext}\"\n"
+            "[package]\nid = \"neotales/script-ext-test\"\nversion = \"1.0.0\"\n[demands]\nscript = true\n[install]\nscript = \"scripts/install.{install_ext}\"\nuninstall_script = \"scripts/remove.{uninstall_ext}\"\n"
         );
         let parsed = VaelManifest::parse(&toml, ManifestFormat::Toml).unwrap();
         assert_eq!(
@@ -1383,7 +1391,7 @@ fn env_var_spec_supports_value_and_root_path_ops_across_formats_and_rejects_inva
     // 1. Legacy value-only TOML/YAML/JSON deserialization.
     let legacy_toml = r#"
 [package]
-id = "env-legacy"
+id = "neotales/env-legacy"
 version = "1.0.0"
 [demands]
 env = true
@@ -1393,7 +1401,7 @@ value = "{{install_dir}}"
 "#;
     let legacy_yaml = r#"
 package:
-  id: env-legacy
+  id: neotales/env-legacy
   version: "1.0.0"
 demands:
   env: true
@@ -1403,7 +1411,7 @@ install:
       value: "{{install_dir}}"
 "#;
     let legacy_json = r#"{
-  "package": { "id": "env-legacy", "version": "1.0.0" },
+  "package": { "id": "neotales/env-legacy", "version": "1.0.0" },
   "demands": { "env": true },
   "install": {
     "env": [{ "key": "APP_HOME", "value": "{{install_dir}}" }]
@@ -1425,7 +1433,7 @@ install:
     // 2. Path-based roots and operators compile to expected SetEnv IR.
     let rich_toml = r#"
 [package]
-id = "env-rich"
+id = "neotales/env-rich"
 version = "1.0.0"
 [demands]
 env = true
@@ -1533,7 +1541,7 @@ op = "append_path""#,
     ];
     for entry in invalid_cases {
         let toml = format!(
-            "[package]\nid = \"env-invalid\"\nversion = \"1.0.0\"\n[demands]\nenv = true\n[[install.env]]\n{entry}\n"
+            "[package]\nid = \"neotales/env-invalid\"\nversion = \"1.0.0\"\n[demands]\nenv = true\n[[install.env]]\n{entry}\n"
         );
         assert!(
             VaelManifest::parse(&toml, ManifestFormat::Toml).is_err(),
@@ -1544,7 +1552,7 @@ op = "append_path""#,
     // Empty value remains allowed for set/default.
     let empty_set_toml = r#"
 [package]
-id = "env-empty-set"
+id = "neotales/env-empty-set"
 version = "1.0.0"
 [demands]
 env = true
@@ -1567,7 +1575,7 @@ fn copy_dir_dot_install_bin_app_and_allow_relative_symlinks_validate() {
     let copy_dot_toml = r#"
 schema_version = 1
 [package]
-id = "copy-dot"
+id = "neotales/copy-dot"
 version = "1.0.0"
 [[install.copy_dirs]]
 src = "."
@@ -1667,7 +1675,7 @@ src = "app:bin/java"
     let ext_toml = r#"
 schema_version = 1
 [package]
-id = "node-ext"
+id = "neotales/node-ext"
 version = "22.0.0"
 kind = "external"
 [demands]
@@ -1760,7 +1768,7 @@ fn demands_report_strips_app_prefix_on_single_segment_app_bin() {
     let toml_src = r#"
 schema_version = 1
 [package]
-id = "app-bin-demands"
+id = "neotales/app-bin-demands"
 version = "1.0.0"
 
 [demands]
@@ -1789,4 +1797,117 @@ exec = "bin:java"
         "unexpected unowned-binary warning for app:java: {:?}",
         report.items
     );
+}
+
+#[test]
+fn manifest_aliases_and_tags_accept_valid_and_reject_limits_and_syntax() {
+    let valid = r#"
+[package]
+id = "neotales/tagged"
+version = "1.0.0"
+aliases = ["tg", "tagg"]
+tags = ["cli", "dev-tools"]
+"#;
+    let manifest = VaelManifest::parse(valid, ManifestFormat::Toml).unwrap();
+    assert_eq!(
+        manifest
+            .package
+            .aliases
+            .iter()
+            .map(|a| a.as_str())
+            .collect::<Vec<_>>(),
+        vec!["tg", "tagg"]
+    );
+    assert_eq!(
+        manifest
+            .package
+            .tags
+            .iter()
+            .map(|t| t.as_str())
+            .collect::<Vec<_>>(),
+        vec!["cli", "dev-tools"]
+    );
+
+    let aliases_17 = (0..17)
+        .map(|i| format!("\"a{i}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let tags_17 = (0..17)
+        .map(|i| format!("\"t{i}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let invalid_cases = [
+        r#"
+[package]
+id = "neotales/dup-alias"
+version = "1.0.0"
+aliases = ["tg", "tg"]
+"#
+        .to_owned(),
+        r#"
+[package]
+id = "neotales/dup-tag"
+version = "1.0.0"
+tags = ["cli", "cli"]
+"#
+        .to_owned(),
+        format!(
+            r#"
+[package]
+id = "neotales/too-many-aliases"
+version = "1.0.0"
+aliases = [{aliases_17}]
+"#
+        ),
+        format!(
+            r#"
+[package]
+id = "neotales/too-many-tags"
+version = "1.0.0"
+tags = [{tags_17}]
+"#
+        ),
+        r#"
+[package]
+id = "neotales/slash-alias"
+version = "1.0.0"
+aliases = ["bad/alias"]
+"#
+        .to_owned(),
+        r#"
+[package]
+id = "neotales/upper-alias"
+version = "1.0.0"
+aliases = ["Bad"]
+"#
+        .to_owned(),
+        r#"
+[package]
+id = "neotales/upper-tag"
+version = "1.0.0"
+tags = ["CLI"]
+"#
+        .to_owned(),
+        r#"
+[package]
+id = "neotales/double-dash-tag"
+version = "1.0.0"
+tags = ["bad--tag"]
+"#
+        .to_owned(),
+        r#"
+[package]
+id = "neotales/leading-dash-tag"
+version = "1.0.0"
+tags = ["-bad"]
+"#
+        .to_owned(),
+    ];
+    for raw in invalid_cases {
+        assert!(
+            VaelManifest::parse(&raw, ManifestFormat::Toml).is_err(),
+            "expected invalid manifest:\n{raw}"
+        );
+    }
 }

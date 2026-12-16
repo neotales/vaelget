@@ -1,7 +1,6 @@
 //! Two-protocol (`api` + `flat`) v2 registry feed models, Cargo-style sharding,
 //! zstd-compressed NDJSON catalog helpers, RFC-3339 expiry checks, and feed signing.
 
-use std::fs;
 use std::io::{Cursor, Read};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -9,8 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use vaelget_core::{
-    CoreError, FeedSignatureFile, Outcome, PackageId, SigningKeyPair, TargetTriple, sha256_hex,
-    validate_relative_path,
+    CoreError, FeedSignatureFile, Outcome, PackageAlias, PackageId, PackageTag, SigningKeyPair,
+    TargetTriple, sha256_hex, validate_relative_path,
 };
 use vaelget_manifest::{PackageKind, VaelManifest};
 
@@ -58,6 +57,12 @@ pub struct ApiProtocolSpec {
     /// Optional advertised auth scheme (`bearer`, `oidc`, `none`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<String>,
+    /// Optional relative path to the approved alias index (`aliases.ndjson.zst`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aliases: Option<String>,
+    /// Optional relative path to the tag index (`tags.ndjson.zst`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<String>,
 }
 
 /// Static 3-tier `flat` protocol specification advertised by `feed.json`.
@@ -74,6 +79,18 @@ pub struct FlatProtocolSpec {
     pub shard_scheme: String,
     /// Canonical Tier-3 manifest format (`json`).
     pub manifest_format: String,
+    /// Optional relative path to the approved alias index (`aliases.ndjson.zst`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aliases: Option<String>,
+    /// Lowercase hex SHA-256 digest of the exact `aliases.ndjson.zst` bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aliases_sha256: Option<String>,
+    /// Optional relative path to the tag index (`tags.ndjson.zst`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<String>,
+    /// Lowercase hex SHA-256 digest of the exact `tags.ndjson.zst` bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags_sha256: Option<String>,
 }
 
 /// Tier-1 compact search catalog entry serialized as one line in `catalog.ndjson.zst`.
@@ -96,7 +113,10 @@ pub struct CatalogEntry {
     pub summary: Option<String>,
     /// Search tags.
     #[serde(default)]
-    pub tags: Vec<String>,
+    pub tags: Vec<PackageTag>,
+    /// Approved short aliases targeting this package.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<PackageAlias>,
     /// Highest capability demand risk across this package's latest version (`low`, `medium`, `high`).
     pub highest_risk: String,
     /// Lowercase hex SHA-256 digest of `index/<shard>/<id>.ndjson` (Merkle binding).
@@ -177,23 +197,47 @@ pub struct FeedVerifyReport {
     pub package_count: usize,
     /// Verified SHA-256 digest of `catalog.ndjson.zst`.
     pub catalog_sha256: String,
+    /// Number of approved aliases verified in `aliases.ndjson.zst`.
+    pub alias_count: usize,
+    /// Number of tags verified in `tags.ndjson.zst`.
+    pub tag_count: usize,
 }
 
-/// Computes the Cargo-style 2-level shard path for `id` (`index/<shard>/<id>.ndjson`).
+/// One line in `aliases.ndjson.zst`: an approved alias bound to a package ID.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovedAliasEntry {
+    /// Approved short alias.
+    pub alias: PackageAlias,
+    /// Target package identifier.
+    pub id: PackageId,
+}
+
+/// One line in `tags.ndjson.zst`: a tag and all package IDs carrying it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TagIndexEntry {
+    /// Search tag.
+    pub tag: PackageTag,
+    /// Sorted, deduplicated package IDs carrying this tag.
+    pub packages: Vec<PackageId>,
+}
+
+/// Computes the scope-sharded Tier-2 path for `id`
+/// (`index/<shard>/<scope>/<name>.ndjson`).
 pub fn index_shard_rel_path(id: &PackageId) -> String {
-    let s = id.as_str();
-    match s.len() {
-        1 => format!("index/1/{s}.ndjson"),
-        2 => format!("index/2/{s}.ndjson"),
-        3 => format!("index/3/{}/{s}.ndjson", &s[..1]),
-        _ => format!("index/{}/{}/{s}.ndjson", &s[..2], &s[2..4]),
-    }
+    format!(
+        "index/{}/{}/{}.ndjson",
+        package_shard(id),
+        id.scope(),
+        id.name()
+    )
 }
 
-/// Computes the 27-bucket Tier-3 shard (`"a"`..=`"z"`, or `"0"` for digits and other leading bytes)
-/// for `id`.
+/// Computes the 27-bucket `<scope>` shard (`"a"`..=`"z"`, or `"0"` for digits and other leading
+/// bytes) for `id`.
 pub fn package_shard(id: &PackageId) -> String {
-    match id.as_str().as_bytes().first() {
+    match id.scope().as_bytes().first() {
         Some(byte) if byte.is_ascii_lowercase() => char::from(*byte).to_string(),
         _ => "0".to_owned(),
     }
@@ -229,9 +273,10 @@ pub fn package_manifest_rel_path(id: &PackageId, version: &str) -> Outcome<Strin
     validate_version_for_path(version)?;
     validated_package_path(
         format!(
-            "packages/{}/{}/vpkg.{version}.json",
+            "packages/{}/{}/{}/vpkg.{version}.json",
             package_shard(id),
-            id.as_str()
+            id.scope(),
+            id.name()
         ),
         "manifest",
     )
@@ -246,10 +291,11 @@ pub fn package_vpkg_rel_path(id: &PackageId, version: &str) -> Outcome<String> {
     validate_version_for_path(version)?;
     validated_package_path(
         format!(
-            "packages/{}/{}/{}-{version}.vpkg",
+            "packages/{}/{}/{}/{}-{version}.vpkg",
             package_shard(id),
-            id.as_str(),
-            id.as_str()
+            id.scope(),
+            id.name(),
+            id.name()
         ),
         "archive",
     )
@@ -264,10 +310,11 @@ pub fn package_sig_rel_path(id: &PackageId, version: &str) -> Outcome<String> {
     validate_version_for_path(version)?;
     validated_package_path(
         format!(
-            "packages/{}/{}/{}-{version}.vpkg.sig",
+            "packages/{}/{}/{}/{}-{version}.vpkg.sig",
             package_shard(id),
-            id.as_str(),
-            id.as_str()
+            id.scope(),
+            id.name(),
+            id.name()
         ),
         "signature",
     )
@@ -337,6 +384,127 @@ pub fn decode_catalog_zst(bytes: &[u8]) -> Outcome<Vec<CatalogEntry>> {
     Ok(entries)
 }
 
+fn decode_zst_lines<T: serde::de::DeserializeOwned>(bytes: &[u8], label: &str) -> Outcome<Vec<T>> {
+    let decoder = zstd::stream::read::Decoder::new(Cursor::new(bytes))
+        .map_err(|e| CoreError::Registry(format!("invalid {label} stream: {e}")))?;
+    let mut raw = Vec::new();
+    decoder
+        .take(MAX_CATALOG_DECOMPRESSED_BYTES + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_CATALOG_DECOMPRESSED_BYTES {
+        return Err(CoreError::Registry(format!(
+            "{label} exceeds decompressed size limit"
+        )));
+    }
+    let text = String::from_utf8(raw)
+        .map_err(|_| CoreError::Registry(format!("{label} is not valid UTF-8")))?;
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let entry: T = serde_json::from_str(trimmed)
+            .map_err(|e| CoreError::Registry(format!("invalid {label} NDJSON line: {e}")))?;
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+fn encode_zst_lines<T: Serialize>(entries: &[T], label: &str) -> Outcome<Vec<u8>> {
+    let mut ndjson = String::new();
+    for entry in entries {
+        let line = serde_json::to_string(entry)
+            .map_err(|e| CoreError::Registry(format!("failed to serialize {label}: {e}")))?;
+        ndjson.push_str(&line);
+        ndjson.push('\n');
+    }
+    zstd::stream::encode_all(Cursor::new(ndjson.as_bytes()), FEED_ZSTD_LEVEL)
+        .map_err(|e| CoreError::Registry(format!("failed to zstd-compress {label}: {e}")))
+}
+
+/// Encodes approved aliases into zstd-compressed NDJSON bytes, rejecting duplicates.
+pub fn encode_aliases_zst(entries: &[ApprovedAliasEntry]) -> Outcome<Vec<u8>> {
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in entries {
+        if !seen.insert(entry.alias.as_str()) {
+            return Err(CoreError::Registry(format!(
+                "duplicate approved alias `{}`",
+                entry.alias
+            )));
+        }
+    }
+    encode_zst_lines(entries, "aliases.ndjson.zst")
+}
+
+/// Decompresses and parses `aliases.ndjson.zst`, rejecting duplicate aliases.
+pub fn decode_aliases_zst(bytes: &[u8]) -> Outcome<Vec<ApprovedAliasEntry>> {
+    let entries: Vec<ApprovedAliasEntry> = decode_zst_lines(bytes, "aliases.ndjson.zst")?;
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in &entries {
+        if !seen.insert(entry.alias.as_str()) {
+            return Err(CoreError::Registry(format!(
+                "duplicate approved alias `{}`",
+                entry.alias
+            )));
+        }
+    }
+    Ok(entries)
+}
+
+/// Encodes tag index entries into zstd-compressed NDJSON bytes, rejecting duplicates.
+pub fn encode_tags_zst(entries: &[TagIndexEntry]) -> Outcome<Vec<u8>> {
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in entries {
+        if !seen.insert(entry.tag.as_str()) {
+            return Err(CoreError::Registry(format!(
+                "duplicate tag index entry `{}`",
+                entry.tag
+            )));
+        }
+    }
+    encode_zst_lines(entries, "tags.ndjson.zst")
+}
+
+/// Decompresses and parses `tags.ndjson.zst`, rejecting duplicate tags.
+pub fn decode_tags_zst(bytes: &[u8]) -> Outcome<Vec<TagIndexEntry>> {
+    let entries: Vec<TagIndexEntry> = decode_zst_lines(bytes, "tags.ndjson.zst")?;
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in &entries {
+        if !seen.insert(entry.tag.as_str()) {
+            return Err(CoreError::Registry(format!(
+                "duplicate tag index entry `{}`",
+                entry.tag
+            )));
+        }
+    }
+    Ok(entries)
+}
+
+/// Builds the deterministic tag index from catalog entries.
+///
+/// Entries are sorted by tag, and each entry's package IDs are deduplicated
+/// and sorted by [`PackageId`].
+pub fn build_tag_index(catalog: &[CatalogEntry]) -> Vec<TagIndexEntry> {
+    let mut by_tag: std::collections::BTreeMap<PackageTag, std::collections::BTreeSet<PackageId>> =
+        std::collections::BTreeMap::new();
+    for entry in catalog {
+        for tag in &entry.tags {
+            by_tag
+                .entry(tag.clone())
+                .or_default()
+                .insert(entry.id.clone());
+        }
+    }
+    by_tag
+        .into_iter()
+        .map(|(tag, packages)| TagIndexEntry {
+            tag,
+            packages: packages.into_iter().collect(),
+        })
+        .collect()
+}
+
 /// Encodes sharded [`FlatIndexVersion`] lines into deterministic NDJSON bytes.
 pub fn encode_ndjson_versions(versions: &[FlatIndexVersion]) -> Outcome<Vec<u8>> {
     let mut ndjson = String::new();
@@ -366,42 +534,72 @@ pub fn decode_ndjson_versions(raw: &str) -> Outcome<Vec<FlatIndexVersion>> {
 
 /// Signs `feed.json` at `root` with `key` (optionally updating `expires_at` first) and writes
 /// a multi-signature-capable `feed.json.sig`.
+///
+/// Both files are committed through the anchored no-follow write-ahead protocol under the
+/// exclusive `.vaelget-feed.lock`, and the signature covers the exact serialized
+/// `feed.json` bytes written in the same transaction.
 pub fn sign_feed(
     root: &Path,
     key: &SigningKeyPair,
     expires_in_secs: Option<u64>,
 ) -> Outcome<FeedDescriptor> {
-    let feed_path = root.join("feed.json");
-    let feed_bytes = if let Some(ttl) = expires_in_secs {
-        let desc = update_feed_expiry_inner(&feed_path, ttl)?;
-        serde_json::to_vec_pretty(&desc)
-            .map_err(|e| CoreError::Registry(format!("failed to encode feed.json: {e}")))?
-    } else {
-        fs::read(&feed_path)?
-    };
-    let desc: FeedDescriptor = serde_json::from_slice(&feed_bytes)
+    let root_fs = crate::RegistryFs::open(root)?;
+    let _lock = root_fs.lock_exclusive()?;
+    crate::recover_feed_txn(&root_fs)?;
+    let feed_rel = Path::new("feed.json");
+    let original_bytes = root_fs
+        .read_optional(feed_rel, "feed.json")?
+        .ok_or_else(|| CoreError::Registry(format!("missing feed.json: {}", root.display())))?;
+    let mut desc: FeedDescriptor = serde_json::from_slice(&original_bytes)
         .map_err(|e| CoreError::Registry(format!("invalid feed.json: {e}")))?;
     if desc.schema_version != 2 {
         return Err(CoreError::Registry(
             "only schema_version = 2 feed.json can be signed".to_owned(),
         ));
     }
+    let mut writes = Vec::new();
+    let feed_bytes = if let Some(ttl) = expires_in_secs {
+        let now = now_epoch_secs();
+        desc.snapshot_version = desc.snapshot_version.saturating_add(1);
+        desc.generated_at = format_epoch_rfc3339(now);
+        desc.expires_at = Some(format_epoch_rfc3339(now.saturating_add(ttl)));
+        let encoded = serde_json::to_vec_pretty(&desc)
+            .map_err(|e| CoreError::Registry(format!("failed to encode feed.json: {e}")))?;
+        writes.push(crate::FeedWrite {
+            rel: feed_rel.to_path_buf(),
+            label: "feed.json",
+            bytes: encoded.clone(),
+        });
+        encoded
+    } else {
+        original_bytes
+    };
     let env = key.sign_feed_bytes(&feed_bytes)?;
     let sig_file = FeedSignatureFile::from_bundle(vec![env]);
     let sig_json = serde_json::to_string_pretty(&sig_file)
         .map_err(|e| CoreError::Registry(format!("failed to serialize feed.json.sig: {e}")))?;
-    fs::write(root.join("feed.json.sig"), sig_json)?;
+    writes.push(crate::FeedWrite {
+        rel: Path::new("feed.json.sig").to_path_buf(),
+        label: "feed.json.sig",
+        bytes: sig_json.into_bytes(),
+    });
+    crate::commit_feed_files_wal(&root_fs, &writes)?;
     Ok(desc)
 }
 
 /// Updates `expires_at` (and bumps `snapshot_version` + `generated_at`) on an unsigned `feed.json`.
+///
+/// Runs under the exclusive `.vaelget-feed.lock` and commits through the anchored no-follow
+/// write-ahead protocol.
 pub fn update_feed_expiry(root: &Path, expires_in_secs: u64) -> Outcome<FeedDescriptor> {
-    update_feed_expiry_inner(&root.join("feed.json"), expires_in_secs)
-}
-
-fn update_feed_expiry_inner(feed_path: &Path, expires_in_secs: u64) -> Outcome<FeedDescriptor> {
-    let raw = fs::read_to_string(feed_path)?;
-    let mut desc: FeedDescriptor = serde_json::from_str(&raw)
+    let root_fs = crate::RegistryFs::open(root)?;
+    let _lock = root_fs.lock_exclusive()?;
+    crate::recover_feed_txn(&root_fs)?;
+    let feed_rel = Path::new("feed.json");
+    let raw = root_fs
+        .read_optional(feed_rel, "feed.json")?
+        .ok_or_else(|| CoreError::Registry(format!("missing feed.json: {}", root.display())))?;
+    let mut desc: FeedDescriptor = serde_json::from_slice(&raw)
         .map_err(|e| CoreError::Registry(format!("invalid feed.json: {e}")))?;
     if desc.schema_version != 2 {
         return Err(CoreError::Registry(
@@ -412,9 +610,14 @@ fn update_feed_expiry_inner(feed_path: &Path, expires_in_secs: u64) -> Outcome<F
     desc.snapshot_version = desc.snapshot_version.saturating_add(1);
     desc.generated_at = format_epoch_rfc3339(now);
     desc.expires_at = Some(format_epoch_rfc3339(now.saturating_add(expires_in_secs)));
-    let encoded = serde_json::to_string_pretty(&desc)
+    let encoded = serde_json::to_vec_pretty(&desc)
         .map_err(|e| CoreError::Registry(format!("failed to serialize feed.json: {e}")))?;
-    fs::write(feed_path, encoded)?;
+    let writes = vec![crate::FeedWrite {
+        rel: feed_rel.to_path_buf(),
+        label: "feed.json",
+        bytes: encoded,
+    }];
+    crate::commit_feed_files_wal(&root_fs, &writes)?;
     Ok(desc)
 }
 

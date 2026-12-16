@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use semver::{Version, VersionReq};
 use serde_json::json;
-use vaelget_config::{PlatformEnvBases, PlatformRoots, VaelgetConfig};
+use vaelget_config::{PlatformEnvBases, PlatformRoots, ResolvedFeed, VaelgetConfig};
 use vaelget_core::{
     CoreError, InstallJournal, InstallScope, Outcome, PackageId, TargetOs, TargetTriple, sha256_hex,
 };
@@ -33,8 +33,8 @@ use vaelget_state::{DscRunRecord, DscStepRecord, StateStore};
 use crate::{
     Cli, Commands, active_config, approve_demand_changes, check_upgrade_dependents,
     evaluate_and_confirm_demands, install_dependencies, installed_manifest, open_command_store,
-    open_verified_registry, prepare_input, prepare_registry_artifact, resolve_state_db_path,
-    staging_dir, uninstall_options,
+    open_resolved_feed, prepare_input, prepare_registry_artifact, resolve_active_feed,
+    resolve_state_db_path, staging_dir, uninstall_options,
 };
 
 /// Display a saved convergence run without creating a state database.
@@ -304,36 +304,50 @@ impl CliDscExecutor<'_> {
         Ok(self.project.map(Path::to_path_buf))
     }
 
-    fn registry_location(&self, name: Option<&str>) -> Outcome<String> {
-        let entry = match name {
-            Some(name) => Some(
-                self.profile
-                    .registries
-                    .iter()
-                    .find(|entry| entry.name == name)
-                    .ok_or_else(|| {
-                        CoreError::Registry(format!("unknown profile registry {name}"))
-                    })?,
-            ),
-            None => {
-                if let Some(location) = &self.cli.registry {
-                    return Ok(location.clone());
-                }
-                self.profile.registries.first()
-            }
-        };
-        let location = &entry
-            .ok_or_else(|| CoreError::Registry("provide --registry or a profile registry".into()))?
-            .location;
-        if location.contains("://") {
-            Ok(location.clone())
-        } else {
-            Ok(self
-                .profile_dir
-                .join(location)
-                .to_string_lossy()
-                .into_owned())
+    fn registry_feed(&self, name: Option<&str>, cfg: &VaelgetConfig) -> Outcome<ResolvedFeed> {
+        if let Some(name) = name {
+            let entry = self
+                .profile
+                .registries
+                .iter()
+                .find(|entry| entry.name == name)
+                .ok_or_else(|| CoreError::Registry(format!("unknown profile registry {name}")))?;
+            let location = if entry.location.contains("://") {
+                entry.location.clone()
+            } else {
+                self.profile_dir
+                    .join(&entry.location)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            return Ok(ResolvedFeed {
+                name: Some(entry.name.clone()),
+                location,
+                require_signed: cfg.trust.require_signed_feeds,
+                public_keys: Vec::new(),
+                is_builtin_default: false,
+            });
         }
+        if self.cli.registry.is_none()
+            && let Some(entry) = self.profile.registries.first()
+        {
+            let location = if entry.location.contains("://") {
+                entry.location.clone()
+            } else {
+                self.profile_dir
+                    .join(&entry.location)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            return Ok(ResolvedFeed {
+                name: Some(entry.name.clone()),
+                location,
+                require_signed: cfg.trust.require_signed_feeds,
+                public_keys: Vec::new(),
+                is_builtin_default: false,
+            });
+        }
+        resolve_active_feed(self.cli, cfg, None)
     }
 
     fn prepare_change(
@@ -473,14 +487,14 @@ impl CliDscExecutor<'_> {
             check_dependencies(&manifest, self.target, &installed)?;
             changes.push(self.prepare_change(scope, spec, store, cfg, staging, &input)?);
         } else {
-            let location = self.registry_location(registry)?;
-            let graph = open_verified_registry(&location, &self.cli.feed_pubkeys, cfg)?
-                .resolve_dependency_graph(
-                    id,
-                    Some(&format!("={version}")),
-                    self.target,
-                    &installed,
-                )?;
+            let feed = self.registry_feed(registry, cfg)?;
+            let client = open_resolved_feed(&feed, &self.cli.feed_pubkeys, cfg)?;
+            let graph = client.resolve_dependency_graph(
+                id,
+                Some(&format!("={version}")),
+                self.target,
+                &installed,
+            )?;
             for node in graph.install_order {
                 if node.already_installed_version.is_some() {
                     continue;
@@ -490,7 +504,7 @@ impl CliDscExecutor<'_> {
                 let input = prepare_registry_artifact(
                     node.artifact,
                     &node.id,
-                    &location,
+                    &feed.location,
                     self.cli.allow_file_urls,
                     staging.path(),
                     cfg,
@@ -992,7 +1006,9 @@ impl DscStepExecutor for CliDscExecutor<'_> {
         } else if satisfied && spec.ensure == EnsureState::Present {
             None
         } else {
-            let client = RegistryClient::open(&self.registry_location(registry.as_deref())?)?;
+            let cfg = active_config(self.cli, scope, self.project)?;
+            let feed = self.registry_feed(registry.as_deref(), &cfg)?;
+            let client = open_resolved_feed(&feed, &self.cli.feed_pubkeys, &cfg)?;
             if let Some(current) = current.as_deref().filter(|_| satisfied) {
                 latest_matching_version(
                     &client,
@@ -1460,7 +1476,11 @@ pub(crate) fn handle_apply(
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos();
-            format!("{}-{epoch}-{}", profile.machine.id, std::process::id())
+            format!(
+                "{}-{epoch}-{}",
+                profile.machine.id.file_slug(),
+                std::process::id()
+            )
         });
     let reboot_policy = reboot_policy
         .as_deref()

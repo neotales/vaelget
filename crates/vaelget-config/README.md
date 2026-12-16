@@ -23,7 +23,7 @@ vaelget-config = { version = "0.0.0-alpha.0", default-features = false }
 
 ## API
 
-The crate exposes `parse_vaelget_config`, `load_vaelget_config`, `PlatformRoots`, and related validation and root-resolution types. `vaelget-env` itself uses this crate with default features disabled.
+The crate exposes `parse_vaelget_config`, `load_vaelget_config`, `PlatformRoots`, and related validation and root-resolution types. It also defines feed configuration (`FeedConfig`, `ResolvedFeed`, `VaelgetConfig::resolve_feed`, `default_feed`, `disable_default_feed`, and the built-in `OFFICIAL_DEFAULT_FEED_NAME`/`OFFICIAL_DEFAULT_FEED_URL`/`OFFICIAL_DEFAULT_FEED_PUBKEY`) with fail-closed feed-name and `https://`/`file://` location validation. `vaelget-env` itself uses this crate with default features disabled.
 
 ## License
 

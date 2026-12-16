@@ -10,7 +10,9 @@ vget --help
 
 ## Main operations
 
-`vget` creates, validates, packs, inspects, installs, and removes `.vpkg` packages; applies manifests and machine profiles; and manages signed flat feeds and registry clients. `--root <dir>` confines supported package filesystem changes to an isolated root.
+`vget` creates, validates, packs, inspects, installs, and removes `.vpkg` packages; applies manifests and machine profiles; and manages signed flat feeds and registry clients. Package IDs are scoped `<scope>/<name>`; short aliases resolve only through an active feed's approved alias index, and `package.tags` power tag-filtered search. `--root <dir>` confines supported package filesystem changes to an isolated root.
+
+Registries default to feeds configured in `config.toml` (`vget registry list/add/set-default/remove`) or the built-in official feed (`--no-default-feed` or `VAELGET_DISABLE_DEFAULT_FEED=1` disables it). `vget registry index --aliases <file>` applies a curated alias map before signing; `registry aliases`, `tags`, `search --tag`, `approve-alias`, and `revoke-alias` manage and inspect the alias and tag indexes. Output filenames use `PackageId::file_slug()` (`p<scope-len>-<scope>-<name>-<ver>`), and `vget init`/`install-bin` default to `local/<sanitized>` IDs.
 
 ```sh
 vget init ./hello

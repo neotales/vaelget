@@ -1,6 +1,6 @@
 # Vaelget examples
 
-These examples use `vget` to validate manifests, render scripted configs, pack packages, and apply machine profiles. Package IDs and local registries are placeholders. Add matching packages before you apply a profile.
+These examples use `vget` to validate manifests, render scripted configs, pack packages, and apply machine profiles. Package IDs are scoped `<scope>/<name>` (for example `neotales/hello-vpkg` and `acme/matrix-meta`) and local registries are placeholders. Add matching packages before you apply a profile.
 
 ## Package examples
 
@@ -30,7 +30,7 @@ Pack a target matrix:
 
 ```sh
 vget pack examples/multi-target-vpkg --out-dir /tmp/vael-cli-dist
-vget inspect /tmp/vael-cli-dist/vael-cli-linux-x86_64-1.0.0.vpkg
+vget inspect /tmp/vael-cli-dist/p8-neotales-vael-cli-linux-x86_64-1.0.0.vpkg
 ```
 
 Create a local registry, publish a package, then install it in an isolated root:
@@ -38,8 +38,8 @@ Create a local registry, publish a package, then install it in an isolated root:
 ```sh
 vget registry init /tmp/vael-reg --name demo
 vget registry publish /tmp/vael-reg examples/multi-target-vpkg/vpkg.ts
-vget --registry /tmp/vael-reg --os linux --arch x86_64 registry resolve vael-cli
-vget --root /tmp/vael-sandbox --registry /tmp/vael-reg install vael-cli
+vget --registry /tmp/vael-reg --os linux --arch x86_64 registry resolve neotales/vael-cli
+vget --root /tmp/vael-sandbox --registry /tmp/vael-reg install neotales/vael-cli
 ```
 
 ## Machine profiles
@@ -51,7 +51,7 @@ vget --root /tmp/vael-sandbox --registry /tmp/vael-reg install vael-cli
 | [vaelenv.yaml](machine-dsc/vaelenv.yaml) | YAML host config | Embedded concise `packages` section |
 | [workspace.vts](machine-dsc/workspace.vts) | VTS host config | Scripted host config with default and named packages exports |
 
-The profiles use example package names and the relative `./registry` location. Create the registry and add those packages before you apply them. Review each plan first:
+The profiles use example scoped package IDs (`machine/developer-workstation` and `acme/*` packages) and the relative `./registry` location. Create the registry, publish those packages, and optionally curate aliases/tags (`aliases.toml`, `package.tags`) before you apply them. Without a profile registry, `vget` uses configured/default feeds or the built-in official feed (`--no-default-feed` disables it). Review each plan first:
 
 ```sh
 vget validate examples/machine-dsc/machine.toml

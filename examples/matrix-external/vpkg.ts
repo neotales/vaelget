@@ -58,7 +58,7 @@ for (const item of assets) {
 export default defineConfig({
   schemaVersion: 1,
   package: {
-    id: "ripgrep-demo",
+    id: "neotales/ripgrep-demo",
     name: "ripgrep (External Matrix Demo)",
     version,
     kind: KIND.EXTERNAL,

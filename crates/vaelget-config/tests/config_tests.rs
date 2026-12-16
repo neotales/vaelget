@@ -37,7 +37,7 @@ fn project_discovery_and_shared_roots_stay_under_vael_data_home() {
         fallback
     );
 
-    let package = PackageId::new("demo").unwrap();
+    let package = PackageId::new("neotales/demo").unwrap();
     let roots = PlatformRoots::resolve_with_project(
         InstallScope::Project,
         TargetOs::Linux,
@@ -374,7 +374,7 @@ asset = "demo-{os}-{arch}.tar.gz"
 
 #[test]
 fn resolves_platform_roots_for_all_oses_and_sandbox() {
-    let pkg = PackageId::new("hello-app").unwrap();
+    let pkg = PackageId::new("neotales/hello-app").unwrap();
     let bases = PlatformEnvBases {
         home: Some("/home/alice".into()),
         local_app_data: Some("/win/local".into()),
@@ -424,6 +424,22 @@ fn resolves_platform_roots_for_all_oses_and_sandbox() {
         sandbox.get(SafeRoot::Mime),
         Path::new("/tmp/vg-sandbox/user/mime")
     );
+    assert_eq!(
+        sandbox.get(SafeRoot::App),
+        Path::new("/tmp/vg-sandbox/user/apps/neotales/hello-app")
+    );
+    assert_eq!(
+        sandbox.get(SafeRoot::Data),
+        Path::new("/tmp/vg-sandbox/user/data/neotales/hello-app")
+    );
+    assert_eq!(
+        sandbox.get(SafeRoot::Config),
+        Path::new("/tmp/vg-sandbox/user/config/neotales/hello-app")
+    );
+    assert_eq!(
+        sandbox.get(SafeRoot::Cache),
+        Path::new("/tmp/vg-sandbox/user/cache/neotales/hello-app")
+    );
 
     let home = std::env::current_dir().unwrap().join("fixture-home");
     let bin = resolve_bin_root(
@@ -438,7 +454,7 @@ fn resolves_platform_roots_for_all_oses_and_sandbox() {
 
 #[test]
 fn resolves_versioned_side_by_side_and_extended_roots() {
-    let pkg = PackageId::new("ripgrep").unwrap();
+    let pkg = PackageId::new("neotales/ripgrep").unwrap();
     let bases = PlatformEnvBases {
         home: Some("/home/alice".into()),
         local_app_data: Some("/win/local".into()),
@@ -472,19 +488,19 @@ fn resolves_versioned_side_by_side_and_extended_roots() {
     .unwrap();
     assert_eq!(
         sbs_v1.get(SafeRoot::Bin),
-        Path::new("/tmp/sbs/vael/installs/vpkg/ripgrep/14.1.0/bin")
+        Path::new("/tmp/sbs/vael/installs/vpkg/neotales/ripgrep/14.1.0/bin")
     );
     assert_eq!(
         sbs_v1.get(SafeRoot::Data),
-        Path::new("/tmp/sbs/vael/installs/vpkg/ripgrep/14.1.0/data")
+        Path::new("/tmp/sbs/vael/installs/vpkg/neotales/ripgrep/14.1.0/data")
     );
     assert_eq!(
         sbs_v1.get(SafeRoot::Env),
-        Path::new("/tmp/sbs/vael/installs/vpkg/ripgrep/14.1.0/env")
+        Path::new("/tmp/sbs/vael/installs/vpkg/neotales/ripgrep/14.1.0/env")
     );
     assert_eq!(
         sbs_v1.install_dir(),
-        Path::new("/tmp/sbs/vael/installs/vpkg/ripgrep/14.1.0")
+        Path::new("/tmp/sbs/vael/installs/vpkg/neotales/ripgrep/14.1.0")
     );
     assert_eq!(
         linux_machine.install_dir(),
@@ -502,11 +518,11 @@ fn resolves_versioned_side_by_side_and_extended_roots() {
     .unwrap();
     assert_eq!(
         sbs_global.install_dir(),
-        Path::new("/tmp/sbs/global/installs/ripgrep/14.1.0")
+        Path::new("/tmp/sbs/global/installs/neotales/ripgrep/14.1.0")
     );
     assert_eq!(
         sbs_global.get(SafeRoot::Env),
-        Path::new("/tmp/sbs/global/installs/ripgrep/14.1.0/env")
+        Path::new("/tmp/sbs/global/installs/neotales/ripgrep/14.1.0/env")
     );
 
     let sbs_project = PlatformRoots::resolve_versioned_with_project(
@@ -521,11 +537,11 @@ fn resolves_versioned_side_by_side_and_extended_roots() {
     .unwrap();
     assert_eq!(
         sbs_project.install_dir(),
-        Path::new("/tmp/sbs/vael/installs/vpkg/ripgrep/14.1.0")
+        Path::new("/tmp/sbs/vael/installs/vpkg/neotales/ripgrep/14.1.0")
     );
     assert_eq!(
         sbs_project.get(SafeRoot::Env),
-        Path::new("/tmp/sbs/vael/installs/vpkg/ripgrep/14.1.0/env")
+        Path::new("/tmp/sbs/vael/installs/vpkg/neotales/ripgrep/14.1.0/env")
     );
 
     let win_ver = PlatformRoots::version_dir(
@@ -539,7 +555,7 @@ fn resolves_versioned_side_by_side_and_extended_roots() {
     .unwrap();
     assert_eq!(
         win_ver,
-        Path::new("/win/progdata/Vaelget/installs/ripgrep/14.1.0")
+        Path::new("/win/progdata/Vaelget/installs/neotales/ripgrep/14.1.0")
     );
 
     assert!(
@@ -650,18 +666,21 @@ require_signatures = true
 [[trust.trusted_keys]]
 name = "release"
 public_key = "{}"
-packages = ["exact", "prefix-*"]
+packages = ["neotales/exact", "neotales/prefix-*"]
 "#,
         key.to_encoded()
     );
     let cfg = parse_vaelget_config(&text).unwrap();
     assert!(cfg.trust.require_signatures);
     assert_eq!(
-        cfg.trust.keys_for_package("exact").unwrap(),
+        cfg.trust.keys_for_package("neotales/exact").unwrap(),
         vec![key.clone()]
     );
-    assert_eq!(cfg.trust.keys_for_package("prefix-app").unwrap(), vec![key]);
-    assert!(cfg.trust.keys_for_package("other").unwrap().is_empty());
+    assert_eq!(
+        cfg.trust.keys_for_package("neotales/prefix-app").unwrap(),
+        vec![key]
+    );
+    assert!(cfg.trust.keys_for_package("other/x").unwrap().is_empty());
     assert!(parse_vaelget_config(&text.replace("vaelget-ed25519:", "invalid:")).is_err());
 }
 
@@ -672,10 +691,10 @@ fn empty_trust_scope_is_unrestricted_but_patterns_are_scoped() {
         .unwrap()
         .public_key();
     for (scope, package, allowed) in [
-        ("[]", "unrelated", true),
-        ("[]", "my-org.tool", true),
-        ("[\"my-org.*\"]", "my-org.tool", true),
-        ("[\"my-org.*\"]", "unrelated", false),
+        ("[]", "neotales/unrelated", true),
+        ("[]", "my-org/tool", true),
+        ("[\"my-org/*\"]", "my-org/tool", true),
+        ("[\"my-org/*\"]", "neotales/unrelated", false),
     ] {
         let config = parse_vaelget_config(&format!(
             "[trust]\ntrusted_keys = [{{ name = \"test\", public_key = {:?}, packages = {scope} }}]",
@@ -689,6 +708,276 @@ fn empty_trust_scope_is_unrestricted_but_patterns_are_scoped() {
     }
 }
 
+#[test]
+fn feeds_default_resolution_and_validation() {
+    use vaelget_config::{
+        OFFICIAL_DEFAULT_FEED_NAME, OFFICIAL_DEFAULT_FEED_PUBKEY, OFFICIAL_DEFAULT_FEED_URL,
+    };
+
+    let default_cfg = parse_vaelget_config(&VaelgetConfig::to_default_toml()).unwrap();
+    let builtin = default_cfg.resolve_feed(None, true).unwrap().unwrap();
+    assert_eq!(builtin.name.as_deref(), Some(OFFICIAL_DEFAULT_FEED_NAME));
+    assert_eq!(builtin.location, OFFICIAL_DEFAULT_FEED_URL);
+    assert!(builtin.require_signed);
+    assert_eq!(
+        builtin.public_keys,
+        vec![OFFICIAL_DEFAULT_FEED_PUBKEY.to_owned()]
+    );
+    assert!(builtin.is_builtin_default);
+    assert!(default_cfg.resolve_feed(None, false).unwrap().is_none());
+
+    let disabled = parse_vaelget_config("version = 1\ndisable_default_feed = true\n").unwrap();
+    assert!(disabled.resolve_feed(None, true).unwrap().is_none());
+
+    let explicit_direct = default_cfg
+        .resolve_feed(Some("https://feeds.example.com/vaelget"), true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(explicit_direct.name, None);
+    assert!(!explicit_direct.is_builtin_default);
+    assert!(!explicit_direct.require_signed);
+    assert!(explicit_direct.public_keys.is_empty());
+
+    let cfg = parse_vaelget_config(
+        r#"
+version = 1
+[[feeds]]
+name = "corp"
+location = "https://feeds.corp.example/vaelget"
+require_signed = true
+public_keys = []
+"#,
+    )
+    .unwrap();
+    let single = cfg.resolve_feed(None, true).unwrap().unwrap();
+    assert_eq!(single.name.as_deref(), Some("corp"));
+    assert!(single.require_signed);
+    assert!(!single.is_builtin_default);
+    let named = cfg.resolve_feed(Some("corp"), false).unwrap().unwrap();
+    assert_eq!(named.location, "https://feeds.corp.example/vaelget");
+
+    let default_marked = parse_vaelget_config(
+        r#"
+version = 1
+[[feeds]]
+name = "corp"
+location = "https://feeds.corp.example/vaelget"
+default = true
+[[feeds]]
+name = "mirror"
+location = "file:///srv/vaelget-feed"
+"#,
+    )
+    .unwrap();
+    let chosen = default_marked.resolve_feed(None, true).unwrap().unwrap();
+    assert_eq!(chosen.name.as_deref(), Some("corp"));
+
+    let by_named_default = parse_vaelget_config(
+        r#"
+version = 1
+default_feed = "mirror"
+[[feeds]]
+name = "corp"
+location = "https://feeds.corp.example/vaelget"
+[[feeds]]
+name = "mirror"
+location = "file:///srv/vaelget-feed"
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        by_named_default
+            .resolve_feed(None, true)
+            .unwrap()
+            .unwrap()
+            .location,
+        "file:///srv/vaelget-feed"
+    );
+
+    let builtin_named = parse_vaelget_config("version = 1\ndefault_feed = \"vaelget\"\n").unwrap();
+    assert!(
+        builtin_named
+            .resolve_feed(None, true)
+            .unwrap()
+            .unwrap()
+            .is_builtin_default
+    );
+
+    let legacy_aliases = parse_vaelget_config(
+        r#"
+version = 1
+default_registry = "corp"
+[[registries]]
+name = "corp"
+location = "https://feeds.corp.example/vaelget"
+"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_aliases.default_feed.as_deref(), Some("corp"));
+    assert_eq!(legacy_aliases.feeds.len(), 1);
+
+    let ambiguous = parse_vaelget_config(
+        r#"
+version = 1
+[[feeds]]
+name = "one"
+location = "https://one.example/feed"
+[[feeds]]
+name = "two"
+location = "https://two.example/feed"
+"#,
+    )
+    .unwrap();
+    let err = ambiguous.resolve_feed(None, true).unwrap_err();
+    assert_eq!(err.code(), "CONFIG_INVALID");
+
+    for bad in [
+        r#"version = 1
+[[feeds]]
+name = "bad/name"
+location = "https://example.com/feed"
+"#,
+        r#"version = 1
+[[feeds]]
+name = "dup"
+location = "https://one.example/feed"
+[[feeds]]
+name = "dup"
+location = "https://two.example/feed"
+"#,
+        r#"version = 1
+[[feeds]]
+name = "corp"
+location = "http://insecure.example/feed"
+"#,
+        r#"version = 1
+[[feeds]]
+name = "corp"
+location = "https://example.com/bad whitespace"
+"#,
+        r#"version = 1
+[[feeds]]
+name = "corp"
+location = ""
+"#,
+        r#"version = 1
+[[feeds]]
+name = "one"
+location = "https://one.example/feed"
+default = true
+[[feeds]]
+name = "two"
+location = "https://two.example/feed"
+default = true
+"#,
+        r#"version = 1
+default_feed = "corp"
+[[feeds]]
+name = "corp"
+location = "https://corp.example/feed"
+default = true
+"#,
+        r#"version = 1
+default_feed = "missing"
+"#,
+        r#"version = 1
+default_feed = "vaelget"
+disable_default_feed = true
+"#,
+    ] {
+        assert!(
+            parse_vaelget_config(bad).is_err(),
+            "expected invalid config: {bad}"
+        );
+    }
+}
+
+#[cfg(feature = "signing")]
+#[test]
+fn scoped_trusted_key_patterns_validate_and_match() {
+    let key = vaelget_core::SigningKeyPair::generate()
+        .unwrap()
+        .public_key();
+    let text = format!(
+        r#"[trust]
+[[trust.trusted_keys]]
+name = "release"
+public_key = "{}"
+packages = ["*", "neotales/*", "neotales/v*", "neotales/vaelget"]
+"#,
+        key.to_encoded()
+    );
+    let cfg = parse_vaelget_config(&text).unwrap();
+    assert_eq!(
+        cfg.trust
+            .keys_for_package("neotales/vaelget")
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(cfg.trust.keys_for_package("other/pkg").unwrap().len(), 1);
+
+    for bad_pattern in [
+        "neotales",
+        "neotales/*/*",
+        "*/vaelget",
+        "neotales/v*extra*",
+        "-bad/*",
+    ] {
+        let bad = format!(
+            "[trust]\ntrusted_keys = [{{ name = \"test\", public_key = {:?}, packages = [{bad_pattern:?}] }}]",
+            key.to_encoded()
+        );
+        assert!(
+            parse_vaelget_config(&bad).is_err(),
+            "expected invalid pattern: {bad_pattern}"
+        );
+    }
+}
+
+#[cfg(feature = "signing")]
+#[test]
+fn feed_public_keys_validate_under_signing_feature() {
+    let key = vaelget_core::SigningKeyPair::generate()
+        .unwrap()
+        .public_key();
+    let cfg = parse_vaelget_config(&format!(
+        r#"version = 1
+[[feeds]]
+name = "corp"
+location = "https://feeds.corp.example/vaelget"
+public_keys = ["{}"]
+"#,
+        key.to_encoded()
+    ))
+    .unwrap();
+    assert_eq!(cfg.feeds[0].public_keys.len(), 1);
+    assert!(
+        parse_vaelget_config(
+            r#"version = 1
+[[feeds]]
+name = "corp"
+location = "https://feeds.corp.example/vaelget"
+public_keys = ["not-a-key"]
+"#
+        )
+        .is_err()
+    );
+}
+
+#[cfg(not(feature = "signing"))]
+#[test]
+fn feed_public_keys_fail_closed_without_signing_feature() {
+    let text = r#"version = 1
+[[feeds]]
+name = "corp"
+location = "https://feeds.corp.example/vaelget"
+public_keys = ["vaelget-ed25519:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]
+"#;
+    let err = parse_vaelget_config(text).unwrap_err();
+    assert_eq!(err.code(), "UNSUPPORTED");
+}
+
 #[cfg(not(feature = "signing"))]
 #[test]
 fn trusted_keys_fail_closed_without_signing_feature() {
@@ -697,7 +986,7 @@ fn trusted_keys_fail_closed_without_signing_feature() {
 [[trust.trusted_keys]]
 name = "release"
 public_key = "vaelget-ed25519:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-packages = ["exact"]
+packages = ["neotales/exact"]
 "#;
     let err = parse_vaelget_config(text).unwrap_err();
     assert_eq!(err.code(), "UNSUPPORTED");

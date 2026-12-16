@@ -1,7 +1,7 @@
 schema_version = 1
 
 [package]
-id = "hello"
+id = "neotales/hello"
 name = "Hello Metapackage"
 version = "0.1.0"
 kind = "meta"
@@ -12,19 +12,19 @@ tags = ["example", "meta"]
 [[targets]]
 os = "linux"
 arch = "x86_64"
-package = "hello-vpkg"
+package = "neotales/hello-vpkg"
 version = "^0.1.0"
 
 [[targets]]
 os = "linux"
 arch = "aarch64"
-package = "hello-vpkg"
+package = "neotales/hello-vpkg"
 version = "^0.1.0"
 
 [[targets]]
 os = "macos"
 arch = "aarch64"
-package = "hello-vpkg"
+package = "neotales/hello-vpkg"
 version = "^0.1.0"
 
 [[targets]]

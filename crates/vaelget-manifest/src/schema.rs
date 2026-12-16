@@ -6,9 +6,9 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use vaelget_core::checksum::normalize_hex_64;
 use vaelget_core::{
-    CoreError, EnvPathRoot, EnvVarOp, InstallScope, Outcome, PackageId, ProviderId, SafeRoot,
-    TargetArch, TargetOs, validate_filename, validate_process_name, validate_registry_subkey,
-    validate_relative_path, validate_safe_label,
+    CoreError, EnvPathRoot, EnvVarOp, InstallScope, Outcome, PackageAlias, PackageId, PackageTag,
+    ProviderId, SafeRoot, TargetArch, TargetOs, validate_filename, validate_process_name,
+    validate_registry_subkey, validate_relative_path, validate_safe_label,
 };
 
 use crate::action::{
@@ -230,9 +230,12 @@ pub struct PackageMetadata {
     /// Authors list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authors: Vec<String>,
-    /// Search tags.
+    /// Approved short aliases for this package (max 16, unique, no `/`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tags: Vec<String>,
+    pub aliases: Vec<PackageAlias>,
+    /// Search tags (max 16, unique).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<PackageTag>,
 }
 
 /// Conditional cross-platform dependency declaration.
@@ -1028,6 +1031,32 @@ impl VaelManifest {
         }
         if let Some(ref lic) = self.package.license {
             validate_safe_label(lic, "package.license", 128)?;
+        }
+        if self.package.aliases.len() > 16 {
+            return Err(CoreError::Manifest(
+                "package.aliases must contain at most 16 entries".to_owned(),
+            ));
+        }
+        let mut seen_aliases = std::collections::BTreeSet::new();
+        for alias in &self.package.aliases {
+            if !seen_aliases.insert(alias.as_str()) {
+                return Err(CoreError::Manifest(format!(
+                    "duplicate package alias `{alias}`"
+                )));
+            }
+        }
+        if self.package.tags.len() > 16 {
+            return Err(CoreError::Manifest(
+                "package.tags must contain at most 16 entries".to_owned(),
+            ));
+        }
+        let mut seen_tags = std::collections::BTreeSet::new();
+        for tag in &self.package.tags {
+            if !seen_tags.insert(tag.as_str()) {
+                return Err(CoreError::Manifest(format!(
+                    "duplicate package tag `{tag}`"
+                )));
+            }
         }
 
         validate_demands(&self.demands)?;

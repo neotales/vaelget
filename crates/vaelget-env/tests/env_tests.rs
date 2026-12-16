@@ -71,6 +71,7 @@ fn project_journal(sandbox: &std::path::Path) -> (MemoryJournal, PathBuf) {
         .join("vael")
         .join("installs")
         .join("vpkg")
+        .join("neotales")
         .join("env-tool")
         .join("1.0.0");
     fs::create_dir_all(ver_dir.join("bin")).unwrap();
@@ -79,7 +80,7 @@ fn project_journal(sandbox: &std::path::Path) -> (MemoryJournal, PathBuf) {
     journal
         .record_version(
             &InstalledVersion {
-                id: "env-tool".to_owned(),
+                id: "neotales/env-tool".to_owned(),
                 version: "1.0.0".to_owned(),
                 scope: InstallScope::Project,
                 kind: "package".to_owned(),

@@ -9,7 +9,7 @@ vaelget-manifest = "0.0.0-alpha.0"
 
 ## API and formats
 
-`VaelManifest` represents package, external-source, and metapackage manifests. `MachineProfile` represents desired machine state and can parse supported profile sections. `InstallAction` is the common action IR consumed by installer planning and execution.
+`VaelManifest` represents package, external-source, and metapackage manifests using scoped package IDs (`<scope>/<name>`). `package.aliases` are validated short-alias proposals (never auto-approved by a registry) and `package.tags` are validated `PackageTag` search tags (up to 16 unique entries each). `MachineProfile` represents desired machine state with scoped package IDs and can parse supported profile sections. `InstallAction` is the common action IR consumed by installer planning and execution.
 
 Manifest `[demands]` declares requested capabilities, including script modules; consumers enforce the policy before granting capabilities. Parsing is schema validation, not authorization.
 

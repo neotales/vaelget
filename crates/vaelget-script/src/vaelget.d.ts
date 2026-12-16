@@ -58,6 +58,7 @@ export interface PackageMetadataConfig {
   homepage?: string;
   license?: string;
   authors?: string[];
+  aliases?: string[];
   tags?: string[];
 }
 

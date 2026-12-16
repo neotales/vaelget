@@ -13,7 +13,7 @@ use crate::fs::{is_symlink_or_reparse, verify_no_symlinks_from_anchor};
 /// Resolved binary and managed environment directories for a project scope.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ProjectEnvPaths {
-    /// Ordered `<vael_data_home>/installs/vpkg/<id>/<version>/bin` directories to prepend to `PATH`.
+    /// Ordered `<vael_data_home>/installs/vpkg/<scope>/<name>/<version>/bin` directories to prepend to `PATH`.
     pub bin_dirs: Vec<PathBuf>,
     /// Managed environment directories (`<version_dir>/env`) for active project packages.
     pub env_dirs: Vec<PathBuf>,
@@ -51,7 +51,7 @@ pub fn reject_symlink_component(path: &Path) -> Outcome<()> {
 
 /// Resolves active versioned `bin` and `env` directories for `InstallScope::Project`
 /// from a journal (such as `vaelget_state::StateStore`), matching Vaelget's shared
-/// `$VAEL_DATA_HOME` / `~/.local/share/vael/installs/vpkg/<id>/<version>/` store layout.
+/// `$VAEL_DATA_HOME` / `~/.local/share/vael/installs/vpkg/<scope>/<name>/<version>/` store layout.
 ///
 /// Ordering is deterministic (journal order) and deduplicated. The result never
 /// includes `~/.local/bin` or host shims.
@@ -75,7 +75,7 @@ pub fn resolve_project_env_paths(
 
     // Trusted anchor for the full-ancestor walk: the sandbox root itself, or
     // (outside a sandbox) the resolved vael data home. Every component from
-    // the anchor down through `vael`/`installs`/`vpkg`/<id>/<version>/`bin`|
+    // the anchor down through `vael`/`installs`/`vpkg`/<scope>/<name>/<version>/`bin`|
     // `env` must not be a symlink; checking only the slot, its parent, or the
     // final `bin`/`env` would let an intermediate symlink escape the store.
     let anchor = match sandbox_root {

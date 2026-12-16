@@ -4,4 +4,6 @@
 *.sqlite
 *.sqlite-journal
 *.sqlite-wal
+.vaelget-feed.lock
+.vaelget-feed.txn
 tmp/

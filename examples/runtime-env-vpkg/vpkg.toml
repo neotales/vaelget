@@ -1,7 +1,7 @@
 schema_version = 1
 
 [package]
-id = "runtime-env-vpkg"
+id = "neotales/runtime-env-vpkg"
 name = "Runtime Env Vpkg Example"
 version = "0.1.0"
 kind = "package"

@@ -549,7 +549,14 @@ function buildTargetMatrix(spec) {
     const suffix = entry.abi
       ? `${entry.os}-${entry.arch}-${entry.abi}`
       : `${entry.os}-${entry.arch}`;
-    const targetId = entry.id ?? `${baseId}-${suffix}`;
+    // Preserve the scoped `<scope>/` prefix: `<scope>/<name>-<os>-<arch>[-<abi>]`.
+    const targetSuffix = `-${suffix}`;
+    const baseSlash = baseId.indexOf("/");
+    const derivedTargetId =
+      baseSlash === -1
+        ? `${baseId}${targetSuffix}`
+        : `${baseId.slice(0, baseSlash + 1)}${baseId.slice(baseSlash + 1)}${targetSuffix}`;
+    const targetId = entry.id ?? derivedTargetId;
     const targetName =
       entry.name ??
       (entry.abi

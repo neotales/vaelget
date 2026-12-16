@@ -6,7 +6,7 @@ export default defineTargetMatrix((ctx) => {
   return {
     schemaVersion: 1,
     package: {
-      id: "vael-cli",
+      id: "neotales/vael-cli",
       name: "Vael CLI",
       version,
       description:

@@ -49,13 +49,16 @@ fn target_parsing_preserves_scoped_and_exact_versions() {
 
 #[test]
 fn package_id_validation() {
-    assert!(PackageId::new("hello-world_1.0").is_ok());
-    assert!(PackageId::new(".hidden").is_err());
-    assert!(PackageId::new("-dash").is_err());
-    assert!(PackageId::new("a..b").is_err());
-    assert!(PackageId::new("BadCase").is_err());
-    assert!(PackageId::new("con").is_err());
-    assert!(PackageId::new("nul").is_err());
+    assert!(PackageId::new("neotales/hello-world_1.0").is_ok());
+    assert!(PackageId::new("hello-world_1.0").is_err());
+    assert!(PackageId::new("neotales/.hidden").is_err());
+    assert!(PackageId::new("neotales/-dash").is_err());
+    assert!(PackageId::new("neotales/a..b").is_err());
+    assert!(PackageId::new("Neotales/hello").is_err());
+    assert!(PackageId::new("neotales/BadCase").is_err());
+    assert!(PackageId::new("con/hello").is_err());
+    assert!(PackageId::new("neotales/nul").is_err());
+    assert!(PackageId::new("a/b/c").is_err());
 }
 
 #[test]

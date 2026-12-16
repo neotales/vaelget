@@ -15,7 +15,7 @@ Package discovery checks `vpkg.vts`, `vpkg.ts`, `vpkg.mts`, `vpkg.vjs`, `vpkg.js
 
 ## Write package and machine configs
 
-Package configs can use `defineConfig`, `defineBundle`, `defineTargetMatrix`, or `defineExternalReleases`. Machine configs can use `defineMachineConfig`. `definePackages` creates a machine package section for an embedded host config:
+Package configs use scoped package IDs (`<scope>/<name>`), and can declare proposed `package.aliases` and search `package.tags`. Configs can use `defineConfig`, `defineBundle`, `defineTargetMatrix`, or `defineExternalReleases`. Machine configs can use `defineMachineConfig`. `definePackages` creates a machine package section for an embedded host config:
 
 `sourceMatrix(entries, options)` builds deterministic `[[sources]]` arrays for `kind = "external"` manifests from an object keyed by target triple (`"linux-x86_64"`, `"linux-x86_64-musl"`, `"windows-x86_64"`, ...) or an array of target entries. Options can be plain values or `(target, entry) => value` callbacks: `github` auto-wires `{ repo, tag, asset }` from `entry.asset` when `entry.url` is absent, `url`, `format` (defaults to `"zip"` on Windows and `"tar.gz"` elsewhere unless `defaultArchiveFormat: false`), `stripComponents`/`strip_components`, `verifyBin`/`verify_bin`, `extract`, `allowRelativeSymlinks`/`allow_relative_symlinks`, `omitAbi` (for example `["musl"]` to make that entry an ABI-less Linux fallback), and a `map(source, target, entry)` escape hatch. Per-entry fields always override shared `options` (including callback results); options act as defaults and fallbacks.
 
@@ -25,14 +25,14 @@ Package configs can use `defineConfig`, `defineBundle`, `defineTargetMatrix`, or
 import { definePackages } from "vaelget:config";
 
 export default definePackages([
-  "ripgrep",
-  { id: "jq", provider: "brew", os: "macos" },
+  "acme/ripgrep",
+  { id: "acme/jq", provider: "brew", package: "jq", os: "macos" },
 ]);
 ```
 
 Pure host-config files support a default object, a default `definePackages(...)` or `defineMachineConfig(...)` call, and named exports such as `packages`, `vaelget`, or `tools`. `vget apply`, `vget validate`, and `vget render` can extract a section with `--section`. The parser ignores unrelated host keys outside the selected section and rejects unknown fields inside it. See [desired-state section extraction](desired-state.md#extract-a-section-from-a-host-config).
 
-Use `vget init --format vts|ts|vjs|js|toml|yaml` to create a package config. Use `vget types` to print TypeScript declarations. Use `vget render` to emit JSON, TOML, or YAML.
+Use `vget init --format vts|ts|vjs|js|toml|yaml` to create a package config (omitting `--id` derives a `local/<sanitized-dir>` ID). Use `vget types` to print TypeScript declarations. Use `vget render` to emit JSON, TOML, or YAML.
 
 ## Pass host-evaluated config to Rust
 

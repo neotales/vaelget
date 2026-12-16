@@ -123,11 +123,11 @@ fn bundle_is_atomic_and_manifest_is_removed() {
     let dir = tempdir().unwrap();
     let db = dir.path().join("bundle.sqlite");
     let mut store = StateStore::open(&db).unwrap();
-    let id = PackageId::new("app").unwrap();
+    let id = PackageId::new("neotales/app").unwrap();
     let scope = InstallScope::User;
     let mut bundle = InstallBundleCommit {
         package: InstalledPackage {
-            id: "app".into(),
+            id: "neotales/app".into(),
             scope,
             version: "1".into(),
             kind: "package".into(),
@@ -144,15 +144,15 @@ fn bundle_is_atomic_and_manifest_is_removed() {
         }],
         manifest_toml: Some("old manifest".into()),
         dependencies: vec![InstalledDependency {
-            package_id: "app".into(),
+            package_id: "neotales/app".into(),
             scope,
-            dep_id: "dep".into(),
+            dep_id: "neotales/dep".into(),
             version_req: None,
             optional: false,
         }],
         explicit: false,
         uninstall_script: Some(StoredUninstallScript {
-            package_id: "app".into(),
+            package_id: "neotales/app".into(),
             scope,
             script_rel_path: "uninstall.js".into(),
             script_sha256: "old".into(),
@@ -174,7 +174,7 @@ fn bundle_is_atomic_and_manifest_is_removed() {
     bundle.package.version = "2".into();
     bundle.artifacts[0].path = "new".into();
     bundle.manifest_toml = Some("new manifest".into());
-    bundle.dependencies[0].dep_id = "new-dep".into();
+    bundle.dependencies[0].dep_id = "neotales/new-dep".into();
     bundle.explicit = true;
     assert!(store.record_install_bundle(&bundle).is_err());
     assert_eq!(store.get_installed(&id, scope).unwrap(), Some(old.package));
@@ -254,7 +254,7 @@ fn dependency_orphans_and_uninstall_script_cleanup() {
     let dir = tempdir().unwrap();
     let mut store = StateStore::open(dir.path().join("state.sqlite")).unwrap();
     let scope = InstallScope::User;
-    let ids: Vec<_> = ["a", "b", "c"]
+    let ids: Vec<_> = ["neotales/a", "neotales/b", "neotales/c"]
         .into_iter()
         .map(|s| PackageId::new(s).unwrap())
         .collect();
@@ -298,7 +298,7 @@ fn dependency_orphans_and_uninstall_script_cleanup() {
     );
     assert!(store.find_orphaned_packages(scope).unwrap().is_empty());
     let script = StoredUninstallScript {
-        package_id: "a".into(),
+        package_id: "neotales/a".into(),
         scope,
         script_rel_path: "scripts/uninstall.js".into(),
         script_sha256: "hash".into(),
@@ -329,7 +329,7 @@ fn dependency_orphans_and_uninstall_script_cleanup() {
 fn project_scope_standard_and_side_by_side_records_roundtrip() {
     let dir = tempdir().unwrap();
     let mut store = StateStore::open(dir.path().join("project.sqlite")).unwrap();
-    let id = PackageId::new("project-tool").unwrap();
+    let id = PackageId::new("neotales/project-tool").unwrap();
     let package = InstalledPackage {
         id: id.as_str().into(),
         scope: InstallScope::Project,
@@ -427,7 +427,7 @@ fn installed_package_journal_and_cleanup() {
     let dir = tempdir().unwrap();
     let db = dir.path().join("state.sqlite");
     let mut store = StateStore::open(&db).unwrap();
-    let id = PackageId::new("hello-app").unwrap();
+    let id = PackageId::new("neotales/hello-app").unwrap();
 
     let pkg = InstalledPackage {
         id: id.as_str().into(),
@@ -537,11 +537,11 @@ fn removal_rolls_back_all_metadata_on_failure() {
     let db = dir.path().join("state.sqlite");
     let mut store = StateStore::open(&db).unwrap();
     let scope = InstallScope::User;
-    let id = PackageId::new("a").unwrap();
+    let id = PackageId::new("neotales/a").unwrap();
     store
         .record_install(
             &InstalledPackage {
-                id: "a".into(),
+                id: "neotales/a".into(),
                 scope,
                 version: "1".into(),
                 kind: "package".into(),
@@ -557,9 +557,9 @@ fn removal_rolls_back_all_metadata_on_failure() {
             &id,
             scope,
             &[InstalledDependency {
-                package_id: "a".into(),
+                package_id: "neotales/a".into(),
                 scope,
-                dep_id: "b".into(),
+                dep_id: "neotales/b".into(),
                 version_req: None,
                 optional: false,
             }],
@@ -579,7 +579,7 @@ fn side_by_side_versions_journal_roundtrip_and_activation() {
     let dir = tempdir().unwrap();
     let db = dir.path().join("versions.sqlite");
     let mut store = StateStore::open(&db).unwrap();
-    let id = PackageId::new("rg").unwrap();
+    let id = PackageId::new("neotales/rg").unwrap();
 
     let v1 = InstalledVersion {
         id: id.as_str().into(),
@@ -716,7 +716,7 @@ fn open_read_only_inspects_versions_and_never_creates_or_migrates() {
     // 3. Read-only access on v5 DB returns installed packages and side-by-side versions,
     // while refusing writes.
     let v5_db = dir.path().join("v5.sqlite");
-    let id = PackageId::new("node").unwrap();
+    let id = PackageId::new("neotales/node").unwrap();
     {
         let mut store = StateStore::open(&v5_db).unwrap();
         store
@@ -778,7 +778,7 @@ fn open_read_only_inspects_versions_and_never_creates_or_migrates() {
             store
                 .record_install(
                     &InstalledPackage {
-                        id: "legacy".into(),
+                        id: "neotales/legacy".into(),
                         scope: InstallScope::User,
                         version: "1.0.0".into(),
                         kind: "package".into(),
@@ -823,7 +823,7 @@ fn open_read_only_inspects_versions_and_never_creates_or_migrates() {
         let installed =
             InstallJournal::list_installed_packages(&ro_legacy, Some(InstallScope::User)).unwrap();
         assert_eq!(installed.len(), 1);
-        assert_eq!(installed[0].id, "legacy");
+        assert_eq!(installed[0].id, "neotales/legacy");
         assert!(ro_legacy.list_versions(None, None).unwrap().is_empty());
         drop(ro_legacy);
 

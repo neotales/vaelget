@@ -26,7 +26,7 @@ fn packs_inspects_and_verifies_vpkg_deterministically() {
 schema_version = 1
 
 [package]
-id = "hello-vpkg"
+id = "neotales/hello-vpkg"
 name = "Hello Vpkg"
 version = "0.1.0"
 kind = "package"
@@ -51,7 +51,7 @@ script = "scripts/install.js"
     assert_eq!(meta_a.sha256, meta_b.sha256, "builds must be reproducible");
 
     let info = inspect(&vpkg_a).unwrap();
-    assert_eq!(info.manifest.package.id.as_str(), "hello-vpkg");
+    assert_eq!(info.manifest.package.id.as_str(), "neotales/hello-vpkg");
     assert!(info.checksums.contains_key("bin/hello"));
     assert!(info.checksums.contains_key("files/assets/note.txt"));
 
@@ -73,7 +73,7 @@ fn rejects_case_insensitive_path_collisions_in_vpkg() {
     let manifest = br#"
 schema_version = 1
 [package]
-id = "collide"
+id = "neotales/collide"
 name = "Collide"
 version = "0.1.0"
 kind = "package"
@@ -118,7 +118,7 @@ fn rejects_decompression_bomb_in_inspect_and_extract() {
         r#"
 schema_version = 1
 [package]
-id = "bomb-test"
+id = "neotales/bomb-test"
 version = "0.1.0"
 "#,
     )
@@ -146,7 +146,7 @@ fn builder_matches_pack_and_supports_streaming_bytes_and_reader() {
 schema_version = 1
 
 [package]
-id = "builder-app"
+id = "neotales/builder-app"
 name = "Builder App"
 version = "1.2.3"
 kind = "package"
@@ -178,7 +178,10 @@ script = "scripts/install.js"
 
     let info_bytes = inspect_bytes(&bytes).unwrap();
     assert!(!info_bytes.is_manifest_only());
-    assert_eq!(info_bytes.manifest.package.id.as_str(), "builder-app");
+    assert_eq!(
+        info_bytes.manifest.package.id.as_str(),
+        "neotales/builder-app"
+    );
     assert!(info_bytes.checksums.contains_key("bin/built"));
 
     let info_reader = inspect_reader(Cursor::new(&bytes)).unwrap();
@@ -210,7 +213,10 @@ script = "scripts/install.js"
     let (mem_bytes, mem_meta) = mem_builder.build_bytes().unwrap();
     let mem_info = inspect_bytes(&mem_bytes).unwrap();
     assert_eq!(mem_info.archive_sha256, mem_meta.sha256);
-    assert_eq!(mem_info.manifest.package.id.as_str(), "builder-app");
+    assert_eq!(
+        mem_info.manifest.package.id.as_str(),
+        "neotales/builder-app"
+    );
 
     // files/bin/... is rejected in both VpkgBuilder and directory pack().
     assert!(
@@ -238,7 +244,7 @@ fn packs_and_extracts_manifest_only_external_and_meta_vpkg() {
 schema_version = 1
 
 [package]
-id = "ext-tool"
+id = "neotales/ext-tool"
 name = "External Tool"
 version = "0.5.0"
 kind = "external"
@@ -281,7 +287,7 @@ script = "scripts/install.js"
 schema_version = 1
 
 [package]
-id = "meta-bundle"
+id = "neotales/meta-bundle"
 name = "Meta Bundle"
 version = "2.0.0"
 kind = "meta"
@@ -289,7 +295,7 @@ kind = "meta"
 [[targets]]
 os = "linux"
 arch = "x86_64"
-package = "ext-tool"
+package = "neotales/ext-tool"
 "#,
     )
     .unwrap();
@@ -320,7 +326,7 @@ fn packs_single_binary_without_manifest_file() {
     let out_vpkg = tmp.path().join("mycli.vpkg");
     let meta = pack_binary(
         &bin_file,
-        PackageId::new("mycli").unwrap(),
+        PackageId::new("neotales/mycli").unwrap(),
         "0.3.0",
         None,
         &out_vpkg,
@@ -329,7 +335,7 @@ fn packs_single_binary_without_manifest_file() {
     assert_eq!(meta.file_count, 1);
 
     let info = inspect(&out_vpkg).unwrap();
-    assert_eq!(info.manifest.package.id.as_str(), "mycli");
+    assert_eq!(info.manifest.package.id.as_str(), "neotales/mycli");
     assert_eq!(info.manifest.package.version, "0.3.0");
     assert!(info.manifest.install.bin.is_some());
     assert!(info.checksums.contains_key("bin/mycli"));
@@ -342,7 +348,7 @@ fn declared_payload_and_signature_sidecar() {
     let mut builder = VpkgBuilder::from_toml(
         r#"
 [package]
-id = "signed"
+id = "neotales/signed"
 version = "1.0.0"
 [install]
 bin = "bin/app"
@@ -373,8 +379,7 @@ fn pack_validates_platform_filtered_bins_and_windows_fallback() {
     let tmp = tempdir().unwrap();
     let src = tmp.path().join("src");
     fs::create_dir_all(src.join("bin")).unwrap();
-    let manifest =
-        "[package]\nid = \"tool\"\nversion = \"1.0.0\"\n[[install.bins]]\nsrc = \"tool\"\n";
+    let manifest = "[package]\nid = \"neotales/tool\"\nversion = \"1.0.0\"\n[[install.bins]]\nsrc = \"tool\"\n";
     fs::write(src.join("vpkg.toml"), manifest).unwrap();
     fs::write(src.join("bin/tool.exe"), b"windows").unwrap();
     pack(&src, &tmp.path().join("windows.vpkg")).unwrap();
@@ -406,7 +411,7 @@ fn pack_validates_filtered_payloads_across_categories() {
         src.join("vpkg.toml"),
         r#"
 [package]
-id = "filtered-cross-category"
+id = "neotales/filtered-cross-category"
 version = "1.0.0"
 [[install.bins]]
 src = "tool"
@@ -431,7 +436,7 @@ fn pack_requires_unfiltered_copy_dirs_and_a_matching_filtered_payload() {
         src.join("vpkg.toml"),
         r#"
 [package]
-id = "missing-copy-dir"
+id = "neotales/missing-copy-dir"
 version = "1.0.0"
 [[install.copy_dirs]]
 src = "missing"
@@ -446,7 +451,7 @@ dest = "missing"
         src.join("vpkg.toml"),
         r#"
 [package]
-id = "filtered-missing"
+id = "neotales/filtered-missing"
 version = "1.0.0"
 [[install.bins]]
 src = "missing-bin"
@@ -474,20 +479,20 @@ fn canonical_vpkg_json_packs_from_yaml_and_rejects_dual_manifests() {
     fs::write(yaml_src.join("bin/demo"), b"#!/bin/sh\necho hi\n").unwrap();
     fs::write(
         yaml_src.join("vpkg.yaml"),
-        "schema_version: 1\npackage:\n  id: yaml-demo\n  version: 1.0.0\ninstall:\n  bin: bin/demo\n",
+        "schema_version: 1\npackage:\n  id: neotales/yaml-demo\n  version: 1.0.0\ninstall:\n  bin: bin/demo\n",
     )
     .unwrap();
 
     let vpkg_path = tmp.path().join("yaml-demo.vpkg");
     let meta = pack(&yaml_src, &vpkg_path).unwrap();
-    assert_eq!(meta.id, PackageId::new("yaml-demo").unwrap());
+    assert_eq!(meta.id, PackageId::new("neotales/yaml-demo").unwrap());
     let inspected = inspect(&vpkg_path).unwrap();
     assert!(inspected.entries.contains(&"vpkg.json".to_owned()));
     assert!(!inspected.entries.contains(&"vpkg.toml".to_owned()));
 
     let stage = tmp.path().join("stage");
     let unpacked = verify_and_extract(&vpkg_path, Some(&meta.sha256), &stage).unwrap();
-    assert_eq!(unpacked.manifest.package.id.as_str(), "yaml-demo");
+    assert_eq!(unpacked.manifest.package.id.as_str(), "neotales/yaml-demo");
     assert_eq!(unpacked.bin_files, vec!["demo"]);
 
     // Builder::from_manifest_json directly works cleanly too.
@@ -506,8 +511,8 @@ fn canonical_vpkg_json_packs_from_yaml_and_rejects_dual_manifests() {
     );
 
     // Manually crafted archive containing both vpkg.json and vpkg.toml must fail closed.
-    let json_bytes = br#"{"schema_version":1,"package":{"id":"dual","version":"1.0.0"}}"#;
-    let toml_bytes = b"[package]\nid = \"dual\"\nversion = \"1.0.0\"\n";
+    let json_bytes = br#"{"schema_version":1,"package":{"id":"neotales/dual","version":"1.0.0"}}"#;
+    let toml_bytes = b"[package]\nid = \"neotales/dual\"\nversion = \"1.0.0\"\n";
     let checksums = format!(
         "{}  vpkg.json\n{}  vpkg.toml\n",
         sha256_hex(json_bytes),
@@ -550,7 +555,7 @@ fn packs_extensionless_bins_when_windows_exe_cmd_or_bat_exists() {
         fs::write(src.join(format!("bin/tool{ext}")), b"@echo off\r\n").unwrap();
         fs::write(
             src.join("vpkg.toml"),
-            "[package]\nid = \"winpkg\"\nversion = \"1.0.0\"\n[install]\nbin = \"bin/tool\"\n",
+            "[package]\nid = \"neotales/winpkg\"\nversion = \"1.0.0\"\n[install]\nbin = \"bin/tool\"\n",
         )
         .unwrap();
         let out = tmp.path().join("winpkg.vpkg");
@@ -576,7 +581,7 @@ fn packs_package_with_copy_dir_dot_and_app_trampoline_bins() {
         src.join("vpkg.toml"),
         r#"schema_version = 1
 [package]
-id = "demo-rt"
+id = "neotales/demo-rt"
 version = "1.0.0"
 
 [[install.copy_dirs]]
@@ -607,7 +612,7 @@ src = "app:bin/demo-rt"
         empty_src.join("vpkg.toml"),
         r#"schema_version = 1
 [package]
-id = "empty-rt"
+id = "neotales/empty-rt"
 version = "1.0.0"
 
 [[install.copy_dirs]]

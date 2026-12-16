@@ -1,7 +1,7 @@
 schema_version = 1
 
 [machine]
-id = "developer-workstation"
+id = "machine/developer-workstation"
 name = "Developer workstation"
 description = "Illustrative workstation packages; publish these IDs to your registry first."
 
@@ -14,30 +14,30 @@ name = "workstation"
 location = "./registry"
 
 [[packages]]
-id = "git"
+id = "acme/git"
 ensure = "present"
 scope = "machine"
 reboot = "if_required"
 
 [[packages]]
-id = "editor"
+id = "acme/editor"
 ensure = "latest"
 scope = "user"
-depends_on = ["git"]
+depends_on = ["acme/git"]
 
 [[packages]]
-id = "project-toolchain"
+id = "acme/project-toolchain"
 ensure = "present"
 scope = "project"
-depends_on = ["git"]
+depends_on = ["acme/git"]
 
 [[packages]]
-id = "windows-driver"
+id = "acme/windows-driver"
 scope = "machine"
 os = ["windows"]
 reboot = "required"
 
 [[packages]]
-id = "legacy-editor"
+id = "acme/legacy-editor"
 ensure = "absent"
 scope = "user"

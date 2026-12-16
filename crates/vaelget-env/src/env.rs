@@ -264,7 +264,7 @@ pub fn resolve_scope_env_with_env(
             scope,
             os,
             bases,
-            &PackageId::new("vget")?,
+            &PackageId::new("neotales/vget")?,
             sandbox_root,
             project_root,
         )?;
