@@ -1,6 +1,6 @@
 [package]
 name = "vaelget-pm"
-description = "Universal OS package manager CLI powered by rs-ospm and Neoget config/state foundations"
+description = "Universal OS package manager CLI powered by rs-ospm and Vaelget config/state foundations"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

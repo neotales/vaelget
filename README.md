@@ -4,7 +4,27 @@ Vaelget installs native `.vpkg` applications and applies desired package state a
 
 ## Quick start
 
-Install the two binaries from their separate crates:
+### Prebuilt binaries
+
+Each release archive ships both `vget` and `vpm`.
+
+Linux, macOS, or Git Bash:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelget/prototypes/install.sh | bash
+```
+
+Windows (PowerShell 5.1+ or PowerShell 7+):
+
+```powershell
+irm https://raw.githubusercontent.com/vaelworks/vaelget/prototypes/install.ps1 | iex
+```
+
+The installer downloads over HTTPS, verifies `SHA256SUMS.txt` before extraction, and installs into `~/.local/bin` on Linux and macOS or `%LOCALAPPDATA%\Programs\bin` on Windows. It honours `VAELGET_INSTALL_DIR` and `XDG_BIN_HOME`. Use `--check` / `--self-test` (`-Check` / `-SelfTest` in PowerShell) to print the selected archive or run offline checksum and archive-safety checks.
+
+### From source
+
+With a Rust toolchain:
 
 ```sh
 cargo install vaelget      # installs the native package manager: vget
