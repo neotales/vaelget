@@ -53,11 +53,16 @@ jobs:
           git fetch --force --no-tags origin "+refs/tags/${TAG}:refs/tags/${TAG}"
           test "$(git cat-file -t "${TAG}")" = "tag"
           test "$(git rev-parse "${TAG}^{commit}")" = "${GITHUB_SHA}"
-          git fetch --no-tags origin \
-            "+refs/heads/dev:refs/remotes/origin/dev" \
-            "+refs/heads/prototypes:refs/remotes/origin/prototypes"
-          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/dev \
-               && ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/prototypes; then
+          ancestor_ok=0
+          for branch in dev prototypes; do
+            if git ls-remote --exit-code --heads origin "${branch}" >/dev/null 2>&1; then
+              git fetch --no-tags origin "+refs/heads/${branch}:refs/remotes/origin/${branch}"
+              if git merge-base --is-ancestor "${GITHUB_SHA}" "origin/${branch}"; then
+                ancestor_ok=1
+              fi
+            fi
+          done
+          if [ "${ancestor_ok}" -ne 1 ]; then
             echo "${GITHUB_SHA} is not an ancestor of origin/dev or origin/prototypes" >&2
             exit 1
           fi
