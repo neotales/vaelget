@@ -15,6 +15,47 @@ use crate::compiler::matches_target;
 use crate::schema::{PackageKind, VaelManifest};
 use crate::script_modules::{is_privileged_script_module, validate_script_module};
 
+/// Returns `true` for characters that must never reach a terminal unescaped.
+///
+/// This covers C0/C1 control characters (including ESC, CR, LF, BEL, BS, TAB, DEL, and
+/// 8-bit CSI), Unicode bidirectional overrides/isolates/embeddings/marks, and Unicode line
+/// or paragraph separators.
+fn is_terminal_unsafe(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{2028}'
+                | '\u{2029}'
+        )
+}
+
+/// Escapes terminal control and bidi-override characters in untrusted text.
+///
+/// Bytes `<= 0xFF` are rendered as `\xNN` (for example `\x1b`, `\x07`, `\x9b`); higher
+/// code points are rendered as `\u{NNNN}` (for example `\u{202e}`). All normal printable
+/// Unicode characters are preserved unchanged. The output is deterministic and fail-closed.
+pub fn sanitize_terminal_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if is_terminal_unsafe(ch) {
+            let code = u32::from(ch);
+            if code <= 0xFF {
+                let _ = write!(out, "\\x{code:02x}");
+            } else {
+                let _ = write!(out, "\\u{{{code:04x}}}");
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Relative privilege/impact level of a manifest demand item.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -183,33 +224,54 @@ impl DemandsReport {
         self.highest_risk == DemandRisk::High
     }
 
-    /// Formats a clear multi-line report for terminal review (`vget demands`, `plan`, `install`).
+    /// Formats a clear multi-line plain-text report for terminal review (`vget demands`,
+    /// `plan`, `install`). Uses aligned columns and emits no ANSI escape sequences.
     pub fn format_human(&self) -> String {
         let mut out = String::new();
+        let package_id = sanitize_terminal_text(self.package_id.as_str());
+        let version = sanitize_terminal_text(&self.version);
+        let target = sanitize_terminal_text(&self.target.to_string());
+        let _ = writeln!(out, "Demands for {package_id} {version}");
         let _ = writeln!(
             out,
-            "Demands for {} {} [scope: {}, target: {}, max risk: {}]:",
-            self.package_id,
-            self.version,
+            "  {:<5}  {} · {}",
+            "Scope",
             self.scope.display_label(),
-            self.target,
-            self.highest_risk.as_str()
+            target
         );
+        let _ = writeln!(
+            out,
+            "  {:<5}  {}",
+            "Risk",
+            self.highest_risk.as_str().to_uppercase()
+        );
+        out.push('\n');
+
+        let cat_width = self
+            .items
+            .iter()
+            .map(|item| item.category.label().len())
+            .max()
+            .unwrap_or(8)
+            .clamp(8, 18);
+        let detail_indent = 2 + 6 + 2 + cat_width + 2;
         for item in &self.items {
-            let tag = if item.declared {
-                "declared"
-            } else {
-                "inferred"
-            };
+            let inferred = if item.declared { "" } else { " (inferred)" };
+            let category = sanitize_terminal_text(item.category.label());
+            let summary = sanitize_terminal_text(&item.summary);
+            let detail = sanitize_terminal_text(&item.detail);
             let _ = writeln!(
                 out,
-                "  - [{}] {}: {} ({}; {})",
+                "  {:<6}  {:<width$}  {}{}",
                 item.risk.as_str().to_uppercase(),
-                item.category.label(),
-                item.summary,
-                item.detail,
-                tag
+                category,
+                summary,
+                inferred,
+                width = cat_width
             );
+            if !item.detail.is_empty() && item.detail != item.summary {
+                let _ = writeln!(out, "{:indent$}{}", "", detail, indent = detail_indent);
+            }
         }
         out
     }
@@ -711,5 +773,80 @@ fn weekday_label(weekday: u8) -> &'static str {
         5 => "Friday",
         6 => "Saturday",
         _ => "Unknown",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vaelget_core::{InstallScope, PackageId, TargetArch, TargetOs, TargetTriple};
+
+    const HOSTILE_SUMMARY: &str =
+        "safe \x1b[32mfake\x1b[0m \x1b]0;title\x07 \u{009B}2J\r\n  LOW  scope  safe \u{202E}evil";
+    const HOSTILE_DETAIL: &str = "detail \x1b[31mred\x1b[0m\u{202E}";
+
+    fn assert_no_raw_terminal_controls(output: &str) {
+        for forbidden in [
+            '\x1b', '\x07', '\u{009B}', '\r', '\u{202E}', '\u{2028}', '\u{2029}',
+        ] {
+            assert!(
+                !output.contains(forbidden),
+                "raw control U+{:04X} leaked into output:\n{output}",
+                u32::from(forbidden)
+            );
+        }
+    }
+
+    fn hostile_report() -> DemandsReport {
+        DemandsReport {
+            package_id: PackageId::new("acme/tool").unwrap(),
+            version: "1.0.0\x1b[2K\u{202E}".to_owned(),
+            scope: InstallScope::User,
+            target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
+            items: vec![DemandItem {
+                category: DemandCategory::Network,
+                risk: DemandRisk::Medium,
+                summary: HOSTILE_SUMMARY.to_owned(),
+                detail: HOSTILE_DETAIL.to_owned(),
+                declared: true,
+            }],
+            highest_risk: DemandRisk::Medium,
+        }
+    }
+
+    #[test]
+    fn sanitize_terminal_text_escapes_controls_and_preserves_unicode() {
+        let escaped = sanitize_terminal_text(
+            "a\x1b[32mb\x07c\u{009B}2Jd\re\nf\tg\x7fh\u{202E}i\u{202D}j\u{2066}k\u{2028}l\u{2029}m",
+        );
+        assert_eq!(
+            escaped,
+            "a\\x1b[32mb\\x07c\\x9b2Jd\\x0de\\x0af\\x09g\\x7fh\\u{202e}i\\u{202d}j\\u{2066}k\\u{2028}l\\u{2029}m"
+        );
+        assert_eq!(
+            sanitize_terminal_text("café · `code` Software\\NeoTales\\AdvancedVpkg"),
+            "café · `code` Software\\NeoTales\\AdvancedVpkg"
+        );
+    }
+
+    #[test]
+    fn format_human_escapes_adversarial_manifest_fields() {
+        let rendered = hostile_report().format_human();
+        assert_no_raw_terminal_controls(&rendered);
+        assert!(rendered.contains("\\x1b[2K\\u{202e}"), "{rendered}");
+        assert!(
+            rendered.contains("\\x1b[32mfake\\x1b[0m \\x1b]0;title\\x07 \\x9b2J\\x0d\\x0a  LOW  scope  safe \\u{202e}evil"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("detail \\x1b[31mred\\x1b[0m\\u{202e}"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered
+                .lines()
+                .any(|line| line.trim_start().starts_with("LOW  scope  safe")),
+            "forged line was injected:\n{rendered}"
+        );
     }
 }

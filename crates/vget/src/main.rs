@@ -4,6 +4,7 @@
 
 mod dsc;
 mod registry_index;
+mod ui;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -13,6 +14,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use tempfile::tempdir;
+use ui::{ColorLevel, ColorMode, Role};
 use vaelget_config::{
     DemandsPolicy, FeatureFlags, FeedConfig, OFFICIAL_DEFAULT_FEED_NAME,
     OFFICIAL_DEFAULT_FEED_PUBKEY, OFFICIAL_DEFAULT_FEED_URL, PlatformEnvBases, PlatformRoots,
@@ -102,6 +104,10 @@ struct Cli {
     /// Emit machine-readable JSON output.
     #[arg(long, global = true)]
     json: bool,
+
+    /// Control ANSI color output (`auto`, `always`, `never`).
+    #[arg(long, global = true, value_enum, default_value = "auto")]
+    color: ColorMode,
 
     /// Allow `file://` URLs for external software downloads.
     #[arg(long, global = true)]
@@ -708,10 +714,11 @@ enum RegistryCmd {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let error_color = ui::stderr_color(cli.color);
     match run(cli) {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("error: {err}");
+            eprintln!("{}", ui::style_error(&err.to_string(), error_color));
             ExitCode::FAILURE
         }
     }
@@ -1217,11 +1224,16 @@ fn run_inner(
                             .map_err(|e| CoreError::Installer(e.to_string()))?
                     );
                 } else {
+                    let level = ui::stdout_color(cli.color);
+                    let pkg_id = ui::sanitize_terminal_text(&rep.version.id.to_string());
+                    let pkg_version = ui::sanitize_terminal_text(&rep.version.version.to_string());
+                    let install_dir = ui::sanitize_terminal_text(&rep.version.install_dir);
                     println!(
-                        "installed {} {} side-by-side at {} (active={})",
-                        rep.version.id,
-                        rep.version.version,
-                        rep.version.install_dir,
+                        "{} {} {} side-by-side at {} (active={})",
+                        ui::paint(level, Role::Success, "installed", true),
+                        ui::paint(level, Role::Brand, &pkg_id, true),
+                        ui::paint(level, Role::Version, &pkg_version, false),
+                        install_dir,
                         rep.version.active
                     );
                 }
@@ -1290,10 +1302,14 @@ fn run_inner(
                             .map_err(|e| CoreError::Installer(e.to_string()))?
                     );
                 } else {
+                    let level = ui::stdout_color(cli.color);
+                    let pkg_id = ui::sanitize_terminal_text(&rep.package_id.to_string());
+                    let pkg_version = ui::sanitize_terminal_text(&rep.version);
                     println!(
-                        "installed {} {} ({} artifacts)",
-                        rep.package_id,
-                        rep.version,
+                        "{} {} {} ({} artifacts)",
+                        ui::paint(level, Role::Success, "installed", true),
+                        ui::paint(level, Role::Brand, &pkg_id, true),
+                        ui::paint(level, Role::Version, &pkg_version, false),
                         rep.artifacts.len()
                     );
                 }
@@ -1325,7 +1341,14 @@ fn run_inner(
                         .map_err(|e| CoreError::Manifest(e.to_string()))?
                 );
             } else {
-                print!("{}", report.format_human());
+                print!(
+                    "{}",
+                    ui::render_demands_report(
+                        &report,
+                        &BTreeSet::new(),
+                        ui::stdout_color(cli.color)
+                    )
+                );
             }
             Ok(())
         }
@@ -1341,8 +1364,8 @@ fn run_inner(
                 let demands_report = info.manifest.demands_report(scope, &target);
                 println!(
                     "{} {} ({:?})\narchive sha256: {}\ndemands: tmp={}, services={}, env={}, machine={}, folders={}, win_registry={}\nentries ({}):",
-                    info.manifest.package.id,
-                    info.manifest.package.version,
+                    ui::sanitize_terminal_text(info.manifest.package.id.as_str()),
+                    ui::sanitize_terminal_text(&info.manifest.package.version),
                     info.manifest.package.kind,
                     info.archive_sha256,
                     info.manifest.demands.tmp,
@@ -1354,9 +1377,16 @@ fn run_inner(
                     info.entries.len()
                 );
                 for e in &info.entries {
-                    println!("  {e}");
+                    println!("  {}", ui::sanitize_terminal_text(e));
                 }
-                print!("{}", demands_report.format_human());
+                print!(
+                    "{}",
+                    ui::render_demands_report(
+                        &demands_report,
+                        &BTreeSet::new(),
+                        ui::stdout_color(cli.color)
+                    )
+                );
             }
             Ok(())
         }
@@ -1407,16 +1437,27 @@ fn run_inner(
                 let demands_report = compiled.manifest.demands_report(scope, &target);
                 println!(
                     "plan for {} {} ({}): {} actions (scope: {})",
-                    compiled.plan.package_id,
-                    compiled.plan.version,
-                    compiled.plan.target,
+                    ui::sanitize_terminal_text(&compiled.plan.package_id.to_string()),
+                    ui::sanitize_terminal_text(&compiled.plan.version),
+                    ui::sanitize_terminal_text(&compiled.plan.target.to_string()),
                     compiled.plan.actions.len(),
                     scope.display_label(),
                 );
                 for (i, act) in compiled.plan.actions.iter().enumerate() {
-                    println!("  {}. {:?}", i + 1, act);
+                    println!(
+                        "  {}. {}",
+                        i + 1,
+                        ui::sanitize_terminal_text(&format!("{act:?}"))
+                    );
                 }
-                print!("{}", demands_report.format_human());
+                print!(
+                    "{}",
+                    ui::render_demands_report(
+                        &demands_report,
+                        &BTreeSet::new(),
+                        ui::stdout_color(cli.color)
+                    )
+                );
             }
             Ok(())
         }
@@ -1665,6 +1706,7 @@ fn run_inner(
                                     &cfg.demands,
                                     &cfg.features,
                                     cli.json,
+                                    cli.color,
                                 )?;
                                 let compiled = input.prepare(dep_staging.path(), &prep_opts)?;
                                 prepared_dependencies.push((dep_staging, compiled, was_explicit));
@@ -1687,6 +1729,7 @@ fn run_inner(
                         &cfg.demands,
                         &cfg.features,
                         cli.json,
+                        cli.color,
                     )?;
                     let compiled = input.prepare(staging.path(), &prep_opts)?;
 
@@ -1696,17 +1739,19 @@ fn run_inner(
                         } else {
                             println!(
                                 "[dry-run] would install {} {} ({} actions, scope={})",
-                                compiled.plan.package_id,
-                                compiled.plan.version,
+                                ui::sanitize_terminal_text(&compiled.plan.package_id.to_string()),
+                                ui::sanitize_terminal_text(&compiled.plan.version),
                                 compiled.plan.actions.len(),
                                 scope.display_label(),
                             );
+                            let demands_report = compiled.manifest.demands_report(scope, &target);
                             print!(
                                 "{}",
-                                compiled
-                                    .manifest
-                                    .demands_report(scope, &target)
-                                    .format_human()
+                                ui::render_demands_report(
+                                    &demands_report,
+                                    &BTreeSet::new(),
+                                    ui::stdout_color(cli.color)
+                                )
                             );
                         }
                         return Ok(());
@@ -1781,11 +1826,17 @@ fn run_inner(
                         if cli.json {
                             emit_json_result(collect_json, &mut json_results, &sbs)?;
                         } else {
+                            let level = ui::stdout_color(cli.color);
+                            let pkg_id = ui::sanitize_terminal_text(&sbs.version.id.to_string());
+                            let pkg_version =
+                                ui::sanitize_terminal_text(&sbs.version.version.to_string());
+                            let install_dir = ui::sanitize_terminal_text(&sbs.version.install_dir);
                             println!(
-                                "installed {} {} side-by-side at {} (active={})",
-                                sbs.version.id,
-                                sbs.version.version,
-                                sbs.version.install_dir,
+                                "{} {} {} side-by-side at {} (active={})",
+                                ui::paint(level, Role::Success, "installed", true),
+                                ui::paint(level, Role::Brand, &pkg_id, true),
+                                ui::paint(level, Role::Version, &pkg_version, false),
+                                install_dir,
                                 sbs.version.active
                             );
                         }
@@ -1845,10 +1896,14 @@ fn run_inner(
                         if cli.json {
                             emit_json_result(collect_json, &mut json_results, &report)?;
                         } else {
+                            let level = ui::stdout_color(cli.color);
+                            let pkg_id = ui::sanitize_terminal_text(&report.package_id.to_string());
+                            let pkg_version = ui::sanitize_terminal_text(&report.version);
                             println!(
-                                "installed {} {} ({} artifacts)",
-                                report.package_id,
-                                report.version,
+                                "{} {} {} ({} artifacts)",
+                                ui::paint(level, Role::Success, "installed", true),
+                                ui::paint(level, Role::Brand, &pkg_id, true),
+                                ui::paint(level, Role::Version, &pkg_version, false),
                                 report.artifacts.len()
                             );
                         }
@@ -2193,9 +2248,12 @@ fn run_inner(
                                 }),
                             )?;
                         } else {
+                            let level = ui::stdout_color(cli.color);
+                            let id_text = ui::sanitize_terminal_text(id.as_str());
                             println!(
-                                "uninstalled {} ({} versions, {removed} artifacts removed)",
-                                id,
+                                "{} {} ({} versions, {removed} artifacts removed)",
+                                ui::paint(level, Role::Success, "uninstalled", true),
+                                ui::paint(level, Role::Brand, &id_text, true),
                                 versions.len()
                             );
                         }
@@ -2247,7 +2305,15 @@ fn run_inner(
                                 &serde_json::json!({ "package_id": id.as_str(), "version": version, "removed_artifacts": removed }),
                             )?;
                         } else {
-                            println!("uninstalled {} {} ({removed} artifacts removed)", id, ver);
+                            let level = ui::stdout_color(cli.color);
+                            let id_text = ui::sanitize_terminal_text(id.as_str());
+                            let version_text = ui::sanitize_terminal_text(ver);
+                            println!(
+                                "{} {} {} ({removed} artifacts removed)",
+                                ui::paint(level, Role::Success, "uninstalled", true),
+                                ui::paint(level, Role::Brand, &id_text, true),
+                                ui::paint(level, Role::Version, &version_text, false)
+                            );
                         }
                         return Ok(());
                     }
@@ -2361,7 +2427,13 @@ fn run_inner(
                             &serde_json::json!({ "package_id": id.as_str(), "version": version, "removed_artifacts": removed }),
                         )?;
                     } else {
-                        println!("uninstalled {} ({removed} artifacts removed)", id);
+                        let level = ui::stdout_color(cli.color);
+                        let id_text = ui::sanitize_terminal_text(id.as_str());
+                        println!(
+                            "{} {} ({removed} artifacts removed)",
+                            ui::paint(level, Role::Success, "uninstalled", true),
+                            ui::paint(level, Role::Brand, &id_text, true)
+                        );
                     }
                     Ok(())
                 };
@@ -2503,7 +2575,10 @@ fn run_inner(
                 println!("no installed packages");
             } else {
                 for item in &list {
-                    println!("{} {} ({})", item.id, item.version, item.scope);
+                    println!(
+                        "{}",
+                        ui::render_package_status(&item.id, &item.version, &item.scope.to_string())
+                    );
                 }
             }
             Ok(())
@@ -2525,12 +2600,13 @@ fn run_inner(
             } else if report.is_ok() {
                 println!(
                     "verified {} ({} files intact)",
-                    report.package_id, report.checked_files
+                    ui::sanitize_terminal_text(&report.package_id.to_string()),
+                    report.checked_files
                 );
             } else {
                 println!(
                     "verification failed for {}: missing={}, mismatched={}",
-                    report.package_id,
+                    ui::sanitize_terminal_text(&report.package_id.to_string()),
                     report.missing.len(),
                     report.mismatched.len()
                 );
@@ -2809,10 +2885,10 @@ fn run_inner(
                     for hit in hits {
                         println!(
                             "{} {} ({}) — {}",
-                            hit.id,
-                            hit.latest_version,
+                            ui::sanitize_terminal_text(hit.id.as_str()),
+                            ui::sanitize_terminal_text(&hit.latest_version),
                             hit.kind.as_str(),
-                            hit.description.unwrap_or_default()
+                            ui::sanitize_terminal_text(&hit.description.unwrap_or_default())
                         );
                     }
                 }
@@ -2914,9 +2990,18 @@ fn run_inner(
                             .map_err(|e| CoreError::Registry(e.to_string()))?
                     );
                 } else {
-                    println!("{} ({})", idx.id, idx.name);
+                    println!(
+                        "{} ({})",
+                        ui::sanitize_terminal_text(idx.id.as_str()),
+                        ui::sanitize_terminal_text(&idx.name)
+                    );
                     for v in &idx.versions {
-                        println!("  {} [{:?}] {}", v.version, v.kind, v.sha256);
+                        println!(
+                            "  {} [{:?}] {}",
+                            ui::sanitize_terminal_text(&v.version),
+                            v.kind,
+                            ui::sanitize_terminal_text(&v.sha256)
+                        );
                     }
                 }
                 Ok(())
@@ -3079,16 +3164,18 @@ fn run_inner(
                 } else {
                     println!(
                         "verified feed {} v{} (snapshot v{}, {} package(s), {} alias(es), {} tag(s), signature={})",
-                        report.name,
+                        ui::sanitize_terminal_text(&report.name),
                         report.schema_version,
                         report.snapshot_version,
                         report.package_count,
                         report.alias_count,
                         report.tag_count,
                         if report.signature_verified {
-                            report.verified_key_id.as_deref().unwrap_or("verified")
+                            ui::sanitize_terminal_text(
+                                report.verified_key_id.as_deref().unwrap_or("verified"),
+                            )
                         } else {
-                            "unsigned"
+                            "unsigned".to_owned()
                         }
                     );
                 }
@@ -3136,17 +3223,16 @@ fn run_inner(
                             .map_err(|e| CoreError::Registry(e.to_string()))?
                     );
                 } else {
+                    let level = ui::stdout_color(cli.color);
                     for row in &rows {
-                        let marker = if row["default"] == true {
-                            " (default)"
-                        } else {
-                            ""
-                        };
                         println!(
-                            "{} -> {}{}",
-                            row["name"].as_str().unwrap_or_default(),
-                            row["location"].as_str().unwrap_or_default(),
-                            marker
+                            "{}",
+                            ui::render_registry_row(
+                                row["name"].as_str().unwrap_or_default(),
+                                row["location"].as_str().unwrap_or_default(),
+                                row["default"] == true,
+                                level
+                            )
                         );
                     }
                 }
@@ -3198,8 +3284,8 @@ fn run_inner(
                 } else {
                     println!(
                         "added feed {} -> {}{}",
-                        name,
-                        location,
+                        ui::sanitize_terminal_text(name),
+                        ui::sanitize_terminal_text(location),
                         if *default { " (default)" } else { "" }
                     );
                 }
@@ -3232,7 +3318,7 @@ fn run_inner(
                         })?
                     );
                 } else {
-                    println!("removed feed {}", name);
+                    println!("removed feed {}", ui::sanitize_terminal_text(name));
                 }
                 Ok(())
             }
@@ -3257,7 +3343,7 @@ fn run_inner(
                         })?
                     );
                 } else {
-                    println!("default feed set to {}", name);
+                    println!("default feed set to {}", ui::sanitize_terminal_text(name));
                 }
                 Ok(())
             }
@@ -3724,6 +3810,7 @@ pub(crate) fn evaluate_and_confirm_demands(
     policy: &DemandsPolicy,
     features: &FeatureFlags,
     json_mode: bool,
+    color: ColorMode,
 ) -> Outcome<BTreeSet<String>> {
     if scope == InstallScope::Project
         && (manifest.demands.machine
@@ -3747,9 +3834,6 @@ pub(crate) fn evaluate_and_confirm_demands(
         ));
     }
     let report = manifest.demands_report(scope, target);
-    if !dry_run && !json_mode {
-        print!("{}", report.format_human());
-    }
 
     let mut cli_mod_set = BTreeSet::new();
     for raw in cli_accept_modules {
@@ -3850,8 +3934,12 @@ pub(crate) fn evaluate_and_confirm_demands(
     }
 
     let mut unaccepted_categories: Vec<String> = Vec::new();
-    for item in &report.items {
+    let mut unaccepted_item_indices: BTreeSet<usize> = BTreeSet::new();
+    for (index, item) in report.items.iter().enumerate() {
         if item.category == DemandCategory::ScriptModules {
+            if !unaccepted_modules.is_empty() {
+                unaccepted_item_indices.insert(index);
+            }
             continue;
         }
         if item.category == DemandCategory::Scope && item.risk == DemandRisk::Low {
@@ -3875,7 +3963,22 @@ pub(crate) fn evaluate_and_confirm_demands(
         {
             continue;
         }
+        unaccepted_item_indices.insert(index);
         unaccepted_categories.push(format!("{}: {}", item.category.label(), item.summary));
+    }
+
+    if !dry_run && !json_mode {
+        let stdout_level = ui::stdout_color(color);
+        print!(
+            "{}",
+            ui::render_demands_report(&report, &unaccepted_item_indices, stdout_level)
+        );
+        if !unaccepted_modules.is_empty() {
+            print!(
+                "{}",
+                ui::render_demands_warning(&unaccepted_modules, stdout_level)
+            );
+        }
     }
 
     if dry_run || (unaccepted_modules.is_empty() && unaccepted_categories.is_empty()) {
@@ -3884,23 +3987,18 @@ pub(crate) fn evaluate_and_confirm_demands(
 
     let stdin = io::stdin();
     if stdin.is_terminal() || interactive {
-        let mut msg = String::from("Acceptance required for package demands:\n");
-        for m in &unaccepted_modules {
-            msg.push_str(&format!("  * privileged script module: {m}\n"));
-        }
-        if !unaccepted_modules.is_empty() {
-            msg.push_str(
-                "  [WARNING] Privileged vael:* modules run with host access outside SafeRoot and are not tracked or rolled back by vaelget-state.\n",
-            );
-        }
-        for c in &unaccepted_categories {
-            msg.push_str(&format!("  * {c}\n"));
-        }
         if json_mode {
-            eprint!("{msg}Accept these demands and continue? [y/N]: ");
+            let stderr_level = ui::stderr_color(color);
+            let msg = ui::render_approval_prompt(
+                &unaccepted_modules,
+                &unaccepted_categories,
+                stderr_level,
+            );
+            eprint!("{msg}{}", ui::bold(stderr_level, ui::DEMAND_PROMPT));
             let _ = io::stderr().flush();
         } else {
-            print!("{msg}Accept these demands and continue? [y/N]: ");
+            let stdout_level = ui::stdout_color(color);
+            print!("\n{}", ui::bold(stdout_level, ui::DEMAND_PROMPT));
             let _ = io::stdout().flush();
         }
         let mut line = String::new();
@@ -3967,8 +4065,9 @@ fn approve_demand_changes(
     if cli.yes || !diff.requires_reapproval() {
         return Ok(cli.yes);
     }
+    let stderr_level = ui::stderr_color(cli.color);
     for change in demand_changes(diff) {
-        eprintln!("{change}");
+        eprintln!("{}", ui::style_demand_change(&change, stderr_level));
     }
     let accepted = policy.auto_accept_all
         || diff
@@ -4121,9 +4220,9 @@ fn handle_outdated(
         for item in results {
             println!(
                 "{} {} -> {}{}",
-                item["id"].as_str().unwrap_or_default(),
-                item["installed_version"].as_str().unwrap_or_default(),
-                item["available_version"].as_str().unwrap_or_default(),
+                ui::sanitize_terminal_text(item["id"].as_str().unwrap_or_default()),
+                ui::sanitize_terminal_text(item["installed_version"].as_str().unwrap_or_default()),
+                ui::sanitize_terminal_text(item["available_version"].as_str().unwrap_or_default()),
                 if item["reboot_required"] == true {
                     " (reboot required)"
                 } else {
@@ -4131,7 +4230,10 @@ fn handle_outdated(
                 }
             );
             for demand in item["new_demands"].as_array().into_iter().flatten() {
-                println!("  {}", demand.as_str().unwrap_or_default());
+                println!(
+                    "  {}",
+                    ui::sanitize_terminal_text(demand.as_str().unwrap_or_default())
+                );
             }
         }
     }
@@ -4287,18 +4389,35 @@ fn handle_upgrade(
     } else if results.is_empty() {
         println!("all packages up to date");
     } else {
+        let level = ui::stdout_color(cli.color);
         for item in results {
-            let prefix = if cli.dry_run {
-                "[dry-run] would upgrade "
+            let id = item["id"].as_str().unwrap_or_default();
+            let installed_version = item["installed_version"].as_str().unwrap_or_default();
+            let available_version = item["available_version"].as_str().unwrap_or_default();
+            if cli.dry_run || level == ColorLevel::None {
+                let prefix = if cli.dry_run {
+                    "[dry-run] would upgrade "
+                } else {
+                    ""
+                };
+                println!(
+                    "{prefix}{} {} -> {}",
+                    ui::sanitize_terminal_text(id),
+                    ui::sanitize_terminal_text(installed_version),
+                    ui::sanitize_terminal_text(available_version)
+                );
             } else {
-                ""
-            };
-            println!(
-                "{prefix}{} {} -> {}",
-                item["id"].as_str().unwrap_or_default(),
-                item["installed_version"].as_str().unwrap_or_default(),
-                item["available_version"].as_str().unwrap_or_default()
-            );
+                let id = ui::sanitize_terminal_text(id);
+                let installed_version = ui::sanitize_terminal_text(installed_version);
+                let available_version = ui::sanitize_terminal_text(available_version);
+                println!(
+                    "{} {} {} -> {}",
+                    ui::paint(level, Role::Success, "upgraded", true),
+                    ui::paint(level, Role::Brand, &id, true),
+                    ui::paint(level, Role::Version, &installed_version, false),
+                    ui::paint(level, Role::Version, &available_version, false)
+                );
+            }
         }
     }
     Ok(())
@@ -4441,6 +4560,7 @@ fn upgrade_to_candidate(
             &cfg.demands,
             &cfg.features,
             true,
+            cli.color,
         )?;
         let compiled = input.prepare(staging.path(), &opts)?;
         if !no_deps {
@@ -4535,6 +4655,7 @@ fn upgrade_to_candidate(
                     &cfg.demands,
                     &cfg.features,
                     true,
+                    cli.color,
                 )?;
                 let dep_compiled = dep_input.prepare(dep_staging.path(), &opts)?;
                 if !cli.dry_run {
@@ -6562,6 +6683,7 @@ pub(crate) fn uninstall_options(
             &cfg.demands,
             &cfg.features,
             cli.json,
+            cli.color,
         )?
     } else {
         BTreeSet::new()

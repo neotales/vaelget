@@ -414,6 +414,7 @@ impl CliDscExecutor<'_> {
             &cfg.demands,
             &cfg.features,
             self.cli.json,
+            self.cli.color,
         )?;
         let compiled = input.prepare(
             staging.path(),

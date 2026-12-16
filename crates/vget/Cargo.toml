@@ -17,6 +17,7 @@ name = "vget"
 path = "src/main.rs"
 
 [dependencies]
+anstyle-query = "1.1"
 clap = { version = "4", features = ["derive"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }

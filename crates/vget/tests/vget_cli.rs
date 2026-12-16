@@ -5969,3 +5969,187 @@ bins = ["bin/pkg"]
         "{stderr}"
     );
 }
+
+fn write_demand_color_manifest(dir: &std::path::Path) -> PathBuf {
+    let manifest = dir.join("color-demo.toml");
+    fs::write(
+        &manifest,
+        r#"schema_version = 1
+[package]
+id = "acme/color-demo"
+name = "Color demo"
+version = "1.2.3"
+kind = "package"
+[demands]
+network = true
+"#,
+    )
+    .unwrap();
+    manifest
+}
+
+fn strip_color_env(cmd: &mut Command) -> &mut Command {
+    cmd.env_remove("NO_COLOR")
+        .env_remove("CLICOLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env_remove("FORCE_COLOR")
+        .env_remove("COLORTERM")
+        .env_remove("WT_SESSION")
+        .env_remove("TERM_PROGRAM")
+        .env_remove("KONSOLE_VERSION")
+        .env_remove("VTE_VERSION")
+        .env_remove("TERM")
+        .env("VAELGET_DISABLE_DEFAULT_FEED", "1")
+}
+
+#[test]
+fn demands_color_modes_emit_truecolor_ansi256_and_plain_text() {
+    let tmp = tempdir().unwrap();
+    let manifest = write_demand_color_manifest(tmp.path());
+
+    // TrueColor when the terminal advertises 24-bit support.
+    let mut truecolor_cmd = Command::new(vget_bin());
+    strip_color_env(&mut truecolor_cmd);
+    let truecolor = truecolor_cmd
+        .args(["--color", "always", "demands"])
+        .arg(&manifest)
+        .env("COLORTERM", "truecolor")
+        .env("TERM", "xterm-256color")
+        .output()
+        .unwrap();
+    assert!(
+        truecolor.status.success(),
+        "truecolor demands failed: {}",
+        String::from_utf8_lossy(&truecolor.stderr)
+    );
+    let truecolor_text = String::from_utf8_lossy(&truecolor.stdout);
+    assert!(
+        truecolor_text.contains("\x1b[38;2;168;85;247m"),
+        "{truecolor_text:?}"
+    );
+    assert!(
+        truecolor_text.contains("\x1b[38;2;251;191;36m"),
+        "{truecolor_text:?}"
+    );
+
+    // 8-bit xterm-256 fallback without TrueColor capability signals.
+    let mut ansi_cmd = Command::new(vget_bin());
+    strip_color_env(&mut ansi_cmd);
+    let ansi = ansi_cmd
+        .args(["--color", "always", "demands"])
+        .arg(&manifest)
+        .env("TERM", "xterm-256color")
+        .output()
+        .unwrap();
+    assert!(
+        ansi.status.success(),
+        "ansi256 demands failed: {}",
+        String::from_utf8_lossy(&ansi.stderr)
+    );
+    let ansi_text = String::from_utf8_lossy(&ansi.stdout);
+    assert!(ansi_text.contains("\x1b[38;5;135m"), "{ansi_text:?}");
+    assert!(!ansi_text.contains("\x1b[38;2;"), "{ansi_text:?}");
+
+    // `--color never` disables escapes even when color is advertised.
+    let mut never_cmd = Command::new(vget_bin());
+    strip_color_env(&mut never_cmd);
+    let never = never_cmd
+        .args(["--color", "never", "demands"])
+        .arg(&manifest)
+        .env("COLORTERM", "truecolor")
+        .env("TERM", "xterm-256color")
+        .output()
+        .unwrap();
+    assert!(never.status.success());
+    let never_text = String::from_utf8_lossy(&never.stdout);
+    assert!(!never_text.contains("\x1b["), "{never_text:?}");
+
+    // `NO_COLOR` disables color in Auto mode for piped output.
+    let mut no_color_cmd = Command::new(vget_bin());
+    strip_color_env(&mut no_color_cmd);
+    let no_color = no_color_cmd
+        .args(["demands"])
+        .arg(&manifest)
+        .env("NO_COLOR", "1")
+        .env("COLORTERM", "truecolor")
+        .env("TERM", "xterm-256color")
+        .output()
+        .unwrap();
+    assert!(no_color.status.success());
+    let no_color_text = String::from_utf8_lossy(&no_color.stdout);
+    assert!(!no_color_text.contains("\x1b["), "{no_color_text:?}");
+    assert!(
+        no_color_text.contains("downloads external upstream artifact(s)"),
+        "{no_color_text}"
+    );
+}
+
+#[test]
+fn interactive_demand_prompt_does_not_repeat_category_listing() {
+    let tmp = tempdir().unwrap();
+    let pkg_dir = tmp.path().join("prompt-demo");
+    fs::create_dir_all(pkg_dir.join("scripts")).unwrap();
+    fs::write(
+        pkg_dir.join("scripts/install.ts"),
+        "export function install() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_dir.join("vpkg.toml"),
+        r#"schema_version = 1
+[package]
+id = "acme/prompt-demo"
+version = "1.0.0"
+kind = "package"
+[demands]
+script = true
+script_modules = ["vael:fs"]
+[install]
+script = "scripts/install.ts"
+"#,
+    )
+    .unwrap();
+
+    let root = tmp.path().join("root");
+    let mut child = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .args([
+            "--os",
+            "linux",
+            "--arch",
+            "x86_64",
+            "install",
+            "--interactive",
+        ])
+        .arg(pkg_dir.join("vpkg.toml"))
+        .env("VAELGET_DISABLE_DEFAULT_FEED", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"n\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stdout.contains("[approval required]"), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("Accept these demands and continue? [y/N]:"),
+        "{stdout}\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("Acceptance required for package demands:"),
+        "non-JSON report must not repeat category listing:\n{stdout}"
+    );
+    assert_eq!(
+        stdout.matches("privileged `vael:*` script modules").count(),
+        1,
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("  * script_modules"),
+        "category bullet list should not be repeated:\n{stdout}"
+    );
+}
