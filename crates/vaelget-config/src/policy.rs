@@ -15,7 +15,7 @@ use super::invalid;
 pub const OFFICIAL_DEFAULT_FEED_NAME: &str = "vaelget";
 /// Location of the built-in official Vaelget feed.
 pub const OFFICIAL_DEFAULT_FEED_URL: &str =
-    "https://raw.githubusercontent.com/neotales/vaelget-feed/dev/feed";
+    "https://raw.githubusercontent.com/vaelworks/vaelget-feed/dev/feed";
 /// Verification public key for the built-in official Vaelget feed.
 pub const OFFICIAL_DEFAULT_FEED_PUBKEY: &str =
     "vaelget-ed25519:82W3q2unD2L8tZpy7PZJRL5zIb3GyCMfxifLOqQnlxo=";

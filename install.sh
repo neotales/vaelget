@@ -7,7 +7,7 @@
 # extract, rejects symlinks / hardlinks / path traversal, and never edits
 # shell profiles.
 #
-#   curl -fsSL https://raw.githubusercontent.com/neotales/vaelget/prototypes/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelget/prototypes/install.sh | bash
 #   VAELGET_VERSION=v0.1.0 bash install.sh
 
 set -euo pipefail
@@ -15,8 +15,8 @@ set -f
 export LC_ALL=C
 umask 022
 
-DEFAULT_RELEASE_BASE="https://github.com/neotales/vaelget/releases/download"
-DEFAULT_LATEST_URL="https://raw.githubusercontent.com/neotales/vaelget/prototypes/latest.txt"
+DEFAULT_RELEASE_BASE="https://github.com/vaelworks/vaelget/releases/download"
+DEFAULT_LATEST_URL="https://raw.githubusercontent.com/vaelworks/vaelget/prototypes/latest.txt"
 
 MAX_TAG_LEN=80
 MAX_LATEST_BYTES=128
@@ -86,8 +86,8 @@ Environment overrides:
   VAELGET_NO_MODIFY_PATH=1  Same as --no-modify-path
 
 Examples:
-  curl -fsSL https://raw.githubusercontent.com/neotales/vaelget/prototypes/install.sh | bash
-  curl -fsSL https://raw.githubusercontent.com/neotales/vaelget/prototypes/install.sh | bash -s -- --version v0.1.0
+  curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelget/prototypes/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelget/prototypes/install.sh | bash -s -- --version v0.1.0
   VAELGET_VERSION=0.1.0 bash install.sh --check
 EOF
 }

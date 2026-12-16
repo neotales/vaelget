@@ -15,4 +15,4 @@ This crate intentionally excludes archive handling, `winreg`, `ureq`, `rusqlite`
 
 ## License
 
-MIT. Source: [neotales/vaelget](https://github.com/neotales/vaelget).
+MIT. Source: [vaelworks/vaelget](https://github.com/vaelworks/vaelget).

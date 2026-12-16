@@ -21,8 +21,8 @@ version = "0.0.0-alpha.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.100.0"
-repository = "https://github.com/neotales/vaelget"
-homepage = "https://github.com/neotales/vaelget"
+repository = "https://github.com/vaelworks/vaelget"
+homepage = "https://github.com/vaelworks/vaelget"
 authors = ["NeoTales", "x0craft"]
 
 [workspace.dependencies]

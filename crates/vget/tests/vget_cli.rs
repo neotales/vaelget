@@ -5642,6 +5642,10 @@ bins = ["bin/alpha"]
         .find(|entry| entry["name"] == "vaelget")
         .unwrap();
     assert_eq!(builtin["default"], true);
+    assert_eq!(
+        builtin["location"],
+        "https://raw.githubusercontent.com/vaelworks/vaelget-feed/dev/feed"
+    );
     let local_entry = entries
         .as_array()
         .unwrap()

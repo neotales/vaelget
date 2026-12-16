@@ -17,4 +17,4 @@ See the [OSPM provider reference](../../docs/ospm-providers.md) for provider det
 
 ## License
 
-MIT. Source: [neotales/vaelget](https://github.com/neotales/vaelget).
+MIT. Source: [vaelworks/vaelget](https://github.com/vaelworks/vaelget).
