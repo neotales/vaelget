@@ -385,6 +385,7 @@ pub fn prepare_binary(
             homepage: None,
             license: None,
             authors: Vec::new(),
+            aliases: Vec::new(),
             tags: Vec::new(),
         },
         demands: ManifestDemands::default(),

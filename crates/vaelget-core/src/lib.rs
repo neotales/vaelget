@@ -10,7 +10,12 @@ pub mod path_safety;
 pub mod signing;
 pub mod target;
 
-use std::{error::Error, fmt, str::FromStr};
+use std::{
+    error::Error,
+    fmt,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -79,37 +84,97 @@ impl fmt::Display for ProviderId {
     }
 }
 
-/// Validated Vaelget native package identifier.
+/// Validates one scoped package identity segment (`scope`, `name`, or alias).
 ///
-/// Accepts lowercase ASCII letters, digits, `-`, `_`, and `.` up to 128 bytes.
-/// Must not start with `-` or `.`, end with `.`, or contain `..`.
+/// Accepts 1..=64 lowercase ASCII letters, digits, `-`, `_`, and `.`.
+/// Rejects leading `-`/`.`, trailing `.`, `..`, and Windows reserved devices.
+fn validate_identity_segment(segment: &str, error: &'static str) -> Outcome<()> {
+    if segment.is_empty()
+        || segment.len() > 64
+        || segment.starts_with('-')
+        || segment.starts_with('.')
+        || segment.ends_with('.')
+        || segment.contains("..")
+        || !segment.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        })
+        || path_safety::is_windows_reserved_device(segment)
+    {
+        return Err(CoreError::InvalidIdentity(error));
+    }
+    Ok(())
+}
+
+/// Validated scoped Vaelget native package identifier (`<scope>/<name>`).
+///
+/// Both segments accept lowercase ASCII letters, digits, `-`, `_`, and `.` up
+/// to 64 bytes each; must not start with `-` or `.`, end with `.`, contain
+/// `..`, or match a Windows reserved device name. Exactly one `/` separates
+/// scope and name.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct PackageId(String);
 
 impl PackageId {
-    /// Validates and constructs a Vaelget package identifier.
+    /// Validates and constructs a scoped Vaelget package identifier.
     pub fn new(value: impl Into<String>) -> Outcome<Self> {
         let value = value.into();
-        if value.is_empty()
-            || value.len() > 128
-            || value.starts_with('-')
-            || value.starts_with('.')
-            || value.ends_with('.')
-            || value.contains("..")
-            || !value.bytes().all(|b| {
-                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
-            })
-            || path_safety::is_windows_reserved_device(&value)
-        {
+        let Some((scope, name)) = value.split_once('/') else {
+            return Err(CoreError::InvalidIdentity("invalid vaelget package id"));
+        };
+        if name.contains('/') {
             return Err(CoreError::InvalidIdentity("invalid vaelget package id"));
         }
+        validate_identity_segment(scope, "invalid vaelget package id")?;
+        validate_identity_segment(name, "invalid vaelget package id")?;
         Ok(Self(value))
     }
 
-    /// Returns the validated package identifier string.
+    /// Constructs a scoped package identifier from validated scope and name parts.
+    pub fn from_parts(scope: impl AsRef<str>, name: impl AsRef<str>) -> Outcome<Self> {
+        let scope = scope.as_ref();
+        let name = name.as_ref();
+        validate_identity_segment(scope, "invalid vaelget package id")?;
+        validate_identity_segment(name, "invalid vaelget package id")?;
+        Ok(Self(format!("{scope}/{name}")))
+    }
+
+    /// Returns the validated package identifier string (`<scope>/<name>`).
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Returns the scope segment before the `/`.
+    pub fn scope(&self) -> &str {
+        self.0
+            .split_once('/')
+            .map(|(scope, _)| scope)
+            .expect("validated package id always contains a scope")
+    }
+
+    /// Returns the name segment after the `/`.
+    pub fn name(&self) -> &str {
+        self.0
+            .split_once('/')
+            .map(|(_, name)| name)
+            .expect("validated package id always contains a name")
+    }
+
+    /// Returns an injective single-segment filename-safe slug.
+    ///
+    /// The slug encodes both segments as `p<scope-len>-<scope>-<name>` (for
+    /// example `jqlang/jq` becomes `p6-jqlang-jq`). Because validated
+    /// [`PackageId`] segments are non-empty ASCII `[a-z0-9._-]` strings of at
+    /// most 64 bytes, the encoding is bijective (distinct IDs never collide),
+    /// uses only pure `[a-z0-9._-]`, is letter-prefixed, and is at most 133
+    /// bytes long.
+    pub fn file_slug(&self) -> String {
+        format!("p{}-{}-{}", self.scope().len(), self.scope(), self.name())
+    }
+
+    /// Joins this package identity as nested `<base>/<scope>/<name>` directories.
+    pub fn join_relative(&self, base: &Path) -> PathBuf {
+        base.join(self.scope()).join(self.name())
     }
 }
 
@@ -130,6 +195,110 @@ impl From<PackageId> for String {
 impl fmt::Display for PackageId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// Validated Vaelget package alias (single safe segment, no `/`).
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct PackageAlias(String);
+
+impl PackageAlias {
+    /// Validates and constructs a package alias segment.
+    pub fn new(value: impl Into<String>) -> Outcome<Self> {
+        let value = value.into();
+        validate_identity_segment(&value, "invalid vaelget package alias")?;
+        Ok(Self(value))
+    }
+
+    /// Returns the validated alias string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for PackageAlias {
+    type Error = CoreError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<PackageAlias> for String {
+    fn from(value: PackageAlias) -> Self {
+        value.0
+    }
+}
+
+impl fmt::Display for PackageAlias {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for PackageAlias {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s)
+    }
+}
+
+/// Validated Vaelget package tag (`[a-z0-9]` with inner `-`, no `--`, max 32 bytes).
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct PackageTag(String);
+
+impl PackageTag {
+    /// Validates and constructs a package tag.
+    pub fn new(value: impl Into<String>) -> Outcome<Self> {
+        let value = value.into();
+        let bytes = value.as_bytes();
+        let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        if value.is_empty()
+            || value.len() > 32
+            || !bytes.first().is_some_and(|b| is_alnum(*b))
+            || !bytes.last().is_some_and(|b| is_alnum(*b))
+            || value.contains("--")
+            || !bytes.iter().all(|b| is_alnum(*b) || matches!(b, b'-'))
+        {
+            return Err(CoreError::InvalidIdentity("invalid vaelget package tag"));
+        }
+        Ok(Self(value))
+    }
+
+    /// Returns the validated tag string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for PackageTag {
+    type Error = CoreError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<PackageTag> for String {
+    fn from(value: PackageTag) -> Self {
+        value.0
+    }
+}
+
+impl fmt::Display for PackageTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for PackageTag {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s)
     }
 }
 
@@ -560,14 +729,160 @@ pub type Outcome<T> = Result<T, CoreError>;
 pub mod prelude {
     pub use super::{
         CoreError, EnvPathRoot, EnvVarOp, InstallJournal, InstallScope, InstalledVersion,
-        MemoryJournal, Outcome, PackageId, PackageIdentity, PackageTarget, ProviderId, SafeRoot,
-        TargetArch, TargetOs, TargetTriple,
+        MemoryJournal, Outcome, PackageAlias, PackageId, PackageIdentity, PackageTag,
+        PackageTarget, ProviderId, SafeRoot, TargetArch, TargetOs, TargetTriple,
     };
     #[cfg(feature = "signing")]
     pub use super::{
         FeedSignatureFile, SignatureBundle, SignatureEnvelope, SigningKeyPair, VerifyingKey,
         verify_envelope_against_keys, verify_feed_signatures,
     };
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::{PackageAlias, PackageId, PackageTag};
+    use std::path::Path;
+    use std::str::FromStr;
+
+    #[test]
+    fn scoped_package_id_validates_segments() {
+        for valid in [
+            "neotales/vaelget",
+            "a/b",
+            "my-org_1/my.pkg-name_2",
+            "scope/1234",
+        ] {
+            let id = PackageId::new(valid).unwrap();
+            assert_eq!(id.as_str(), valid);
+        }
+        let id = PackageId::from_parts("neotales", "vget").unwrap();
+        assert_eq!(id.as_str(), "neotales/vget");
+        assert_eq!(id.scope(), "neotales");
+        assert_eq!(id.name(), "vget");
+        assert_eq!(id.file_slug(), "p8-neotales-vget");
+        assert_eq!(
+            id.join_relative(Path::new("/base")),
+            Path::new("/base/neotales/vget")
+        );
+
+        for invalid in [
+            "",
+            "vaelget",
+            "neotales/",
+            "/name",
+            "neotales/vaelget/extra",
+            "Neotales/vaelget",
+            "neotales/Vaelget",
+            "-scope/name",
+            "scope/-name",
+            ".scope/name",
+            "scope/.name",
+            "scope/name.",
+            "scope/./name",
+            "scope/name..part",
+            "con/name",
+            "scope/con",
+            "scope/name with space",
+            "scope/name*x",
+            "scope\\name",
+            "scope/name;rm",
+        ] {
+            assert!(
+                PackageId::new(invalid).is_err(),
+                "expected invalid: {invalid:?}"
+            );
+        }
+        assert!(PackageId::from_parts("scope/name", "x").is_err());
+        assert!(PackageId::from_parts("scope", "name/x").is_err());
+        assert!(PackageId::from_parts("a".repeat(65), "name").is_err());
+        assert!(PackageId::from_parts("scope", "a".repeat(65)).is_err());
+        assert!(PackageId::from_parts("scope", "a".repeat(64)).is_ok());
+    }
+
+    #[test]
+    fn package_alias_validates_single_segment() {
+        for valid in ["vget", "my-alias_1.x", "a"] {
+            let alias = PackageAlias::new(valid).unwrap();
+            assert_eq!(alias.as_str(), valid);
+            assert_eq!(PackageAlias::from_str(valid).unwrap(), alias);
+        }
+        let long_valid = "a".repeat(64);
+        assert_eq!(PackageAlias::new(&long_valid).unwrap().as_str(), long_valid);
+        for invalid in [
+            "",
+            "neotales/vget",
+            "-alias",
+            ".alias",
+            "alias.",
+            "a..b",
+            "Alias",
+            "alias with space",
+            "con",
+        ] {
+            assert!(
+                PackageAlias::new(invalid).is_err(),
+                "expected invalid: {invalid:?}"
+            );
+        }
+        assert!(PackageAlias::new("a".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn file_slug_is_injective_and_well_formed() {
+        assert_eq!(
+            PackageId::new("jqlang/jq").unwrap().file_slug(),
+            "p6-jqlang-jq"
+        );
+        assert_eq!(PackageId::new("a--b/c").unwrap().file_slug(), "p4-a--b-c");
+        assert_eq!(PackageId::new("a/b--c").unwrap().file_slug(), "p1-a-b--c");
+        for (left, right) in [("a--b/c", "a/b--c"), ("a-b/c", "a/b-c"), ("a_b/c", "a/b_c")] {
+            let left = PackageId::new(left).unwrap();
+            let right = PackageId::new(right).unwrap();
+            assert_ne!(left.file_slug(), right.file_slug(), "{left} vs {right}");
+        }
+        for raw in [
+            "neotales/vaelget",
+            "jqlang/jq",
+            "a/b",
+            "my-org_1/my.pkg-name_2",
+            "a--b/c",
+            "a/b--c",
+        ] {
+            let slug = PackageId::new(raw).unwrap().file_slug();
+            assert!(
+                slug.len() <= 133
+                    && slug.as_bytes()[0].is_ascii_lowercase()
+                    && slug.bytes().all(|b| b.is_ascii_lowercase()
+                        || b.is_ascii_digit()
+                        || matches!(b, b'.' | b'_' | b'-')),
+                "unexpected slug {slug:?} for {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn package_tag_validates_syntax() {
+        for valid in ["stable", "v1", "a-b-c", "1-2-3"] {
+            let tag = PackageTag::new(valid).unwrap();
+            assert_eq!(tag.as_str(), valid);
+            assert_eq!(PackageTag::from_str(valid).unwrap(), tag);
+        }
+        let long_valid = "a".repeat(32);
+        assert_eq!(PackageTag::new(&long_valid).unwrap().as_str(), long_valid);
+        for invalid in [
+            "", "-stable", "stable-", "sta--ble", "stable_1", "stable.1", "Stable", "stable 1",
+            "stable/1",
+        ] {
+            assert!(
+                PackageTag::new(invalid).is_err(),
+                "expected invalid: {invalid:?}"
+            );
+        }
+        assert!(PackageTag::new("a".repeat(33)).is_err());
+        assert!(PackageTag::new("123").is_ok());
+        assert!(PackageTag::new("--").is_err());
+    }
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 # `.vpkg` package format
 
-A `.vpkg` file is a deterministic Zstandard-compressed GNU `tar` archive (`tar.zst`) with normalized metadata (`uid=0`, `gid=0`, `mtime=0`) and sorted entries for reproducible builds.
+A `.vpkg` file is a deterministic Zstandard-compressed GNU `tar` archive (`tar.zst`) with normalized metadata (`uid=0`, `gid=0`, `mtime=0`) and sorted entries for reproducible builds. Its embedded `vpkg.json` uses a scoped package ID (`<scope>/<name>`); default `vget pack`/`pack-bin` output filenames use `PackageId::file_slug()` (`p<scope-len>-<scope>-<name>-<ver>.vpkg`). A slug is the injective, letter-prefixed encoding `p<scope-len>-<scope>-<name>` (only `[a-z0-9._-]`, at most 133 bytes), so distinct package IDs never collide on disk.
 
 > Keep `.vpkg` archives single-target and thin. For multi-OS/arch distribution, publish separate per-target `.vpkg` archives routed through a `kind = "meta"` manifest, use `kind = "external"` per-target URLs, or generate the full matrix with `vpkg.ts`/`vpkg.vts` (`defineTargetMatrix` / `defineBundle`).
 

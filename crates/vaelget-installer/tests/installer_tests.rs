@@ -38,7 +38,12 @@ use vaelget_manifest::{ExternalSource, PermissionPreset, RegistryHive, RegistryV
 #[test]
 fn shared_slot_owner_registration_is_idempotent_and_reference_counted() {
     let temp = tempdir().unwrap();
-    let slot = temp.path().join("slot");
+    let slot = temp
+        .path()
+        .join("installs")
+        .join("neotales")
+        .join("tool")
+        .join("1.0.0");
 
     assert!(register_slot_owner(&slot, "project:a").unwrap());
     assert!(!register_slot_owner(&slot, "project:a").unwrap());
@@ -148,6 +153,7 @@ mod dsc_tests {
                 *self
                     .actions
                     .get(spec.id.as_str())
+                    .or_else(|| self.actions.get(spec.id.name()))
                     .unwrap_or(&DscStepAction::Install),
                 None,
                 spec.version.clone(),
@@ -158,9 +164,13 @@ mod dsc_tests {
             step: &DscPlannedStep,
             _: &DesiredPackageSpec,
         ) -> Outcome<DscStepResult> {
-            self.ran.borrow_mut().push(step.id.to_string());
+            self.ran.borrow_mut().push(step.id.name().to_string());
             Ok(DscStepResult {
-                reboot_required: *self.reboot.get(step.id.as_str()).unwrap_or(&false),
+                reboot_required: *self
+                    .reboot
+                    .get(step.id.as_str())
+                    .or_else(|| self.reboot.get(step.id.name()))
+                    .unwrap_or(&false),
                 reboot_reason: None,
                 detail: None,
             })
@@ -211,7 +221,7 @@ mod dsc_tests {
         MachineProfile {
             schema_version: 1,
             machine: MachineMetadata {
-                id: PackageId::new("test-machine").unwrap(),
+                id: PackageId::new("neotales/test-machine").unwrap(),
                 name: "test".into(),
                 version: None,
                 description: None,
@@ -221,6 +231,13 @@ mod dsc_tests {
             packages: specs,
         }
     }
+    fn scoped_test_id(raw: &str) -> String {
+        if raw.contains('/') {
+            raw.to_owned()
+        } else {
+            format!("neotales/{raw}")
+        }
+    }
     fn spec(
         id: &str,
         ensure: EnsureState,
@@ -228,7 +245,7 @@ mod dsc_tests {
         depends_on: &[&str],
     ) -> DesiredPackageSpec {
         DesiredPackageSpec {
-            id: PackageId::new(id).unwrap(),
+            id: PackageId::new(scoped_test_id(id)).unwrap(),
             source: DesiredPackageSource::default(),
             scope: None,
             version: None,
@@ -237,7 +254,7 @@ mod dsc_tests {
             arch: None,
             depends_on: depends_on
                 .iter()
-                .map(|s| PackageId::new(*s).unwrap())
+                .map(|s| PackageId::new(scoped_test_id(s)).unwrap())
                 .collect(),
             reboot,
             reboot_reason: None,
@@ -308,17 +325,20 @@ mod dsc_tests {
         assert!(
             plan.steps()
                 .iter()
-                .position(|s| s.id.as_str() == "first")
+                .position(|s| s.id.name() == "first")
                 .unwrap()
                 < plan
                     .steps()
                     .iter()
-                    .position(|s| s.id.as_str() == "last")
+                    .position(|s| s.id.name() == "last")
                     .unwrap()
         );
-        assert!(plan.steps().iter().any(
-            |s| s.id.as_str() == "needs-other-os" && s.action == DscStepAction::SkipOsMismatch
-        ));
+        assert!(
+            plan.steps()
+                .iter()
+                .any(|s| s.id.name() == "needs-other-os"
+                    && s.action == DscStepAction::SkipOsMismatch)
+        );
         let events = Rc::new(RefCell::new(vec![]));
         let mut store = Store {
             events: events.clone(),
@@ -396,7 +416,9 @@ mod dsc_tests {
             DscExecutionOutcome::RebootRequired { .. }
         ));
         assert_eq!(
-            store.steps.get(&PackageId::new("restart").unwrap()),
+            store
+                .steps
+                .get(&PackageId::new("neotales/restart").unwrap()),
             Some(&DscStepStatus::Completed)
         );
         assert_eq!(e.ran.borrow().as_slice(), ["before", "restart"]);
@@ -611,7 +633,11 @@ mod dsc_tests {
         let plan = plan_machine_profile(&p, &target(), &e).unwrap();
         let mut store = Store {
             plan: Some(plan),
-            steps: [(PackageId::new("install").unwrap(), DscStepStatus::Running)].into(),
+            steps: [(
+                PackageId::new("neotales/install").unwrap(),
+                DscStepStatus::Running,
+            )]
+            .into(),
             ..Default::default()
         };
         e.actions
@@ -768,7 +794,7 @@ mod dsc_tests {
         let scope_of = |id: &str| {
             plan.steps()
                 .iter()
-                .find(|s| s.id.as_str() == id)
+                .find(|s| s.id.name() == id)
                 .unwrap()
                 .scope
         };
@@ -786,7 +812,7 @@ mod dsc_tests {
             via_default
                 .steps()
                 .iter()
-                .find(|s| s.id.as_str() == "cargo-pkg")
+                .find(|s| s.id.name() == "cargo-pkg")
                 .unwrap()
                 .scope,
             InstallScope::User
@@ -902,7 +928,7 @@ fn uninstall_reports_journal_and_owner_restore_failures() {
     };
     let project = tmp.path().join("project");
     fs::create_dir_all(&project).unwrap();
-    let id = PackageId::new("dual-failure").unwrap();
+    let id = PackageId::new("neotales/dual-failure").unwrap();
     let scope = InstallScope::Project;
     let os = TargetOs::current();
     let slot = PlatformRoots::version_dir_with_project(
@@ -996,7 +1022,7 @@ fn shared_slot_upgrade_preserves_other_owner_and_uninstall_cleans_private_artifa
     let project_b = tmp.path().join("project-b");
     fs::create_dir_all(&project_a).unwrap();
     fs::create_dir_all(&project_b).unwrap();
-    let id = PackageId::new("upgrade-shared").unwrap();
+    let id = PackageId::new("neotales/upgrade-shared").unwrap();
     let scope = InstallScope::Project;
     let os = TargetOs::current();
     let owner_a = slot_owner_key(scope, Some(&project_a)).unwrap();
@@ -1135,7 +1161,7 @@ fn shared_slot_install_rejects_symlink_owners_file() {
         home: Some(temp.path().join("home")),
         ..Default::default()
     };
-    let id = PackageId::new("symlink-test").unwrap();
+    let id = PackageId::new("neotales/symlink-test").unwrap();
     let slot = PlatformRoots::version_dir_with_project(
         InstallScope::Project,
         TargetOs::current(),
@@ -1186,7 +1212,7 @@ fn shared_slot_install_rejects_symlink_owners_file() {
 fn upgrade_cleans_stale_and_rolls_back_failure() {
     use vaelget_installer::{prepare_binary, upgrade_package};
     let tmp = tempdir().unwrap();
-    let id = PackageId::new("upgrade-test").unwrap();
+    let id = PackageId::new("neotales/upgrade-test").unwrap();
     let roots = PlatformRoots::resolve(
         InstallScope::User,
         TargetOs::Linux,
@@ -1288,9 +1314,9 @@ fn upgrade_cleans_stale_and_rolls_back_failure() {
         .unwrap();
     }
     let bad_dep = vaelget_core::InstalledDependency {
-        package_id: "wrong-owner".into(),
+        package_id: "neotales/wrong-owner".into(),
         scope: InstallScope::User,
-        dep_id: "other".into(),
+        dep_id: "neotales/other".into(),
         version_req: None,
         optional: false,
     };
@@ -1358,8 +1384,8 @@ fn uninstall_script_checks_integrity_and_policy() {
         "export function uninstall(vg) {}",
     )
     .unwrap();
-    fs::write(dir.join("vpkg.toml"), "[package]\nid = \"script-test\"\nversion = \"1.0.0\"\n[install]\nuninstall_script = \"scripts/remove.js\"\n").unwrap();
-    let id = PackageId::new("script-test").unwrap();
+    fs::write(dir.join("vpkg.toml"), "[package]\nid = \"neotales/script-test\"\nversion = \"1.0.0\"\n[install]\nuninstall_script = \"scripts/remove.js\"\n").unwrap();
+    let id = PackageId::new("neotales/script-test").unwrap();
     let roots = PlatformRoots::resolve(
         InstallScope::User,
         TargetOs::current(),
@@ -1462,11 +1488,11 @@ fn uninstall_rejects_sandbox_privileges_and_actions_without_roots() {
         fs::write(
             dir.join("vpkg.toml"),
             format!(
-                "[package]\nid = \"script-policy-test\"\nversion = \"1.0.0\"\n{demands}[install]\nuninstall_script = \"scripts/remove.js\"\n"
+                "[package]\nid = \"neotales/script-policy-test\"\nversion = \"1.0.0\"\n{demands}[install]\nuninstall_script = \"scripts/remove.js\"\n"
             ),
         )
         .unwrap();
-        let id = PackageId::new("script-policy-test").unwrap();
+        let id = PackageId::new("neotales/script-policy-test").unwrap();
         let roots = PlatformRoots::resolve(
             InstallScope::User,
             TargetOs::current(),
@@ -1525,7 +1551,7 @@ fn project_scope_install_side_by_side_and_strip_dir_from_path() {
         home: Some(tmp.path().join("home")),
         ..Default::default()
     };
-    let id = PackageId::new("hello").unwrap();
+    let id = PackageId::new("neotales/hello").unwrap();
     let roots = PlatformRoots::resolve_with_project(
         InstallScope::Project,
         TargetOs::current(),
@@ -1629,7 +1655,7 @@ fn project_owners_reuse_shared_slot_and_last_uninstall_removes_it() {
     }
     let source = temp.path().join("shared-bin");
     fs::write(&source, b"shared executable").unwrap();
-    let id = PackageId::new("shared-tool").unwrap();
+    let id = PackageId::new("neotales/shared-tool").unwrap();
     let opts = PrepareOptions {
         scope: InstallScope::Project,
         ..Default::default()
@@ -1749,7 +1775,7 @@ fn shared_active_project_version_uninstall_activates_previous_version() {
     fs::create_dir_all(&project_b).unwrap();
     let source = temp.path().join("tool");
     fs::write(&source, b"tool").unwrap();
-    let id = PackageId::new("fallback-tool").unwrap();
+    let id = PackageId::new("neotales/fallback-tool").unwrap();
     let opts = PrepareOptions {
         scope: InstallScope::Project,
         ..Default::default()
@@ -1858,7 +1884,7 @@ fn shared_active_user_version_uninstall_activates_previous_version() {
     fs::create_dir_all(&project).unwrap();
     let source = temp.path().join("tool");
     fs::write(&source, b"tool").unwrap();
-    let id = PackageId::new("user-fallback-tool").unwrap();
+    let id = PackageId::new("neotales/user-fallback-tool").unwrap();
     let mut user = MemoryJournal::default();
     let mut project_journal = MemoryJournal::default();
     for version in ["1.0.0", "2.0.0"] {
@@ -1948,7 +1974,7 @@ fn project_version_move_preserves_old_slot_while_another_owner_remains() {
     fs::create_dir_all(&project_b).unwrap();
     let source = temp.path().join("tool");
     fs::write(&source, b"tool binary").unwrap();
-    let id = PackageId::new("move-tool").unwrap();
+    let id = PackageId::new("neotales/move-tool").unwrap();
     let opts = PrepareOptions {
         scope: InstallScope::Project,
         ..Default::default()
@@ -2052,7 +2078,7 @@ fn installs_verifies_and_cleanly_uninstalls_all_artifact_types() {
     fs::write(staging.join("fonts/Vael.ttf"), b"TTF-STUB").unwrap();
     fs::write(staging.join("icons/hello.svg"), b"<svg/>").unwrap();
 
-    let pkg_id = PackageId::new("hello-app").unwrap();
+    let pkg_id = PackageId::new("neotales/hello-app").unwrap();
     let roots = PlatformRoots::resolve(
         InstallScope::User,
         TargetOs::Linux,
@@ -2149,13 +2175,13 @@ fn installs_verifies_and_cleanly_uninstalls_all_artifact_types() {
     assert!(
         roots
             .get(SafeRoot::Menu)
-            .join("hello-app-hello-app.desktop")
+            .join("p8-neotales-hello-app-hello-app.desktop")
             .is_file()
     );
     assert!(
         roots
             .get(SafeRoot::Mime)
-            .join("hello-app-vhello.xml")
+            .join("p8-neotales-hello-app-vhello.xml")
             .is_file()
     );
 
@@ -2226,7 +2252,7 @@ fn nested_archive_tmp_chaining_permissions_services_and_registry_reverse_cleanly
     ]);
     fs::write(staging.join("payload.tar.gz"), &nested_tgz).unwrap();
 
-    let pkg_id = PackageId::new("advanced-app").unwrap();
+    let pkg_id = PackageId::new("neotales/advanced-app").unwrap();
     let demands = ManifestDemands {
         tmp: true,
         folders: vec![FolderDemand {
@@ -2344,13 +2370,13 @@ fn nested_archive_tmp_chaining_permissions_services_and_registry_reverse_cleanly
     assert!(
         linux_roots
             .get(SafeRoot::Services)
-            .join("vaelget-advanced-app-sync.service")
+            .join("vaelget-p8-neotales-advanced-app-sync.service")
             .is_file()
     );
     assert!(
         linux_roots
             .get(SafeRoot::Services)
-            .join("vaelget-advanced-app-sync.timer")
+            .join("vaelget-p8-neotales-advanced-app-sync.timer")
             .is_file()
     );
 
@@ -2367,7 +2393,7 @@ fn nested_archive_tmp_chaining_permissions_services_and_registry_reverse_cleanly
     assert!(
         !linux_roots
             .get(SafeRoot::Services)
-            .join("vaelget-advanced-app-sync.service")
+            .join("vaelget-p8-neotales-advanced-app-sync.service")
             .exists()
     );
 
@@ -2465,7 +2491,7 @@ fn nested_archive_tmp_chaining_permissions_services_and_registry_reverse_cleanly
     assert!(
         win_roots
             .get(SafeRoot::Services)
-            .join("vaelget-advanced-app-sync.xml")
+            .join("vaelget-p8-neotales-advanced-app-sync.xml")
             .is_file()
     );
 
@@ -2479,7 +2505,7 @@ fn nested_archive_tmp_chaining_permissions_services_and_registry_reverse_cleanly
     assert!(
         !win_roots
             .get(SafeRoot::Services)
-            .join("vaelget-advanced-app-sync.xml")
+            .join("vaelget-p8-neotales-advanced-app-sync.xml")
             .exists()
     );
 }
@@ -2494,7 +2520,7 @@ fn rollback_restores_overwritten_files_instead_of_deleting_them() {
     fs::create_dir_all(&staging).unwrap();
     fs::write(staging.join("new.conf"), b"new-content").unwrap();
 
-    let pkg_id = PackageId::new("rollback-test").unwrap();
+    let pkg_id = PackageId::new("neotales/rollback-test").unwrap();
     let roots = PlatformRoots::resolve(
         InstallScope::User,
         TargetOs::Linux,
@@ -2593,7 +2619,7 @@ fn memory_journal_installs_verifies_and_uninstalls_manifest_file() {
 schema_version = 1
 
 [package]
-id = "standalone-hi"
+id = "neotales/standalone-hi"
 name = "Standalone Hi"
 version = "0.1.0"
 kind = "package"
@@ -2604,7 +2630,7 @@ src = "bin/hi"
     )
     .unwrap();
 
-    let pkg_id = PackageId::new("standalone-hi").unwrap();
+    let pkg_id = PackageId::new("neotales/standalone-hi").unwrap();
     let roots = PlatformRoots::resolve(
         InstallScope::User,
         TargetOs::Linux,
@@ -2635,7 +2661,7 @@ src = "bin/hi"
     )
     .unwrap();
     assert_eq!(compiled.manifest.package.id, pkg_id);
-    assert_eq!(report.package_id, "standalone-hi");
+    assert_eq!(report.package_id, "neotales/standalone-hi");
     assert_eq!(journal.list_installed(None).len(), 1);
     assert!(roots.get(SafeRoot::Bin).join("hi").is_file());
 
@@ -2666,7 +2692,7 @@ fn installs_embedded_and_manifest_only_vpkg_bytes_with_memory_journal() {
 schema_version = 1
 
 [package]
-id = "hearth-embedded"
+id = "neotales/hearth-embedded"
 name = "Hearth Embedded"
 version = "1.0.0"
 kind = "package"
@@ -2680,7 +2706,7 @@ src = "bin/hearth-tool"
         .unwrap();
     let (emb_bytes, emb_meta) = emb_builder.build_bytes().unwrap();
 
-    let emb_id = PackageId::new("hearth-embedded").unwrap();
+    let emb_id = PackageId::new("neotales/hearth-embedded").unwrap();
     let emb_roots = PlatformRoots::resolve(
         InstallScope::User,
         TargetOs::Linux,
@@ -2711,7 +2737,7 @@ src = "bin/hearth-tool"
         true,
     )
     .unwrap();
-    assert_eq!(emb_report.package_id, "hearth-embedded");
+    assert_eq!(emb_report.package_id, "neotales/hearth-embedded");
     assert!(emb_roots.get(SafeRoot::Bin).join("hearth-tool").is_file());
     assert!(
         verify_package(&emb_id, InstallScope::User, &journal)
@@ -2737,7 +2763,7 @@ src = "bin/hearth-tool"
 schema_version = 1
 
 [package]
-id = "hearth-external"
+id = "neotales/hearth-external"
 name = "Hearth External"
 version = "0.2.0"
 kind = "external"
@@ -2760,7 +2786,7 @@ src = "bin/tool"
         .build_bytes()
         .unwrap();
 
-    let ext_id = PackageId::new("hearth-external").unwrap();
+    let ext_id = PackageId::new("neotales/hearth-external").unwrap();
     let ext_roots = PlatformRoots::resolve(
         InstallScope::User,
         TargetOs::Linux,
@@ -2794,7 +2820,7 @@ src = "bin/tool"
         ext_compiled.package_kind(),
         vaelget_manifest::PackageKind::External
     );
-    assert_eq!(ext_report.package_id, "hearth-external");
+    assert_eq!(ext_report.package_id, "neotales/hearth-external");
     assert!(ext_roots.get(SafeRoot::Bin).join("tool").is_file());
     assert!(
         verify_package(&ext_id, InstallScope::User, &journal)
@@ -2816,7 +2842,7 @@ fn side_by_side_multi_version_installs_switch_shims_and_uninstall_cleanly() {
     fs::write(&bin_v1, b"#!/bin/sh\necho 1.0.0\n").unwrap();
     fs::write(&bin_v2, b"#!/bin/sh\necho 2.0.0\n").unwrap();
 
-    let pkg_id = PackageId::new("mytool").unwrap();
+    let pkg_id = PackageId::new("neotales/mytool").unwrap();
     let opts = PrepareOptions {
         scope: InstallScope::User,
         target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
@@ -2845,7 +2871,7 @@ fn side_by_side_multi_version_installs_switch_shims_and_uninstall_cleanly() {
         fs::read_to_string(&shim_path)
             .unwrap()
             .replace('\\', "/")
-            .contains("mytool/1.0.0/bin/mytool")
+            .contains("neotales/mytool/1.0.0/bin/mytool")
     );
 
     // Install v2 side-by-side and activate it; v1 remains untouched on disk.
@@ -2867,19 +2893,19 @@ fn side_by_side_multi_version_installs_switch_shims_and_uninstall_cleanly() {
     assert!(r2.version.active);
     assert!(
         sandbox
-            .join("vael/installs/vpkg/mytool/1.0.0/bin/mytool")
+            .join("vael/installs/vpkg/neotales/mytool/1.0.0/bin/mytool")
             .is_file()
     );
     assert!(
         sandbox
-            .join("vael/installs/vpkg/mytool/2.0.0/bin/mytool")
+            .join("vael/installs/vpkg/neotales/mytool/2.0.0/bin/mytool")
             .is_file()
     );
     assert!(
         fs::read_to_string(&shim_path)
             .unwrap()
             .replace('\\', "/")
-            .contains("mytool/2.0.0/bin/mytool")
+            .contains("neotales/mytool/2.0.0/bin/mytool")
     );
 
     // Switch back to 1.0.0 cleanly via activate_version.
@@ -2898,7 +2924,7 @@ fn side_by_side_multi_version_installs_switch_shims_and_uninstall_cleanly() {
         fs::read_to_string(&shim_path)
             .unwrap()
             .replace('\\', "/")
-            .contains("mytool/1.0.0/bin/mytool")
+            .contains("neotales/mytool/1.0.0/bin/mytool")
     );
 
     // Uninstalling active 1.0.0 automatically falls back to 2.0.0.
@@ -2914,14 +2940,14 @@ fn side_by_side_multi_version_installs_switch_shims_and_uninstall_cleanly() {
     .unwrap();
     assert!(
         !sandbox
-            .join("vael/installs/vpkg/mytool/1.0.0/bin/mytool")
+            .join("vael/installs/vpkg/neotales/mytool/1.0.0/bin/mytool")
             .exists()
     );
     assert!(
         fs::read_to_string(&shim_path)
             .unwrap()
             .replace('\\', "/")
-            .contains("mytool/2.0.0/bin/mytool")
+            .contains("neotales/mytool/2.0.0/bin/mytool")
     );
 
     // Uninstalling final 2.0.0 removes shim cleanly.
@@ -2959,7 +2985,7 @@ fn installs_completions_man_env_extended_schedulers_and_machine_scope() {
     fs::write(staging.join("comp/_daemon"), b"#compdef daemon\n").unwrap();
     fs::write(staging.join("man/daemon.1"), b".TH DAEMON 1\n").unwrap();
 
-    let pkg_id = PackageId::new("cross-svc").unwrap();
+    let pkg_id = PackageId::new("neotales/cross-svc").unwrap();
     let mut store = StateStore::open(&db_path).unwrap();
 
     let demands = ManifestDemands {
@@ -3113,21 +3139,21 @@ fn installs_completions_man_env_extended_schedulers_and_machine_scope() {
     let env_text = fs::read_to_string(
         machine_roots
             .get(SafeRoot::Env)
-            .join("vaelget-cross-svc.sh"),
+            .join("vaelget-p8-neotales-cross-svc.sh"),
     )
     .unwrap();
     assert!(env_text.contains("export CROSS_SVC_MODE='machine'\"'\"'quoted'"));
     let timer_text = fs::read_to_string(
         machine_roots
             .get(SafeRoot::Services)
-            .join("vaelget-cross-svc-weekly-job.timer"),
+            .join("vaelget-p8-neotales-cross-svc-weekly-job.timer"),
     )
     .unwrap();
     assert!(timer_text.contains("OnCalendar=Wed *-*-* 04:30:00"));
     let boot_svc_text = fs::read_to_string(
         machine_roots
             .get(SafeRoot::Services)
-            .join("vaelget-cross-svc-boot-job.service"),
+            .join("vaelget-p8-neotales-cross-svc-boot-job.service"),
     )
     .unwrap();
     assert!(boot_svc_text.contains("WantedBy=multi-user.target"));
@@ -3141,14 +3167,14 @@ fn installs_completions_man_env_extended_schedulers_and_machine_scope() {
     assert!(
         !machine_roots
             .get(SafeRoot::Env)
-            .join("vaelget-cross-svc.sh")
+            .join("vaelget-p8-neotales-cross-svc.sh")
             .exists()
     );
 
     // Test single-binary direct install + Windows .exe / Task Scheduler UTF-8 Weekly XML.
     let bare_bin = tmp.path().join("simple");
     fs::write(&bare_bin, b"#!/bin/sh\necho simple\n").unwrap();
-    let simple_id = PackageId::new("simple").unwrap();
+    let simple_id = PackageId::new("neotales/simple").unwrap();
     let simple_roots = PlatformRoots::resolve(
         InstallScope::User,
         TargetOs::Windows,
@@ -3186,7 +3212,7 @@ fn installs_completions_man_env_extended_schedulers_and_machine_scope() {
     fs::write(sbs_manifest_dir.join("bin/hello"), b"hi").unwrap();
     fs::write(
         sbs_manifest_dir.join("vpkg.toml"),
-        "[package]\nid = \"sbs-pkg\"\nversion = \"1.2.3\"\n[install]\nbin = \"bin/hello\"\n",
+        "[package]\nid = \"neotales/sbs-pkg\"\nversion = \"1.2.3\"\n[install]\nbin = \"bin/hello\"\n",
     )
     .unwrap();
     let sbs_rep = install_side_by_side(
@@ -3210,7 +3236,7 @@ fn desktop_shortcut_executable_scheduled_task_mime_handler_and_process_kill() {
     fs::create_dir_all(staging.join("bin")).unwrap();
     fs::write(staging.join("bin/demoapp"), b"#!/bin/sh\necho demo\n").unwrap();
 
-    let pkg_id = PackageId::new("desktop-demo").unwrap();
+    let pkg_id = PackageId::new("neotales/desktop-demo").unwrap();
     let linux_roots = PlatformRoots::resolve(
         InstallScope::User,
         TargetOs::Linux,
@@ -3304,7 +3330,7 @@ fn desktop_shortcut_executable_scheduled_task_mime_handler_and_process_kill() {
 
     let desktop_path = linux_roots
         .get(SafeRoot::Desktop)
-        .join("desktop-demo-demo-app.desktop");
+        .join("p8-neotales-desktop-demo-demo-app.desktop");
     let desktop_text = fs::read_to_string(&desktop_path).unwrap();
     let expected_exec = linux_roots.get(SafeRoot::Bin).join("demoapp");
     assert!(
@@ -3324,12 +3350,12 @@ fn desktop_shortcut_executable_scheduled_task_mime_handler_and_process_kill() {
     assert!(
         linux_roots
             .get(SafeRoot::Mime)
-            .join("desktop-demo-vdemo.xml")
+            .join("p8-neotales-desktop-demo-vdemo.xml")
             .is_file()
     );
     let handler_path = linux_roots
         .get(SafeRoot::Menu)
-        .join("desktop-demo-mime-vdemo.desktop");
+        .join("p8-neotales-desktop-demo-mime-vdemo.desktop");
     assert!(handler_path.is_file());
     assert!(
         fs::read_to_string(&handler_path)
@@ -3339,7 +3365,7 @@ fn desktop_shortcut_executable_scheduled_task_mime_handler_and_process_kill() {
     assert!(
         linux_roots
             .get(SafeRoot::Services)
-            .join("vaelget-desktop-demo-nightly.timer")
+            .join("vaelget-p8-neotales-desktop-demo-nightly.timer")
             .is_file()
     );
 
@@ -3386,7 +3412,7 @@ fn desktop_shortcut_executable_scheduled_task_mime_handler_and_process_kill() {
     let mac_files = vaelget_installer::desktop::render_launcher_files_with_exec(
         &vaelget_installer::desktop::LauncherEntry {
             os: TargetOs::Macos,
-            package_id: "mac-app",
+            package_id: "neotales/mac-app",
             name: "Mac App",
             exec: "app",
             icon: None,
@@ -3479,7 +3505,7 @@ fn windows_shim_escapes_percent_and_strips_bat_and_exe_case_insensitively() {
     install_binary_side_by_side(
         &BinaryInstall {
             path: &bin_exe,
-            id: PackageId::new("win-tool").unwrap(),
+            id: PackageId::new("neotales/win-tool").unwrap(),
             version: "1.0.0",
             bin_name: Some("TOOL.EXE"),
         },
@@ -3494,7 +3520,7 @@ fn windows_shim_escapes_percent_and_strips_bat_and_exe_case_insensitively() {
     install_binary_side_by_side(
         &BinaryInstall {
             path: &bin_bat,
-            id: PackageId::new("win-helper").unwrap(),
+            id: PackageId::new("neotales/win-helper").unwrap(),
             version: "1.0.0",
             bin_name: Some("helper.BAT"),
         },
@@ -3526,7 +3552,7 @@ fn windows_shim_escapes_percent_and_strips_bat_and_exe_case_insensitively() {
     );
 
     uninstall_version(
-        &PackageId::new("win-tool").unwrap(),
+        &PackageId::new("neotales/win-tool").unwrap(),
         "1.0.0",
         InstallScope::User,
         TargetOs::Windows,
@@ -3554,7 +3580,7 @@ fn project_scope_upgrade_removes_empty_old_version_slot_for_last_owner() {
         local_app_data: Some(shared_root),
         ..Default::default()
     };
-    let id = PackageId::new("shared-pkg").unwrap();
+    let id = PackageId::new("neotales/shared-pkg").unwrap();
     let target = TargetTriple::current();
 
     let build_pkg = |version: &str| {
@@ -3564,7 +3590,7 @@ fn project_scope_upgrade_removes_empty_old_version_slot_for_last_owner() {
         fs::write(
             dir.join("vpkg.toml"),
             format!(
-                "schema_version = 1\n[package]\nid = \"shared-pkg\"\nversion = \"{version}\"\n[[install.bins]]\nsrc = \"bin/tool\"\n"
+                "schema_version = 1\n[package]\nid = \"neotales/shared-pkg\"\nversion = \"{version}\"\n[[install.bins]]\nsrc = \"bin/tool\"\n"
             ),
         )
         .unwrap();
@@ -3678,7 +3704,7 @@ fn project_scope_upgrade_removes_empty_old_version_slot_for_last_owner() {
     // Now test single-owner project upgrade (`proj_c` alone): old slot must be removed completely.
     let proj_c = tmp.path().join("proj-c");
     fs::create_dir_all(&proj_c).unwrap();
-    let single_id = PackageId::new("solo-pkg").unwrap();
+    let single_id = PackageId::new("neotales/solo-pkg").unwrap();
     let solo_v1_src = tmp.path().join("solo-v1");
     let solo_v2_src = tmp.path().join("solo-v2");
     for (dir, ver) in [(&solo_v1_src, "1.0.0"), (&solo_v2_src, "1.1.0")] {
@@ -3687,7 +3713,7 @@ fn project_scope_upgrade_removes_empty_old_version_slot_for_last_owner() {
         fs::write(
             dir.join("vpkg.toml"),
             format!(
-                "schema_version = 1\n[package]\nid = \"solo-pkg\"\nversion = \"{ver}\"\n[[install.bins]]\nsrc = \"bin/solo\"\n"
+                "schema_version = 1\n[package]\nid = \"neotales/solo-pkg\"\nversion = \"{ver}\"\n[[install.bins]]\nsrc = \"bin/solo\"\n"
             ),
         )
         .unwrap();
@@ -3783,7 +3809,7 @@ fn windows_extension_resolution_handles_exe_cmd_and_bat_without_double_shims() {
         src.join("vpkg.toml"),
         r#"
 [package]
-id = "win-ext"
+id = "neotales/win-ext"
 version = "1.0.0"
 
 [demands]
@@ -3868,14 +3894,14 @@ fn resolve_project_env_paths_returns_versioned_project_dirs_only() {
     let sandbox = tempdir().unwrap();
     let project = tempdir().unwrap();
     let vael_home = sandbox.path().join("vael");
-    let version_dir = vael_home.join("installs/vpkg/demo-tool/1.2.3");
-    let inactive_dir = vael_home.join("installs/vpkg/demo-tool/0.9.0");
+    let version_dir = vael_home.join("installs/vpkg/neotales/demo-tool/1.2.3");
+    let inactive_dir = vael_home.join("installs/vpkg/neotales/demo-tool/0.9.0");
 
     let mut journal = MemoryJournal::default();
     journal
         .record_version(
             &InstalledVersion {
-                id: "demo-tool".to_owned(),
+                id: "neotales/demo-tool".to_owned(),
                 version: "1.2.3".to_owned(),
                 scope: InstallScope::Project,
                 kind: "package".to_owned(),
@@ -3892,7 +3918,7 @@ fn resolve_project_env_paths_returns_versioned_project_dirs_only() {
     journal
         .record_version(
             &InstalledVersion {
-                id: "demo-tool".to_owned(),
+                id: "neotales/demo-tool".to_owned(),
                 version: "0.9.0".to_owned(),
                 scope: InstallScope::Project,
                 kind: "package".to_owned(),
@@ -3910,7 +3936,7 @@ fn resolve_project_env_paths_returns_versioned_project_dirs_only() {
     journal
         .record_install(
             &InstalledPackage {
-                id: "user-tool".to_owned(),
+                id: "neotales/user-tool".to_owned(),
                 scope: InstallScope::User,
                 version: "9.9.9".to_owned(),
                 kind: "package".to_owned(),
@@ -3953,7 +3979,7 @@ fn resolve_project_env_paths_rejects_outside_root_and_symlink_install_dirs() {
     let outside = tempdir().unwrap();
     let bases = PlatformEnvBases::default();
     let record = |install_dir: std::path::PathBuf| InstalledVersion {
-        id: "demo-tool".to_owned(),
+        id: "neotales/demo-tool".to_owned(),
         version: "1.2.3".to_owned(),
         scope: InstallScope::Project,
         kind: "package".to_owned(),
@@ -3984,7 +4010,9 @@ fn resolve_project_env_paths_rejects_outside_root_and_symlink_install_dirs() {
     // Canonical slot whose `bin` is a symlink escaping the store: fail closed.
     #[cfg(unix)]
     {
-        let canonical = sandbox.path().join("vael/installs/vpkg/demo-tool/1.2.3");
+        let canonical = sandbox
+            .path()
+            .join("vael/installs/vpkg/neotales/demo-tool/1.2.3");
         fs::create_dir_all(&canonical).unwrap();
         std::os::unix::fs::symlink(outside.path(), canonical.join("bin")).unwrap();
         let mut journal = MemoryJournal::default();
@@ -4003,7 +4031,7 @@ fn resolve_project_env_paths_rejects_outside_root_and_symlink_install_dirs() {
         );
         // Symlinked version slot itself also fails closed.
         fs::remove_dir_all(&canonical).unwrap();
-        let link_parent = sandbox.path().join("vael/installs/vpkg/demo-tool");
+        let link_parent = sandbox.path().join("vael/installs/vpkg/neotales/demo-tool");
         fs::create_dir_all(&link_parent).unwrap();
         std::os::unix::fs::symlink(outside.path(), link_parent.join("1.2.3")).unwrap();
         let mut journal = MemoryJournal::default();
@@ -4032,8 +4060,8 @@ fn resolve_project_env_paths_rejects_intermediate_ancestor_symlink() {
     let project = tempdir().unwrap();
     let outside = tempdir().unwrap();
     // Outside tree mimics the canonical layout with ordinary directories.
-    let outside_bin = outside.path().join("vpkg/demo-tool/1.2.3/bin");
-    let outside_env = outside.path().join("vpkg/demo-tool/1.2.3/env");
+    let outside_bin = outside.path().join("vpkg/neotales/demo-tool/1.2.3/bin");
+    let outside_env = outside.path().join("vpkg/neotales/demo-tool/1.2.3/env");
     fs::create_dir_all(&outside_bin).unwrap();
     fs::create_dir_all(&outside_env).unwrap();
     // Intermediate ancestor `<sandbox>/vael/installs/vpkg` is a symlink.
@@ -4041,12 +4069,14 @@ fn resolve_project_env_paths_rejects_intermediate_ancestor_symlink() {
     fs::create_dir_all(&installs).unwrap();
     std::os::unix::fs::symlink(outside.path().join("vpkg"), installs.join("vpkg")).unwrap();
 
-    let canonical = sandbox.path().join("vael/installs/vpkg/demo-tool/1.2.3");
+    let canonical = sandbox
+        .path()
+        .join("vael/installs/vpkg/neotales/demo-tool/1.2.3");
     let mut journal = MemoryJournal::default();
     journal
         .record_version(
             &InstalledVersion {
-                id: "demo-tool".to_owned(),
+                id: "neotales/demo-tool".to_owned(),
                 version: "1.2.3".to_owned(),
                 scope: InstallScope::Project,
                 kind: "package".to_owned(),
@@ -4081,22 +4111,25 @@ fn resolve_project_env_paths_rejects_installed_fallback_version_symlink() {
     let sandbox = tempdir().unwrap();
     let project = tempdir().unwrap();
     let outside = tempdir().unwrap();
-    let outside_bin = outside.path().join("demo-tool/1.2.3/bin");
-    let outside_env = outside.path().join("demo-tool/1.2.3/env");
+    let outside_bin = outside.path().join("neotales/demo-tool/1.2.3/bin");
+    let outside_env = outside.path().join("neotales/demo-tool/1.2.3/env");
     fs::create_dir_all(&outside_bin).unwrap();
     fs::create_dir_all(&outside_env).unwrap();
     // `<id>/<version>` itself is a symlink; only reachable via the
     // installed-package fallback (no version record is registered).
-    let id_dir = sandbox.path().join("vael/installs/vpkg/demo-tool");
+    let id_dir = sandbox.path().join("vael/installs/vpkg/neotales/demo-tool");
     fs::create_dir_all(&id_dir).unwrap();
-    std::os::unix::fs::symlink(outside.path().join("demo-tool/1.2.3"), id_dir.join("1.2.3"))
-        .unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("neotales/demo-tool/1.2.3"),
+        id_dir.join("1.2.3"),
+    )
+    .unwrap();
 
     let mut journal = MemoryJournal::default();
     journal
         .record_install(
             &InstalledPackage {
-                id: "demo-tool".to_owned(),
+                id: "neotales/demo-tool".to_owned(),
                 scope: InstallScope::Project,
                 version: "1.2.3".to_owned(),
                 kind: "package".to_owned(),
@@ -4133,7 +4166,7 @@ fn project_upgrade_preserves_sibling_version_empty_managed_dirs() {
         local_app_data: Some(shared_root),
         ..Default::default()
     };
-    let id = PackageId::new("solo-pkg").unwrap();
+    let id = PackageId::new("neotales/solo-pkg").unwrap();
     let target = TargetTriple::current();
     let build_pkg = |version: &str| {
         let dir = tmp.path().join(format!("pkg-{version}"));
@@ -4142,7 +4175,7 @@ fn project_upgrade_preserves_sibling_version_empty_managed_dirs() {
         fs::write(
             dir.join("vpkg.toml"),
             format!(
-                "schema_version = 1\n[package]\nid = \"solo-pkg\"\nversion = \"{version}\"\n[[install.bins]]\nsrc = \"bin/solo\"\n"
+                "schema_version = 1\n[package]\nid = \"neotales/solo-pkg\"\nversion = \"{version}\"\n[[install.bins]]\nsrc = \"bin/solo\"\n"
             ),
         )
         .unwrap();
@@ -4253,7 +4286,7 @@ fn uninstalling_one_project_version_preserves_sibling_empty_managed_dirs() {
     let bases = PlatformEnvBases::default();
     let source = temp.path().join("tool-bin");
     fs::write(&source, b"#!/bin/sh\necho hi\n").unwrap();
-    let id = PackageId::new("sibling-tool").unwrap();
+    let id = PackageId::new("neotales/sibling-tool").unwrap();
     let opts = PrepareOptions {
         scope: InstallScope::Project,
         ..Default::default()
@@ -4277,7 +4310,7 @@ fn uninstalling_one_project_version_preserves_sibling_empty_managed_dirs() {
         )
         .unwrap();
     }
-    let sibling_dir = sandbox.join("vael/installs/vpkg/sibling-tool/2.0.0");
+    let sibling_dir = sandbox.join("vael/installs/vpkg/neotales/sibling-tool/2.0.0");
     let sibling_env = sibling_dir.join("env");
     fs::create_dir_all(&sibling_env).unwrap();
     let sibling_config = sibling_dir.join("config");
@@ -4303,7 +4336,7 @@ fn uninstalling_one_project_version_preserves_sibling_empty_managed_dirs() {
     assert!(sibling_dir.join("bin/sibling-tool").is_file());
     assert!(
         !sandbox
-            .join("vael/installs/vpkg/sibling-tool/1.0.0")
+            .join("vael/installs/vpkg/neotales/sibling-tool/1.0.0")
             .exists()
     );
 }
@@ -4502,7 +4535,7 @@ fn set_env_runtime_manifest_roots_tokens_and_project_dir_resolution() {
         &manifest_path,
         r#"schema_version = 1
 [package]
-id = "env-test"
+id = "neotales/env-test"
 name = "Env Test"
 version = "1.0.0"
 kind = "package"
@@ -4569,7 +4602,7 @@ value = "{{project_dir}}/.cache/env-test"
 
     let app_dir = PathBuf::from(&sbs.version.install_dir).join("app");
     let env_dir = PathBuf::from(&sbs.version.install_dir).join("env");
-    let sh_body = fs::read_to_string(env_dir.join("vaelget-env-test.sh")).unwrap();
+    let sh_body = fs::read_to_string(env_dir.join("vaelget-p8-neotales-env-test.sh")).unwrap();
     assert!(!sh_body.contains("PROGRAM_SDK"));
     assert!(!sh_body.contains("PROJECT_CACHE"));
     assert!(!sh_body.contains("{{project_dir}}"));
@@ -4592,7 +4625,7 @@ value = "{{project_dir}}/.cache/env-test"
             key: "JAVA_HOME".to_owned(),
             op: EnvVarOp::Set,
             value: app_dir.to_string_lossy().into_owned(),
-            source_package: Some("env-test".to_owned()),
+            source_package: Some("p8-neotales-env-test".to_owned()),
         },
         ResolvedEnvOp {
             key: "CLASSPATH".to_owned(),
@@ -4602,31 +4635,31 @@ value = "{{project_dir}}/.cache/env-test"
                 .join("ext")
                 .to_string_lossy()
                 .into_owned(),
-            source_package: Some("env-test".to_owned()),
+            source_package: Some("p8-neotales-env-test".to_owned()),
         },
         ResolvedEnvOp {
             key: "SYS_TOOL_DIR".to_owned(),
             op: EnvVarOp::Set,
             value: "/opt/tool".to_owned(),
-            source_package: Some("env-test".to_owned()),
+            source_package: Some("p8-neotales-env-test".to_owned()),
         },
         ResolvedEnvOp {
             key: "PROGRAM_SDK".to_owned(),
             op: EnvVarOp::Default,
             value: "/opt/Program Files/Contoso/SDK".to_owned(),
-            source_package: Some("env-test".to_owned()),
+            source_package: Some("p8-neotales-env-test".to_owned()),
         },
         ResolvedEnvOp {
             key: "APP_TOKEN_VAL".to_owned(),
             op: EnvVarOp::Set,
             value: format!("{}/conf", app_dir.to_string_lossy()),
-            source_package: Some("env-test".to_owned()),
+            source_package: Some("p8-neotales-env-test".to_owned()),
         },
         ResolvedEnvOp {
             key: "PROJECT_CACHE".to_owned(),
             op: EnvVarOp::Set,
             value: format!("{}/.cache/env-test", project.to_string_lossy()),
-            source_package: Some("env-test".to_owned()),
+            source_package: Some("p8-neotales-env-test".to_owned()),
         },
     ];
     assert_eq!(resolved.env_ops, expected_ops);
@@ -4688,7 +4721,7 @@ value = "{{project_dir}}/.cache/env-test"
         &dyn_manifest,
         r#"schema_version = 1
 [package]
-id = "dyn-only"
+id = "neotales/dyn-only"
 name = "Dynamic Only"
 version = "1.0.0"
 kind = "package"
@@ -4731,9 +4764,17 @@ value = "{{project_dir}}/local"
     )
     .unwrap();
     let dyn_env_dir = PathBuf::from(&dyn_sbs.version.install_dir).join("env");
-    assert!(dyn_env_dir.join("vaelget-dyn-only.json").is_file());
-    assert!(!dyn_env_dir.join("vaelget-dyn-only.sh").exists());
-    assert!(!dyn_env_dir.join("vaelget-dyn-only.ps1").exists());
+    assert!(
+        dyn_env_dir
+            .join("vaelget-p8-neotales-dyn-only.json")
+            .is_file()
+    );
+    assert!(!dyn_env_dir.join("vaelget-p8-neotales-dyn-only.sh").exists());
+    assert!(
+        !dyn_env_dir
+            .join("vaelget-p8-neotales-dyn-only.ps1")
+            .exists()
+    );
 
     // In User scope, {{project_dir}} is skipped cleanly and ${MY_DYNAMIC_ROOT} resolves.
     let mut dyn_base_env = BTreeMap::new();
@@ -4868,7 +4909,7 @@ fn side_by_side_user_scope_switches_and_cleans_projected_env() {
     let tmp = tempdir().unwrap();
     let sandbox = tmp.path().join("sandbox");
     let bases = PlatformEnvBases::default();
-    let pkg_id = PackageId::new("jdk").unwrap();
+    let pkg_id = PackageId::new("neotales/jdk").unwrap();
     let mut journal = MemoryJournal::default();
 
     let install_ver = |version: &str, extra_env: &str, journal: &mut MemoryJournal| {
@@ -4880,7 +4921,7 @@ fn side_by_side_user_scope_switches_and_cleans_projected_env() {
             format!(
                 r#"schema_version = 1
 [package]
-id = "jdk"
+id = "neotales/jdk"
 name = "JDK"
 version = "{version}"
 kind = "package"
@@ -5032,9 +5073,9 @@ root = "app"
     )
     .unwrap();
     assert!(!Path::new(&r2.version.install_dir).exists());
-    assert!(!shared_env.join("vaelget-jdk.json").exists());
-    assert!(!shared_env.join("vaelget-jdk.sh").exists());
-    assert!(!shared_env.join("vaelget-jdk.ps1").exists());
+    assert!(!shared_env.join("vaelget-p8-neotales-jdk.json").exists());
+    assert!(!shared_env.join("vaelget-p8-neotales-jdk.sh").exists());
+    assert!(!shared_env.join("vaelget-p8-neotales-jdk.ps1").exists());
 }
 
 #[test]
@@ -5057,7 +5098,7 @@ fn shared_slot_reuse_shares_version_env_between_user_and_project_scopes() {
         &manifest,
         r#"schema_version = 1
 [package]
-id = "shared-env"
+id = "neotales/shared-env"
 name = "Shared Env"
 version = "1.0.0"
 kind = "package"
@@ -5253,6 +5294,7 @@ fn managed_env_resolution_rejects_tampered_keys_and_symlinks() {
             .join("vael")
             .join("installs")
             .join("vpkg")
+            .join("neotales")
             .join("sym-tool")
             .join("1.0.0");
         fs::create_dir_all(ver_dir.join("bin")).unwrap();
@@ -5261,7 +5303,7 @@ fn managed_env_resolution_rejects_tampered_keys_and_symlinks() {
         journal
             .record_version(
                 &InstalledVersion {
-                    id: "sym-tool".to_owned(),
+                    id: "neotales/sym-tool".to_owned(),
                     version: "1.0.0".to_owned(),
                     scope: InstallScope::Project,
                     kind: "package".to_owned(),
@@ -5393,7 +5435,7 @@ fn powershell_unicode_single_quotes_escape_and_round_trip_safely() {
     fs::write(
         &manifest_path,
         format!(
-            "schema_version = 1\n[package]\nid = \"ps-quote\"\nname = \"PS Quote\"\nversion = \"1.0.0\"\nkind = \"package\"\n[demands]\nenv = true\n[[install.env]]\nkey = \"PS_TRICKY\"\nvalue = \"{tricky}\"\n"
+            "schema_version = 1\n[package]\nid = \"neotales/ps-quote\"\nname = \"PS Quote\"\nversion = \"1.0.0\"\nkind = \"package\"\n[demands]\nenv = true\n[[install.env]]\nkey = \"PS_TRICKY\"\nvalue = \"{tricky}\"\n"
         ),
     )
     .unwrap();
@@ -5424,7 +5466,7 @@ fn powershell_unicode_single_quotes_escape_and_round_trip_safely() {
     .unwrap();
 
     let env_dir = PathBuf::from(&sbs.version.install_dir).join("env");
-    let ps1 = fs::read_to_string(env_dir.join("vaelget-ps-quote.ps1")).unwrap();
+    let ps1 = fs::read_to_string(env_dir.join("vaelget-p8-neotales-ps-quote.ps1")).unwrap();
     assert!(
         ps1.contains(
             "it''s \u{2018}\u{2018}a\u{2019}\u{2019} \u{201A}\u{201A}b\u{201B}\u{201B}; evil"
@@ -5434,7 +5476,7 @@ fn powershell_unicode_single_quotes_escape_and_round_trip_safely() {
 
     // Round-trip legacy .ps1 parsing (without companion .json).
     let legacy_dir = sandbox.join("user").join("env.d");
-    fs::remove_file(legacy_dir.join("vaelget-ps-quote.json")).unwrap();
+    fs::remove_file(legacy_dir.join("vaelget-p8-neotales-ps-quote.json")).unwrap();
     let resolved = resolve_scope_env_with_env(
         InstallScope::User,
         None,
@@ -5452,7 +5494,7 @@ fn powershell_unicode_single_quotes_escape_and_round_trip_safely() {
 
     // Unescaped lone smart quote inside legacy .ps1 literal is rejected.
     fs::write(
-        legacy_dir.join("vaelget-ps-quote.ps1"),
+        legacy_dir.join("vaelget-p8-neotales-ps-quote.ps1"),
         "$env:PS_BAD = 'it\u{2019}s; evil'\r\n",
     )
     .unwrap();
@@ -5502,12 +5544,12 @@ fn activate_version_rejects_mismatched_install_dir_in_user_scope() {
     let bogus = tmp.path().join("elsewhere");
     fs::create_dir_all(bogus.join("bin")).unwrap();
     let bases = PlatformEnvBases::default();
-    let pkg_id = PackageId::new("bad-slot").unwrap();
+    let pkg_id = PackageId::new("neotales/bad-slot").unwrap();
     let mut journal = MemoryJournal::default();
     journal
         .record_version(
             &InstalledVersion {
-                id: "bad-slot".to_owned(),
+                id: "neotales/bad-slot".to_owned(),
                 version: "1.0.0".to_owned(),
                 scope: InstallScope::User,
                 kind: "package".to_owned(),
@@ -5591,7 +5633,7 @@ fn vaelhearth_cd_enter_leave_precedence_and_untrusted_dir_contract() {
         &manifest_path,
         r#"schema_version = 1
 [package]
-id = "demo-rt"
+id = "neotales/demo-rt"
 name = "Demo Runtime"
 version = "1.0.0"
 kind = "package"
@@ -5826,7 +5868,7 @@ fn copy_dir_flattens_staging_root_into_app_root_and_uninstalls() {
     fs::write(staging.join("bin/demo"), b"#!/bin/sh\necho ok\n").unwrap();
     fs::write(staging.join("lib/data.txt"), b"payload").unwrap();
 
-    let pkg_id = PackageId::new("flat-copy").unwrap();
+    let pkg_id = PackageId::new("neotales/flat-copy").unwrap();
     let roots = PlatformRoots::resolve(
         InstallScope::User,
         TargetOs::Linux,
@@ -5921,7 +5963,7 @@ fn install_bin_app_trampoline_works_in_user_side_by_side_and_project_scopes() {
         r#"
 schema_version = 1
 [package]
-id = "demo-rt"
+id = "neotales/demo-rt"
 version = "1.2.3"
 kind = "package"
 
@@ -5936,7 +5978,7 @@ src = "app:bin/demo-rt"
     )
     .unwrap();
 
-    let pkg_id = PackageId::new("demo-rt").unwrap();
+    let pkg_id = PackageId::new("neotales/demo-rt").unwrap();
     let prep_user = PrepareOptions {
         scope: InstallScope::User,
         target: TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap(),
@@ -6086,7 +6128,7 @@ fn install_bin_app_windows_probes_exe_and_avoids_double_extension() {
     fs::create_dir_all(staging.join("bin")).unwrap();
     fs::write(staging.join("bin/java.exe"), b"MZ-dummy").unwrap();
 
-    let pkg_id = PackageId::new("win-jdk").unwrap();
+    let pkg_id = PackageId::new("neotales/win-jdk").unwrap();
     let roots = PlatformRoots::resolve(
         InstallScope::User,
         TargetOs::Windows,
@@ -6313,7 +6355,7 @@ fn allow_relative_symlinks_false_still_rejects_symlinks_and_unsafe_targets_fail_
         fs::write(copy_src.join("lib/tool.js"), b"hi").unwrap();
         std::os::unix::fs::symlink("../lib/tool.js", copy_src.join("bin/tool")).unwrap();
 
-        let pkg_id = PackageId::new("copy-deny-sym").unwrap();
+        let pkg_id = PackageId::new("neotales/copy-deny-sym").unwrap();
         let roots = PlatformRoots::resolve(
             InstallScope::User,
             TargetOs::Linux,
@@ -6406,7 +6448,7 @@ fn allow_relative_symlinks_true_extracts_copies_verifies_trampolines_and_uninsta
         Path::new("../lib/node_modules/npm/bin/npm-cli.js")
     );
 
-    let pkg_id = PackageId::new("node-sym").unwrap();
+    let pkg_id = PackageId::new("neotales/node-sym").unwrap();
     let roots = PlatformRoots::resolve(
         InstallScope::User,
         TargetOs::Linux,
@@ -6514,7 +6556,7 @@ fn shared_slot_rollback_preserves_first_owner_files_and_symlinks() {
     fs::write(staging.join("lib/tool.js"), b"console.log('ok');\n").unwrap();
     std::os::unix::fs::symlink("../lib/tool.js", staging.join("bin/tool")).unwrap();
 
-    let pkg_id = PackageId::new("shared-sym").unwrap();
+    let pkg_id = PackageId::new("neotales/shared-sym").unwrap();
     let bases = PlatformEnvBases::default();
     let slot_dir = PlatformRoots::version_dir_with_project(
         InstallScope::User,
@@ -6680,7 +6722,7 @@ fn persistent_root_extract_archive_failure_rolls_back_files_and_restores_backups
     );
     fs::write(staging.join("bundle.tar.gz"), &tgz).unwrap();
 
-    let pkg_id = PackageId::new("extract-rb").unwrap();
+    let pkg_id = PackageId::new("neotales/extract-rb").unwrap();
     let roots = PlatformRoots::resolve(
         InstallScope::User,
         TargetOs::Linux,
@@ -6756,7 +6798,7 @@ fn rollback_restores_original_file_after_multiple_overwrites() {
     let sandbox = tmp.path().join("sandbox");
     fs::create_dir_all(&staging).unwrap();
 
-    let pkg_id = PackageId::new("multi-ow").unwrap();
+    let pkg_id = PackageId::new("neotales/multi-ow").unwrap();
     let roots = PlatformRoots::resolve(
         InstallScope::User,
         TargetOs::Linux,
@@ -6836,7 +6878,7 @@ fn windows_app_trampoline_prefers_cmd_over_extensionless_posix_script() {
     fs::write(staging.join("bin/npm"), b"#!/bin/sh\necho posix\n").unwrap();
     fs::write(staging.join("bin/npm.cmd"), b"@echo off\r\necho win\r\n").unwrap();
 
-    let pkg_id = PackageId::new("node-win").unwrap();
+    let pkg_id = PackageId::new("neotales/node-win").unwrap();
     let roots = PlatformRoots::resolve(
         InstallScope::User,
         TargetOs::Windows,
@@ -6910,7 +6952,7 @@ fn copy_dir_rejects_non_utf8_symlink_filename() {
     let non_utf8 = OsStr::from_bytes(b"bad-\xff-link");
     std::os::unix::fs::symlink("../lib/tool.js", staging.join("bin").join(non_utf8)).unwrap();
 
-    let pkg_id = PackageId::new("non-utf8-sym").unwrap();
+    let pkg_id = PackageId::new("neotales/non-utf8-sym").unwrap();
     let roots = PlatformRoots::resolve(
         InstallScope::User,
         TargetOs::Linux,
@@ -7066,11 +7108,12 @@ fn extract_archive_allows_nested_dash_segment_but_rejects_top_level_flag() {
         ),
         ("go/bin/go", b"#!/bin/sh\necho go\n", 0o755),
     ]);
-    let (app_root, mut journal, result) = attempt(tmp.path(), "go", "go-toolchain", &go_tgz);
+    let (app_root, mut journal, result) =
+        attempt(tmp.path(), "go", "neotales/go-toolchain", &go_tgz);
     result.unwrap();
     let fortune = app_root.join("src/embed/internal/embedtest/testdata/-not-hidden/fortune.txt");
     assert_eq!(fs::read(&fortune).unwrap(), b"fortune\n");
-    let pkg_id = PackageId::new("go-toolchain").unwrap();
+    let pkg_id = PackageId::new("neotales/go-toolchain").unwrap();
     assert!(
         verify_package(&pkg_id, InstallScope::User, &journal)
             .unwrap()
@@ -7081,12 +7124,16 @@ fn extract_archive_allows_nested_dash_segment_but_rejects_top_level_flag() {
 
     // A top-level `-flag.txt` (after stripping `go`) stays rejected fail-closed.
     let bad_tgz = build_tar_gz(&[("go/-flag.txt", b"bad\n", 0o644)]);
-    let (bad_root, bad_journal, bad_result) = attempt(tmp.path(), "flag", "flag-pkg", &bad_tgz);
+    let (bad_root, bad_journal, bad_result) =
+        attempt(tmp.path(), "flag", "neotales/flag-pkg", &bad_tgz);
     assert!(bad_result.is_err());
     assert!(!bad_root.join("-flag.txt").exists());
     assert!(
         bad_journal
-            .get_installed(&PackageId::new("flag-pkg").unwrap(), InstallScope::User)
+            .get_installed(
+                &PackageId::new("neotales/flag-pkg").unwrap(),
+                InstallScope::User
+            )
             .unwrap()
             .is_none()
     );

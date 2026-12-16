@@ -15,7 +15,7 @@ fn sample_ctx(os: &str) -> ScriptContext {
     let mut vars = BTreeMap::new();
     vars.insert("greeting".into(), "Hello from Vaelget".into());
     ScriptContext {
-        package_id: "hello-vpkg".into(),
+        package_id: "neotales/hello-vpkg".into(),
         version: "0.1.0".into(),
         name: "Hello Vpkg".into(),
         os: os.into(),
@@ -431,7 +431,7 @@ fn vts_and_vjs_work_for_package_configs_and_lifecycle_scripts() {
         r#"
 import { defineConfig } from "vaelget:config";
 export default defineConfig({
-  package: { id: "vjs-pkg", version: "1.2.3" },
+  package: { id: "neotales/vjs-pkg", version: "1.2.3" },
   install: { script: "scripts/install.vts" },
 });
 "#,
@@ -451,7 +451,7 @@ export default defineConfig({
         vaelget_script::ConfigOutputKind::Single(m) => m,
         other => panic!("expected single manifest, got {other:?}"),
     };
-    assert_eq!(manifest.package.id.as_str(), "vjs-pkg");
+    assert_eq!(manifest.package.id.as_str(), "neotales/vjs-pkg");
 
     let helper_vts = BTreeMap::from([(
         "scripts/helper.vts".to_owned(),
@@ -761,7 +761,7 @@ fn define_config_and_sdk_support_allow_relative_symlinks_and_app_install_bin() {
         r#"
 import { defineConfig, KIND, OS, ARCH } from "vaelget:config";
 export default defineConfig({
-  package: { id: "node-demo", version: "22.1.0", kind: KIND.EXTERNAL },
+  package: { id: "neotales/node-demo", version: "22.1.0", kind: KIND.EXTERNAL },
   demands: { tmp: true, network: true },
   sources: [
     {

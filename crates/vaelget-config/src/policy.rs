@@ -5,13 +5,20 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-#[cfg(not(feature = "signing"))]
-use vaelget_core::CoreError;
 #[cfg(feature = "signing")]
 use vaelget_core::VerifyingKey;
-use vaelget_core::{Outcome, PackageId, validate_safe_label};
+use vaelget_core::{CoreError, Outcome, PackageAlias, PackageId, validate_safe_label};
 
 use super::invalid;
+
+/// Name of the built-in official Vaelget feed.
+pub const OFFICIAL_DEFAULT_FEED_NAME: &str = "vaelget";
+/// Location of the built-in official Vaelget feed.
+pub const OFFICIAL_DEFAULT_FEED_URL: &str =
+    "https://raw.githubusercontent.com/neotales/vaelget-feed/dev/feed";
+/// Verification public key for the built-in official Vaelget feed.
+pub const OFFICIAL_DEFAULT_FEED_PUBKEY: &str =
+    "vaelget-ed25519:82W3q2unD2L8tZpy7PZJRL5zIb3GyCMfxifLOqQnlxo=";
 
 const fn default_version() -> u32 {
     1
@@ -58,6 +65,19 @@ pub struct VaelgetConfig {
     /// Signature requirements and trusted signing keys.
     #[serde(default)]
     pub trust: TrustPolicy,
+    /// Named feed selected by default when none is passed explicitly.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "default_registry"
+    )]
+    pub default_feed: Option<String>,
+    /// When `true`, the built-in official feed is disabled entirely.
+    #[serde(default)]
+    pub disable_default_feed: bool,
+    /// Configured package feeds (legacy alias: `registries`).
+    #[serde(default, alias = "registries")]
+    pub feeds: Vec<FeedConfig>,
 }
 
 impl Default for VaelgetConfig {
@@ -68,6 +88,92 @@ impl Default for VaelgetConfig {
             features: FeatureFlags::default(),
             network: NetworkPolicy::default(),
             trust: TrustPolicy::default(),
+            default_feed: None,
+            disable_default_feed: false,
+            feeds: Vec::new(),
+        }
+    }
+}
+
+/// Declared package feed entry in `config.toml`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeedConfig {
+    /// Unique feed name (validated as a [`PackageAlias`]).
+    pub name: String,
+    /// Feed location: an `https://` or `file://` URL or a local path.
+    pub location: String,
+    /// Marks this feed as the default when `default_feed` is unset.
+    #[serde(default)]
+    pub default: bool,
+    /// Overrides `trust.require_signed_feeds` for this feed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_signed: Option<bool>,
+    /// Feed-specific verification public keys.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_keys: Vec<String>,
+}
+
+/// Fully resolved feed descriptor ready for opening a feed source.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedFeed {
+    /// Configured or built-in feed name, absent for direct locations.
+    pub name: Option<String>,
+    /// Feed URL or filesystem path.
+    pub location: String,
+    /// Whether feed signatures are required.
+    pub require_signed: bool,
+    /// Verification public keys bound to this feed.
+    pub public_keys: Vec<String>,
+    /// True when this is the built-in official feed.
+    pub is_builtin_default: bool,
+}
+
+fn builtin_default_feed() -> ResolvedFeed {
+    ResolvedFeed {
+        name: Some(OFFICIAL_DEFAULT_FEED_NAME.to_owned()),
+        location: OFFICIAL_DEFAULT_FEED_URL.to_owned(),
+        require_signed: true,
+        public_keys: vec![OFFICIAL_DEFAULT_FEED_PUBKEY.to_owned()],
+        is_builtin_default: true,
+    }
+}
+
+fn validate_feed_location(location: &str) -> Outcome<()> {
+    if location.is_empty()
+        || location.len() > 4096
+        || location
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(invalid(
+            "feed location must be a non-empty path or URL without whitespace",
+        ));
+    }
+    if location.contains("://")
+        && !(location.starts_with("https://") || location.starts_with("file://"))
+    {
+        return Err(invalid("feed location must use https:// or file://"));
+    }
+    Ok(())
+}
+
+fn validate_feed_public_keys(keys: &[String]) -> Outcome<()> {
+    #[cfg(feature = "signing")]
+    {
+        for key in keys {
+            VerifyingKey::parse(key)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "signing"))]
+    {
+        if keys.is_empty() {
+            Ok(())
+        } else {
+            Err(CoreError::Unsupported(
+                "feed public key validation requires the `signing` feature on `vaelget-config`",
+            ))
         }
     }
 }
@@ -184,10 +290,15 @@ fn validate_trusted_key(entry: &TrustedKeyEntry) -> Outcome<()> {
     for pattern in &entry.packages {
         if let Some(prefix) = pattern.strip_suffix('*') {
             if !prefix.is_empty() {
-                PackageId::new(format!("{prefix}x"))?;
+                if prefix.contains('*') {
+                    return Err(invalid("invalid trusted key package scope pattern"));
+                }
+                PackageId::new(format!("{prefix}x"))
+                    .map_err(|_| invalid("invalid trusted key package scope pattern"))?;
             }
         } else {
-            PackageId::new(pattern)?;
+            PackageId::new(pattern)
+                .map_err(|_| invalid("invalid trusted key package scope pattern"))?;
         }
     }
     #[cfg(feature = "signing")]
@@ -368,12 +479,117 @@ impl VaelgetConfig {
                 ));
             }
         }
+        let mut feed_names = std::collections::BTreeSet::new();
+        let mut default_feed_count = 0usize;
+        for feed in &self.feeds {
+            PackageAlias::new(&feed.name).map_err(|_| invalid("invalid feed name"))?;
+            if !feed_names.insert(feed.name.as_str()) {
+                return Err(invalid("duplicate feed name"));
+            }
+            validate_feed_location(&feed.location)?;
+            if feed.default {
+                default_feed_count += 1;
+            }
+            validate_feed_public_keys(&feed.public_keys)?;
+        }
+        if default_feed_count > 1 {
+            return Err(invalid("at most one feed may set `default = true`"));
+        }
+        if let Some(name) = &self.default_feed {
+            if default_feed_count > 0 {
+                return Err(invalid(
+                    "`default_feed` conflicts with a feed marked `default = true`",
+                ));
+            }
+            let configured = feed_names.contains(name.as_str());
+            let builtin = name == OFFICIAL_DEFAULT_FEED_NAME && !self.disable_default_feed;
+            if !configured && !builtin {
+                return Err(invalid(
+                    "`default_feed` must name a configured feed or the built-in official feed",
+                ));
+            }
+        }
         Ok(())
+    }
+
+    /// Resolves the feed to open from an optional explicit spec and the config.
+    ///
+    /// An explicit spec matches a configured feed name first, then falls back
+    /// to the built-in official feed (when allowed), and otherwise is treated
+    /// as a direct feed location inheriting `trust.require_signed_feeds`.
+    pub fn resolve_feed(
+        &self,
+        explicit: Option<&str>,
+        allow_builtin_default: bool,
+    ) -> Outcome<Option<ResolvedFeed>> {
+        let builtin_allowed = allow_builtin_default && !self.disable_default_feed;
+        if let Some(spec) = explicit {
+            if let Some(feed) = self.feeds.iter().find(|feed| feed.name == spec) {
+                return Ok(Some(self.resolve_configured_feed(feed)));
+            }
+            if spec == OFFICIAL_DEFAULT_FEED_NAME && builtin_allowed {
+                return Ok(Some(builtin_default_feed()));
+            }
+            validate_feed_location(spec)?;
+            return Ok(Some(ResolvedFeed {
+                name: None,
+                location: spec.to_owned(),
+                require_signed: self.trust.require_signed_feeds,
+                public_keys: Vec::new(),
+                is_builtin_default: false,
+            }));
+        }
+        if let Some(default_feed) = &self.default_feed {
+            if let Some(feed) = self.feeds.iter().find(|feed| feed.name == *default_feed) {
+                return Ok(Some(self.resolve_configured_feed(feed)));
+            }
+            if default_feed == OFFICIAL_DEFAULT_FEED_NAME && builtin_allowed {
+                return Ok(Some(builtin_default_feed()));
+            }
+            return Err(invalid(
+                "`default_feed` must name a configured feed or the built-in official feed",
+            ));
+        }
+        if let Some(feed) = self.feeds.iter().find(|feed| feed.default) {
+            return Ok(Some(self.resolve_configured_feed(feed)));
+        }
+        if self.feeds.is_empty() {
+            return Ok(builtin_allowed.then(builtin_default_feed));
+        }
+        if self.feeds.len() == 1 {
+            return Ok(Some(self.resolve_configured_feed(&self.feeds[0])));
+        }
+        Err(CoreError::Config {
+            code: "CONFIG_INVALID",
+            message: "multiple feeds are configured without a default; set `default_feed` or pass `--registry`".to_owned(),
+        })
+    }
+
+    fn resolve_configured_feed(&self, feed: &FeedConfig) -> ResolvedFeed {
+        ResolvedFeed {
+            name: Some(feed.name.clone()),
+            location: feed.location.clone(),
+            require_signed: feed
+                .require_signed
+                .unwrap_or(self.trust.require_signed_feeds),
+            public_keys: feed.public_keys.clone(),
+            is_builtin_default: false,
+        }
     }
 
     /// Renders a clean commented TOML template representing default configuration.
     pub fn to_default_toml() -> String {
         r#"version = 1
+
+# default_feed = "vaelget"
+# disable_default_feed = false
+
+# [[feeds]]
+# name = "corp"
+# location = "https://feeds.example.com/vaelget"
+# default = true
+# require_signed = true
+# public_keys = []
 
 [demands]
 auto_accept_all = false

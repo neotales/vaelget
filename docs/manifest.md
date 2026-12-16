@@ -10,7 +10,9 @@ When discovering a package inside a directory (`vget pack`, `vget registry publi
 2. `vpkg.vjs`, then `vpkg.js`, then `vpkg.mjs`
 3. `vpkg.json`, then `vpkg.toml`, then `vpkg.yaml`, then `vpkg.yml`
 
-All formats compile down to validated `VaelManifest` structures and are consolidated into **canonical JSON** (`vpkg.json` inside `.vpkg` archives and `packages/<shard>/<id>/vpkg.<version>.json` in v2 flat feeds, where `<shard>` is the leading lowercase letter `a`..`z` or `0` for digits and other non-letters).
+All formats compile down to validated `VaelManifest` structures and are consolidated into **canonical JSON** (`vpkg.json` inside `.vpkg` archives and `packages/<shard>/<scope>/<name>/vpkg.<version>.json` in v2 flat feeds, where `<shard>` is the first byte of the package's `<scope>` segment: `a`..`z`, or `0` for digits and other non-letters). Package identifiers are scoped `<scope>/<name>` (`PackageId`), e.g. `jqlang/jq` or `neotales/hello-vpkg`.
+
+`package.aliases` declares validated short-alias proposals (up to 16 unique `PackageAlias` entries, no `/`); publishing or indexing into a registry never auto-approves them. Only an explicit approved alias index (`aliases.ndjson.zst`) makes an alias resolvable. `package.tags` declares validated `PackageTag` search tags (up to 16 unique lowercase `[a-z0-9-]` entries without `--`) that a feed indexes into `tags.ndjson.zst`.
 
 ## Two root shapes: strict package manifest and embedded desired state
 
@@ -30,13 +32,13 @@ A document has one root shape, and the parser rejects the other shape instead of
 
 Inside `packages` (or its alias `tools`), entries may be strings, a map, or detailed objects:
 
-- String list: `"ripgrep"`, `"cargo:rg@0.1.0"`, `"fd@latest"` (which sets `ensure = "latest"`), `"vpkg:bat@0.24.0"`, or a local path such as `"./tools/my-tool.vpkg"`. A provider prefix selects that provider. A bare name becomes a `vpkg` entry keyed by that id, with package, path, and registry all unset. The package id derives from the name, the provider package name, or the path stem.
-- Map: keys are package ids or provider-qualified names. Values `""`, `"*"`, `"latest"`, and `"absent"` set presence or `ensure`. Any other string is a version requirement, or a provider shorthand when it carries a prefix.
+- String list: `"acme/ripgrep"`, `"cargo:rg@0.1.0"`, `"jqlang/jq@latest"` (which sets `ensure = "latest"`), `"vpkg:acme/bat@0.24.0"`, or a local path such as `"./tools/my-tool.vpkg"`. A provider prefix selects that provider; non-`vpkg` provider shorthands derive a scoped local id `<provider>/<package>` (for example `brew:jq` becomes `brew/jq`). A scoped ID becomes a `vpkg` entry with package, path, and registry unset. Local path stems derive `local/<stem>`, and `DesiredPackageSpec` IDs must be scoped `<scope>/<name>`.
+- Map: keys are scoped package ids (`<scope>/<name>`) or provider-qualified names. Values `""`, `"*"`, `"latest"`, and `"absent"` set presence or `ensure`. Any other string is a version requirement, or a provider shorthand when it carries a prefix.
 - Detailed objects: use a nested `source`, or flat `provider`, `package`, `path`, and `registry` fields. Setting both forms fails. `id` must agree with a map key when both are present.
 
 CamelCase aliases are accepted for `schemaVersion`, `rebootPolicy`, `allowMajorUpgrades`, `dependsOn`, `rebootReason`, `acceptDemands`, and `sideBySide`. Setting both the snake_case and camelCase spellings of one field fails instead of discarding one value.
 
-Parsing is bounded. A profile document is limited to 1 MiB, nesting depth 64, and 65,536 nodes. `MachineParseOptions` carries the caller default scope, the section path, and a fallback machine id. A packages-only profile gets `schema_version = 1`, no registries, the caller default scope (user when the caller sets none), and the fallback id sanitized to a valid package id (`profile` when no usable fallback is given).
+Parsing is bounded. A profile document is limited to 1 MiB, nesting depth 64, and 65,536 nodes. `MachineParseOptions` carries the caller default scope, the section path, and a fallback machine id. A packages-only profile gets `schema_version = 1`, no registries, the caller default scope (user when the caller sets none), and the fallback machine id sanitized to `machine/<name>` (`machine/profile` when no usable fallback is given).
 
 Scopes resolve per provider through `ospm_provider_scopes`. Providers such as `cargo`, `go`, `pnpm`, and `vpkg` support project, user, and global scopes. System managers such as `apt`, `dnf`, `pacman`, and `choco` support global only. `scoop` supports user only. `winget`, `brew`, and `flatpak`, plus any unrecognized provider, support user and global, and a project default falls back to user. An explicit scope outside the supported set fails closed. `DesiredPackageSpec::effective_scope` applies the same rule for one entry.
 
@@ -73,7 +75,7 @@ Downloads existing upstream software (`raw`, `tar`, `tar.gz`, `tar.zst`, `tar.xz
 
 Dependencies are declared as `[[dependencies]]` with package IDs and optional SemVer constraints. Registry installs resolve the transitive DAG before writing files. Upgrades compare the persisted SQLite baseline against the new `DemandsReport` via `DemandsDiff` and require renewed approval if privileged demands increase.
 
-Shared project and multi-version installs live under `$VAEL_DATA_HOME`, `$XDG_DATA_HOME/vael`, or `~/.local/share/vael` (Windows: `%USERPROFILE%\.local\share\vael` with `%LOCALAPPDATA%\vael` fallback) in `installs/vpkg/<id>/<version>/`, with project state at `projects/<key>/state.sqlite`. User binaries and active user shims go to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Vaelget\bin`). Project scope writes no project-local binaries, shims, or user shims. Use `vget --project <dir> which`, `exec`, or `env`, or use Vaelhearth.
+Shared project and multi-version installs live under `$VAEL_DATA_HOME`, `$XDG_DATA_HOME/vael`, or `~/.local/share/vael` (Windows: `%USERPROFILE%\.local\share\vael` with `%LOCALAPPDATA%\vael` fallback) in `installs/vpkg/<scope>/<name>/<version>/`, with project state at `projects/<key>/state.sqlite`. User binaries and active user shims go to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Vaelget\bin`). Project scope writes no project-local binaries, shims, or user shims. Use `vget --project <dir> which`, `exec`, or `env`, or use Vaelhearth.
 
 Privileged operations must be declared upfront in `[demands]`:
 
@@ -112,7 +114,7 @@ Trust and network policy in `config.toml` support `[trust]` (`require_signatures
 
 ## Managed environment variables (`[[install.env]]`)
 
-Packages declare managed environment variables under `[[install.env]]`, gated by `[demands] env = true`. Side-by-side installs across `project`, `user`, and `global` scopes isolate `SafeRoot::Env` inside `installs/vpkg/<id>/<version>/env/`. In `user` and `global` scopes, `vget use` switches the projected environment files alongside shims.
+Packages declare managed environment variables under `[[install.env]]`, gated by `[demands] env = true`. Side-by-side installs across `project`, `user`, and `global` scopes isolate `SafeRoot::Env` inside `installs/vpkg/<scope>/<name>/<version>/env/`. In `user` and `global` scopes, `vget use` switches the projected environment files alongside shims.
 
 - **`key`.** Validated by `validate_env_key`. It rejects linker and runtime injection keys: `LD_*`, `DYLD_*`, `PATH`, `IFS`, `BASH_ENV`, `ENV`, `COMSPEC`, `PATHEXT`, `PROMPT_COMMAND`, `ZDOTDIR`, `SHELLOPTS`, `PS4`, `NODE_OPTIONS`, `PYTHONSTARTUP`, `PERL5OPT`, `RUBYOPT`, `GIT_SSH_COMMAND`, and `GIT_EXEC_PATH`.
 - **Literal or template `value`.** Cannot be combined with `root` or `path`. Supports compile-time placeholders (`{{package_id}}`, `{{version}}`, `{{os}}`, `{{arch}}`, `{{scope}}`), install-time placeholders (`{{install_dir}}`, `{{bin_dir}}`, `{{app_dir}}`, `{{data_dir}}`, `{{config_dir}}`, `{{cache_dir}}`), and activation-time `{{project_dir}}`. `{{project_dir}}` expands only in `project` scope and is skipped outside it so shared version slots stay project-agnostic.

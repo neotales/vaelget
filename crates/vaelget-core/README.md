@@ -1,6 +1,6 @@
 # `vaelget-core` — 0.0.0-alpha.0
 
-Shared types and contracts for Vaelget packages: identities, target matching, checksums, safe paths, environment operations, and install journals. The crate forbids unsafe code.
+Shared types and contracts for Vaelget packages: scoped identities (`PackageId` `<scope>/<name>`, `PackageAlias`, and `PackageTag`), target matching, checksums, safe paths, environment operations, and install journals. The crate forbids unsafe code. Scoped IDs validate each segment (`<= 64` lowercase bytes, safe separators), and `PackageId::file_slug()` produces the injective, letter-prefixed `p<scope-len>-<scope>-<name>` slug (at most 133 bytes of `[a-z0-9._-]`) for flat filenames and launcher identifiers.
 
 ```toml
 [dependencies]

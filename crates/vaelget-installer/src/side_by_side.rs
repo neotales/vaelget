@@ -651,10 +651,11 @@ fn remove_shim_file(shim_dir: &Path, bin_name: &str, target_os: TargetOs) -> Out
 }
 
 fn managed_env_filenames(id: &PackageId) -> [String; 3] {
+    let slug = id.file_slug();
     [
-        format!("vaelget-{}.json", id.as_str()),
-        format!("vaelget-{}.sh", id.as_str()),
-        format!("vaelget-{}.ps1", id.as_str()),
+        format!("vaelget-{slug}.json"),
+        format!("vaelget-{slug}.sh"),
+        format!("vaelget-{slug}.ps1"),
     ]
 }
 

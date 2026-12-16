@@ -15,8 +15,8 @@ Apply packages from a concise YAML profile:
 
 ```yaml
 packages:
-  - ripgrep
-  - jq@latest
+  - acme/ripgrep
+  - jqlang/jq@latest
 ```
 
 Save the file as `packages.yaml`, then review the plan and apply it:
@@ -49,7 +49,7 @@ vget pack ./hello --output /tmp/hello.vpkg
 vget --root /tmp/sandbox install /tmp/hello.vpkg
 ```
 
-`vget --root` confines package changes to the selected sandbox. It does not install host OSPM packages or allow privileged script modules.
+`vget --root` confines package changes to the selected sandbox. It does not install host OSPM packages or allow privileged script modules. Without `--registry`, commands use configured feeds in `config.toml` or the built-in official feed; disable the built-in default with `--no-default-feed` or `VAELGET_DISABLE_DEFAULT_FEED=1`.
 
 ## Where files live
 
@@ -59,7 +59,7 @@ vget --root /tmp/sandbox install /tmp/hello.vpkg
 | `user` | Shared store, with binaries and active version shims in `~/.local/bin` | Shared store, with binaries and active version shims in `~/.local/bin` | Shared store, with binaries and active version shims in `%LOCALAPPDATA%\Vaelget\bin` |
 | `machine` | Installer-managed system locations | Installer-managed system locations | Installer-managed system locations |
 
-Versioned packages live in `installs/vpkg/<id>/<version>/`. Project state lives in `projects/<key>/state.sqlite`. Project scope does not write binaries into the project or user bin directory. Use `vget --project <dir> env` or `vget --project <dir> exec <command>` to activate installed project tools. [Vaelhearth](https://github.com/neotales/vaelhearth) can also activate them.
+Versioned packages live in `installs/vpkg/<scope>/<name>/<version>/`. Package IDs are scoped `<scope>/<name>`; short aliases are only usable when approved by the active feed. Project state lives in `projects/<key>/state.sqlite`. Project scope does not write binaries into the project or user bin directory. Use `vget --project <dir> env` or `vget --project <dir> exec <command>` to activate installed project tools. [Vaelhearth](https://github.com/neotales/vaelhearth) can also activate them.
 
 ## Workspace crates
 

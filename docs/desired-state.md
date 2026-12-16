@@ -6,18 +6,18 @@ Profiles support TOML, YAML, JSON, and pure `.vts`, `.ts`, `.mts`, `.vjs`, `.js`
 
 ## Write a package profile
 
-The concise `packages` field accepts a list, a map, or detailed objects. The `machine` metadata is optional. Without it, `vget` uses the file stem or `profile` (library callers can also set `MachineParseOptions::fallback_id`).
+The concise `packages` field accepts a list, a map, or detailed objects. The `machine` metadata is optional. Without it, `vget` uses `machine/<file-stem>` or `machine/profile` (library callers can also set `MachineParseOptions::fallback_id`).
 
 List items accept package IDs, ID and version pairs, provider prefixes, and local package paths:
 
 ```yaml
 packages:
-  - ripgrep
-  - ripgrep@14.1.0
-  - jq@latest
+  - acme/ripgrep
+  - acme/ripgrep@14.1.0
+  - jqlang/jq@latest
   - brew:jq
   - apt:curl
-  - vpkg:my-app@^1.2
+  - vpkg:acme/my-app@^1.2
   - ./dist/my-app.vpkg
 ```
 
@@ -25,14 +25,15 @@ Map entries use the key as the package name. A string value sets its version. An
 
 ```yaml
 packages:
-  ripgrep: "14.1.0"
-  jq:
+  acme/ripgrep: "14.1.0"
+  acme/jq:
     provider: brew
+    package: jq
     os: macos
   "apt:curl": latest
 ```
 
-Detailed objects accept `id`, `provider`, `package`, `path`, `registry`, `version`, `scope`, `ensure`, `os`, `arch`, `depends_on`, `reboot`, `reboot_reason`, `accept_demands`, and `side_by_side`. The camelCase forms `dependsOn`, `rebootReason`, `acceptDemands`, and `sideBySide` are aliases. `scope` selects the installation scope; `target` is an alias for `scope`. `os` and `arch` accept a string or a list. `registries` accepts a list of `{ name, location }` objects or a map from registry name to location.
+Detailed objects accept `id`, `provider`, `package`, `path`, `registry`, `version`, `scope`, `ensure`, `os`, `arch`, `depends_on`, `reboot`, `reboot_reason`, `accept_demands`, and `side_by_side`. The camelCase forms `dependsOn`, `rebootReason`, `acceptDemands`, and `sideBySide` are aliases. `scope` selects the installation scope; `target` is an alias for `scope`. `os` and `arch` accept a string or a list. `registries` accepts a list of `{ name, location }` objects or a map from registry name to location. Profiles with no `registries` and no `--registry` use configured feeds in `config.toml` (or the built-in official feed unless disabled with `--no-default-feed`/`VAELGET_DISABLE_DEFAULT_FEED=1`).
 
 Conflicting aliases fail closed. For example, a profile cannot set both `schema_version` and `schemaVersion`, or both `packages` and `tools`. A provider source cannot combine incompatible fields such as `provider: apt` with `path` or `registry`.
 
@@ -40,7 +41,7 @@ The full legacy form remains supported:
 
 ```toml
 [[packages]]
-id = "git"
+id = "acme/git"
 ensure = "present"
 
 [packages.source]
@@ -84,9 +85,9 @@ The third class accepts `defaults.scope` only when it is `user` or `global`. It 
 
 Project packages use the shared store. The data root is `$VAEL_DATA_HOME`, then `$XDG_DATA_HOME/vael`, then `~/.local/share/vael` on Linux and macOS. Windows uses `%USERPROFILE%\.local\share\vael`, then `%LOCALAPPDATA%\vael`.
 
-Versioned packages live at `installs/vpkg/<id>/<version>/`. Project state lives at `projects/<key>/state.sqlite`. Project scope does not write project-local binaries or modify `~/.local/bin`. User binaries and active user-version shims go in `~/.local/bin` on Linux and macOS, or `%LOCALAPPDATA%\Vaelget\bin` on Windows.
+Versioned packages live at `installs/vpkg/<scope>/<name>/<version>/`. Project state lives at `projects/<key>/state.sqlite`. Project scope does not write project-local binaries or modify `~/.local/bin`. User binaries and active user-version shims go in `~/.local/bin` on Linux and macOS, or `%LOCALAPPDATA%\Vaelget\bin` on Windows.
 
-`vget --project <dir> env` outputs validated active package `PATH` entries and managed package environment variables (`set`, `default`, `prepend_path`, and `append_path`) for `bash`, `zsh`, `fish`, `powershell`, and `nushell`. With `--json`, it returns `path_entries`, `env`, and `env_ops` entries carrying `key`, `op`, `value`, and `source_package`. `vget --project <dir> exec` also applies the resolved managed environment variables and `PATH` entries to the child process:
+`vget --project <dir> env` outputs validated active package `PATH` entries and managed package environment variables (`set`, `default`, `prepend_path`, and `append_path`) for `bash`, `zsh`, `fish`, `powershell`, and `nushell`. With `--json`, it returns `path_entries`, `env`, and `env_ops` entries carrying `key`, `op`, `value`, and `source_package` (the package file slug `p<scope-len>-<scope>-<name>`). `vget --project <dir> exec` also applies the resolved managed environment variables and `PATH` entries to the child process:
 
 ```sh
 eval "$(vget --project . env)"

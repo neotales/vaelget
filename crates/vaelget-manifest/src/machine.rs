@@ -626,7 +626,7 @@ fn check_bounds(root: &serde_json::Value) -> Outcome<()> {
     Ok(())
 }
 
-fn sanitize_identifier(raw: &str) -> Outcome<PackageId> {
+fn sanitize_segment(raw: &str) -> String {
     let transformed: String = raw
         .chars()
         .map(|c| {
@@ -639,10 +639,16 @@ fn sanitize_identifier(raw: &str) -> Outcome<PackageId> {
             }
         })
         .collect();
-    let trimmed = transformed
+    transformed
         .trim_start_matches(['-', '_', '.'])
-        .trim_end_matches(['-', '_', '.']);
-    PackageId::new(trimmed.to_owned())
+        .trim_end_matches(['-', '_', '.'])
+        .to_owned()
+}
+
+fn sanitize_scoped_identifier(scope: &str, raw: &str) -> Outcome<PackageId> {
+    let scope = sanitize_segment(scope);
+    let name = sanitize_segment(raw);
+    PackageId::from_parts(scope, name)
         .map_err(|_| manifest_err("cannot derive a valid package id from package name"))
 }
 
@@ -656,7 +662,7 @@ fn file_stem_id(path: &str) -> Outcome<PackageId> {
             break;
         }
     }
-    sanitize_identifier(stem)
+    sanitize_scoped_identifier("local", stem)
 }
 
 fn normalize_package_path(raw: &str) -> Outcome<String> {
@@ -703,16 +709,25 @@ fn is_path_shorthand(input: &str) -> bool {
     if provider_prefix(input).is_some() {
         return false;
     }
-    if input.starts_with("./") || input.starts_with('/') || input.starts_with('\\') {
-        return true;
-    }
-    if input.contains('/') || input.contains('\\') {
+    if input.starts_with("./")
+        || input.starts_with('/')
+        || input.starts_with('\\')
+        || input.contains('\\')
+    {
         return true;
     }
     let lower = input.to_ascii_lowercase();
-    [".vpkg", ".toml", ".yaml", ".yml", ".json"]
+    if [".vpkg", ".toml", ".yaml", ".yml", ".json"]
         .iter()
         .any(|ext| lower.ends_with(ext))
+    {
+        return true;
+    }
+    if input.contains('/') {
+        let (name, _) = split_version(input).unwrap_or((input, None));
+        return PackageId::new(name.to_owned()).is_err();
+    }
+    false
 }
 
 fn base_spec(
@@ -767,7 +782,7 @@ fn parse_provider_shorthand(
     let provider_id = ProviderId::new(provider.to_owned())?;
     let id = match override_id {
         Some(id) => id,
-        None => sanitize_identifier(pkg)?,
+        None => sanitize_scoped_identifier(provider_id.as_str(), pkg)?,
     };
     Ok(base_spec(
         id,
@@ -831,8 +846,14 @@ fn map_key_context(key: &str) -> Outcome<MapKeyContext> {
         if pkg.is_empty() {
             return Err(manifest_err("empty package in map key"));
         }
+        let id = if provider == "vpkg" {
+            PackageId::new(pkg.to_owned())
+                .map_err(|_| manifest_err("invalid vpkg package id in map key"))?
+        } else {
+            sanitize_scoped_identifier(provider, pkg)?
+        };
         return Ok(MapKeyContext {
-            id: sanitize_identifier(pkg)?,
+            id,
             default_package: Some(pkg.to_owned()),
             provider: Some(provider.to_owned()),
         });
@@ -1086,7 +1107,9 @@ fn detailed_spec(raw: RawPackageEntry, map_key: Option<&str>) -> Outcome<Desired
             DesiredPackageSource::Vpkg { .. } => {
                 return Err(manifest_err("package entry is missing 'id'"));
             }
-            DesiredPackageSource::Ospm { package, .. } => sanitize_identifier(package)?,
+            DesiredPackageSource::Ospm { provider, package } => {
+                sanitize_scoped_identifier(provider.as_str(), package)?
+            }
         }
     };
 
@@ -1188,8 +1211,11 @@ fn fallback_machine(options: &MachineParseOptions) -> MachineMetadata {
     let id = options
         .fallback_id
         .as_deref()
-        .and_then(|raw| sanitize_identifier(raw).ok())
-        .unwrap_or_else(|| PackageId::new("profile").expect("profile is a valid package id"));
+        .and_then(|raw| sanitize_scoped_identifier("machine", raw).ok())
+        .unwrap_or_else(|| {
+            PackageId::from_parts("machine", "profile")
+                .expect("machine/profile is a valid package id")
+        });
     MachineMetadata {
         id,
         name: String::new(),

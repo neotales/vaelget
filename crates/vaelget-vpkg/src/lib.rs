@@ -182,6 +182,7 @@ impl VpkgBuilder {
                 homepage: None,
                 license: None,
                 authors: Vec::new(),
+                aliases: Vec::new(),
                 tags: Vec::new(),
             },
             demands: ManifestDemands::default(),

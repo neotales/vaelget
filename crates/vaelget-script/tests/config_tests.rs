@@ -44,10 +44,11 @@ for (const entry of checksums) {
 export default defineConfig({
   schemaVersion: 1,
   package: {
-    id: "loop-tool",
+    id: "neotales/loop-tool",
     name: "Loop Tool",
     version: "1.4.0",
     kind: KIND.EXTERNAL,
+    aliases: ["lt", "loop"],
     tags: ["cli", "matrix"],
   },
   demands: {
@@ -78,7 +79,25 @@ export default defineConfig({
     )
     .unwrap();
 
-    assert_eq!(eval.manifest.package.id.as_str(), "loop-tool");
+    assert_eq!(eval.manifest.package.id.as_str(), "neotales/loop-tool");
+    assert_eq!(
+        eval.manifest
+            .package
+            .aliases
+            .iter()
+            .map(|a| a.as_str())
+            .collect::<Vec<_>>(),
+        vec!["lt", "loop"]
+    );
+    assert_eq!(
+        eval.manifest
+            .package
+            .tags
+            .iter()
+            .map(|t| t.as_str())
+            .collect::<Vec<_>>(),
+        vec!["cli", "matrix"]
+    );
     assert_eq!(eval.manifest.package.kind, PackageKind::External);
     assert_eq!(eval.manifest.sources.len(), 2);
     assert_eq!(eval.manifest.sources[0].strip_components, 1);
@@ -98,7 +117,7 @@ import { defineConfig, matrix } from "vaelget:vpkg";
 
 export default defineConfig({
   package: {
-    id: "meta-matrix",
+    id: "neotales/meta-matrix",
     version: "2.0.0",
     kind: "meta",
   },
@@ -107,7 +126,7 @@ export default defineConfig({
     ({ os, arch }) => ({
       os,
       arch,
-      package: `meta-matrix-${os}-${arch}`,
+      package: `neotales/meta-matrix-${os}-${arch}`,
     }),
   ),
 });
@@ -131,7 +150,7 @@ export default defineConfig({
             .as_ref()
             .unwrap()
             .as_str(),
-        "meta-matrix-macos-aarch64"
+        "neotales/meta-matrix-macos-aarch64"
     );
 }
 
@@ -157,7 +176,7 @@ import { buildBins } from "./meta-helpers.ts";
 
 export default defineConfig((ctx) => ({
   package: {
-    id: "auto-pkg",
+    id: "neotales/auto-pkg",
     version: ctx.vars.version ?? "0.1.0",
   },
   install: {
@@ -182,7 +201,7 @@ export default defineConfig((ctx) => ({
 fn rejects_conflicting_case_aliases_and_host_modules_in_config_eval() {
     let conflict = br#"
 export default defineConfig({
-  package: { id: "bad-conflict", version: "1.0.0" },
+  package: { id: "neotales/bad-conflict", version: "1.0.0" },
   demands: { script_modules: ["vael:path"], scriptModules: ["vael:path"] },
 });
 "#;
@@ -199,7 +218,7 @@ export default defineConfig({
 
     for bad_mod in ["vael:fs", "vael:exec", "vael:fetch", "node:fs"] {
         let src = format!(
-            r#"import * as x from "{bad_mod}"; export default defineConfig({{ package: {{ id: "bad", version: "1.0.0" }}, x }});"#
+            r#"import * as x from "{bad_mod}"; export default defineConfig({{ package: {{ id: "neotales/bad", version: "1.0.0" }}, x }});"#
         );
         assert!(
             eval_config_source(
@@ -236,8 +255,10 @@ import { ARCH, OS, defineTargetMatrix } from "vaelget:config";
 
 export default defineTargetMatrix((ctx) => ({
   package: {
-    id: "demo-tool",
+    id: "neotales/demo-tool",
     name: "Demo Tool",
+    aliases: ["dt"],
+    tags: ["bundle"],
     version: ctx.vars.version ?? "1.0.0",
     license: "MIT",
   },
@@ -296,9 +317,17 @@ export default defineTargetMatrix((ctx) => ({
     assert_eq!(bundle.packages.len(), 3);
     assert_eq!(
         bundle.packages[0].manifest.package.id.as_str(),
-        "demo-tool-linux-x86_64"
+        "neotales/demo-tool-linux-x86_64"
     );
     assert_eq!(bundle.packages[0].manifest.package.version, "2.3.0");
+    assert_eq!(
+        bundle.packages[0].manifest.package.aliases[0].as_str(),
+        "dt"
+    );
+    assert_eq!(
+        bundle.packages[0].manifest.package.tags[0].as_str(),
+        "bundle"
+    );
     assert_eq!(
         bundle.packages[0].bin_dir.as_deref(),
         Some("dist/linux-x86_64/bin")
@@ -306,15 +335,17 @@ export default defineTargetMatrix((ctx) => ({
     assert_eq!(bundle.packages[0].files_dir.as_deref(), Some("files"));
     assert_eq!(
         bundle.packages[1].manifest.package.id.as_str(),
-        "demo-tool-linux-x86_64-musl"
+        "neotales/demo-tool-linux-x86_64-musl"
     );
     assert_eq!(
         bundle.packages[2].manifest.package.id.as_str(),
-        "demo-tool-windows-x86_64"
+        "neotales/demo-tool-windows-x86_64"
     );
 
     let meta = bundle.meta.expect("expected generated meta manifest");
-    assert_eq!(meta.package.id.as_str(), "demo-tool");
+    assert_eq!(meta.package.id.as_str(), "neotales/demo-tool");
+    assert_eq!(meta.package.aliases[0].as_str(), "dt");
+    assert_eq!(meta.package.tags[0].as_str(), "bundle");
     assert_eq!(meta.package.kind, PackageKind::Meta);
     assert_eq!(meta.targets.len(), 4);
     let linux_musl =
@@ -326,7 +357,7 @@ export default defineTargetMatrix((ctx) => ({
             .as_ref()
             .unwrap()
             .as_str(),
-        "demo-tool-linux-x86_64-musl"
+        "neotales/demo-tool-linux-x86_64-musl"
     );
 
     // 2. Manual for-loop with `defineBundle` + explicit `bins` mappings and dist dir_files discovery
@@ -345,7 +376,7 @@ export default defineBundle((ctx) => {
     packages.push({
       bins: [{ src: rel, dest: "app" }],
       manifest: {
-        package: { id: "app-linux-x86_64", version: "0.9.0", kind: KIND.PACKAGE },
+        package: { id: "neotales/app-linux-x86_64", version: "0.9.0", kind: KIND.PACKAGE, aliases: ["app"], tags: ["bundle"] },
         install: { bins: ["bin/app"] },
       },
     });
@@ -361,6 +392,14 @@ export default defineBundle((ctx) => {
         panic!("expected bundle");
     };
     assert_eq!(dir_bundle.packages.len(), 1);
+    assert_eq!(
+        dir_bundle.packages[0].manifest.package.aliases[0].as_str(),
+        "app"
+    );
+    assert_eq!(
+        dir_bundle.packages[0].manifest.package.tags[0].as_str(),
+        "bundle"
+    );
     assert_eq!(dir_bundle.packages[0].bins.len(), 1);
     assert_eq!(dir_bundle.packages[0].bins[0].src, "dist/app-linux-x86_64");
     assert!(dir_bundle.meta.is_none());
@@ -369,43 +408,43 @@ export default defineBundle((ctx) => {
     let invalid_cases: &[(&str, &str)] = &[
         (
             "path traversal in binDir",
-            r#"export default defineBundle({ packages: [{ binDir: "../escape", manifest: { package: { id: "a", version: "1.0.0" } } }] });"#,
+            r#"export default defineBundle({ packages: [{ binDir: "../escape", manifest: { package: { id: "neotales/a", version: "1.0.0" } } }] });"#,
         ),
         (
             "path traversal in bins.src",
-            r#"export default defineBundle({ packages: [{ bins: [{ src: "../secret" }], manifest: { package: { id: "a", version: "1.0.0" } } }] });"#,
+            r#"export default defineBundle({ packages: [{ bins: [{ src: "../secret" }], manifest: { package: { id: "neotales/a", version: "1.0.0" } } }] });"#,
         ),
         (
             "duplicate package id+version",
             r#"export default defineBundle({ packages: [
-                { manifest: { package: { id: "dup", version: "1.0.0" } } },
-                { manifest: { package: { id: "dup", version: "1.0.0" } } }
+                { manifest: { package: { id: "neotales/dup", version: "1.0.0" } } },
+                { manifest: { package: { id: "neotales/dup", version: "1.0.0" } } }
             ] });"#,
         ),
         (
             "file mapping on meta manifest inside packages[]",
             r#"export default defineBundle({ packages: [
-                { binDir: "bin", manifest: { package: { id: "m", version: "1.0.0", kind: "meta" }, targets: [{ os: "linux", arch: "x86_64", package: "x" }] } }
+                { binDir: "bin", manifest: { package: { id: "neotales/m", version: "1.0.0", kind: "meta" }, targets: [{ os: "linux", arch: "x86_64", package: "neotales/x" }] } }
             ] });"#,
         ),
         (
             "file mapping on external manifest inside packages[]",
             r#"export default defineBundle({ packages: [
-                { files: [{ src: "files/x" }], manifest: { package: { id: "e", version: "1.0.0", kind: "external" }, sources: [{ os: "linux", arch: "x86_64", url: "https://example.com/x", sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }] } }
+                { files: [{ src: "files/x" }], manifest: { package: { id: "neotales/e", version: "1.0.0", kind: "external" }, sources: [{ os: "linux", arch: "x86_64", url: "https://example.com/x", sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }] } }
             ] });"#,
         ),
         (
             "latest version not present in bundle",
             r#"export default defineBundle({
-                packages: [{ manifest: { package: { id: "p", version: "1.0.0" } } }],
+                packages: [{ manifest: { package: { id: "neotales/p", version: "1.0.0" } } }],
                 latest: "9.9.9"
             });"#,
         ),
         (
             "package manifest inside bundle.meta",
             r#"export default defineBundle({
-                packages: [{ manifest: { package: { id: "p", version: "1.0.0" } } }],
-                meta: { package: { id: "m", version: "1.0.0", kind: "package" } }
+                packages: [{ manifest: { package: { id: "neotales/p", version: "1.0.0" } } }],
+                meta: { package: { id: "neotales/m", version: "1.0.0", kind: "package" } }
             });"#,
         ),
         (
@@ -432,7 +471,7 @@ fn source_matrix_supports_object_keys_omit_abi_callbacks_and_global() {
 import { defineConfig, sourceMatrix } from "vaelget:config";
 
 export default defineConfig({
-  package: { id: "mux-tool", version: "1.0.0", kind: "external" },
+  package: { id: "neotales/mux-tool", version: "1.0.0", kind: "external" },
   sources: sourceMatrix(
     {
       "linux-x86_64-gnu": { asset: "mux-linux-gnu.tar.gz", sha256: "a".repeat(64) },
@@ -509,7 +548,7 @@ export default defineConfig({
     // helper is also attached to globalThis for plain `vpkg.vts` scripts.
     let arr_src = br#"
 export default defineConfig({
-  package: { id: "mux-arr", version: "1.0.0", kind: "external" },
+  package: { id: "neotales/mux-arr", version: "1.0.0", kind: "external" },
   sources: globalThis.sourceMatrix(
     [
       { target: "macos-aarch64", asset: "mux-macos.tar.gz", sha256: "d".repeat(64), strip_components: 2 },
@@ -554,7 +593,7 @@ export default defineConfig({
     // Missing format can be required explicitly with defaultArchiveFormat: false.
     let missing_format = br#"
 export default defineConfig({
-  package: { id: "mux-no-fmt", version: "1.0.0", kind: "external" },
+  package: { id: "neotales/mux-no-fmt", version: "1.0.0", kind: "external" },
   sources: sourceMatrix(
     { "linux-x86_64": { url: "https://example.com/x", sha256: "a".repeat(64) } },
     { defaultArchiveFormat: false },
@@ -579,7 +618,7 @@ fn define_external_releases_builds_multi_version_bundle_and_validates_latest() {
 import { defineExternalReleases, sourceMatrix } from "vaelget:config";
 
 export default defineExternalReleases({
-  package: { id: "mux-tool", name: "Mux Tool", license: "MIT" },
+  package: { id: "neotales/mux-tool", name: "Mux Tool", license: "MIT", aliases: ["mx"], tags: ["tool"] },
   latest: "1.0.0",
   demands: (rel, version) => ({ network: true }),
   releases: {
@@ -616,8 +655,10 @@ export default defineExternalReleases({
     assert_eq!(bundle.packages[0].manifest.package.version, "1.0.0");
     assert_eq!(bundle.packages[1].manifest.package.version, "2.0.0");
     for entry in &bundle.packages {
-        assert_eq!(entry.manifest.package.id.as_str(), "mux-tool");
+        assert_eq!(entry.manifest.package.id.as_str(), "neotales/mux-tool");
         assert_eq!(entry.manifest.package.kind, PackageKind::External);
+        assert_eq!(entry.manifest.package.aliases[0].as_str(), "mx");
+        assert_eq!(entry.manifest.package.tags[0].as_str(), "tool");
         assert_eq!(entry.manifest.sources.len(), 2);
         assert!(entry.manifest.demands.network);
         assert!(entry.manifest.install.bin.is_some());
@@ -633,7 +674,7 @@ export default defineExternalReleases({
 import { defineBundle, defineExternalReleases } from "vaelget:config";
 
 export default defineExternalReleases((ctx) => ({
-  package: { id: "arr-rel", name: "Arr Rel" },
+  package: { id: "neotales/arr-rel", name: "Arr Rel" },
   latest: ctx.vars.latest ?? "1.0.0",
   releases: [
     { version: "1.0.0", url: "https://example.com/1.0.0.tar.gz" },
@@ -674,7 +715,7 @@ export default defineExternalReleases((ctx) => ({
 import { defineBundle, defineExternalReleases } from "vaelget:config";
 
 export default defineBundle({
-  packages: [{ manifest: { package: { id: "p", version: "1.0.0", kind: "external" }, sources: [{ os: "linux", arch: "x86_64", url: "https://example.com/x", sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }] } }],
+  packages: [{ manifest: { package: { id: "neotales/p", version: "1.0.0", kind: "external" }, sources: [{ os: "linux", arch: "x86_64", url: "https://example.com/x", sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }] } }],
   latest: "1.0.0",
 });
 "#;
@@ -695,7 +736,7 @@ export default defineBundle({
     let bad_latest = br#"
 import { defineExternalReleases } from "vaelget:config";
 export default defineExternalReleases({
-  package: { id: "bad-rel" },
+  package: { id: "neotales/bad-rel" },
   latest: "9.9.9",
   releases: { "1.0.0": {} },
   sources: () => [{ os: "linux", arch: "x86_64", url: "https://example.com/x", sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }],
@@ -715,7 +756,7 @@ export default defineExternalReleases({
     let empty_releases = br#"
 import { defineExternalReleases } from "vaelget:config";
 export default defineExternalReleases({
-  package: { id: "empty-rel" },
+  package: { id: "neotales/empty-rel" },
   releases: {},
   sources: () => [],
 });
@@ -737,7 +778,7 @@ fn define_external_releases_rejects_duplicate_array_versions() {
     let src = br#"
 import { defineExternalReleases } from "vaelget:config";
 export default defineExternalReleases({
-  package: { id: "dup-rel" },
+  package: { id: "neotales/dup-rel" },
   releases: [
     { version: "1.0.0", url: "https://example.com/1.tar.gz" },
     { version: "1.0.0", url: "https://example.com/1b.tar.gz" },
@@ -764,7 +805,7 @@ fn source_matrix_entry_fields_override_shared_options_and_callbacks() {
 import { defineConfig, sourceMatrix } from "vaelget:config";
 
 export default defineConfig({
-  package: { id: "mux-override", version: "1.0.0", kind: "external" },
+  package: { id: "neotales/mux-override", version: "1.0.0", kind: "external" },
   sources: sourceMatrix(
     [
       {
@@ -830,8 +871,8 @@ fn bundle_with_latest_rejects_multiple_package_ids() {
 import { defineBundle } from "vaelget:config";
 export default defineBundle({
   packages: [
-    { manifest: { package: { id: "one", version: "1.0.0", kind: "external" }, sources: [{ os: "linux", arch: "x86_64", url: "https://example.com/1", sha256: "a".repeat(64), format: "tar.gz" }] } },
-    { manifest: { package: { id: "two", version: "1.0.0", kind: "external" }, sources: [{ os: "linux", arch: "x86_64", url: "https://example.com/2", sha256: "b".repeat(64), format: "tar.gz" }] } },
+    { manifest: { package: { id: "neotales/one", version: "1.0.0", kind: "external" }, sources: [{ os: "linux", arch: "x86_64", url: "https://example.com/1", sha256: "a".repeat(64), format: "tar.gz" }] } },
+    { manifest: { package: { id: "neotales/two", version: "1.0.0", kind: "external" }, sources: [{ os: "linux", arch: "x86_64", url: "https://example.com/2", sha256: "b".repeat(64), format: "tar.gz" }] } },
   ],
   latest: "1.0.0",
 });
@@ -850,7 +891,7 @@ export default defineBundle({
 
 #[test]
 fn config_script_supports_reboot_fields() {
-    let src = br#"export default { package: { id: 'reboot-app', version: '1.0.0' }, install: { rebootRequired: true, rebootReason: 'Driver update' } };"#;
+    let src = br#"export default { package: { id: 'neotales/reboot-app', version: '1.0.0' }, install: { rebootRequired: true, rebootReason: 'Driver update' } };"#;
     let eval = eval_config_source(
         "vpkg.ts",
         src,
@@ -876,12 +917,12 @@ fn machine_config_factory_and_constants() {
 import { defineMachineConfig, ENSURE, REBOOT_POLICY, REBOOT } from "vaelget:config";
 export default defineMachineConfig(ctx => {
   const packages = [];
-  for (const id of ["git", "editor"]) {
-    if (id === "editor" && ctx.vars.editor !== "yes") continue;
+  for (const id of ["neotales/git", "neotales/editor"]) {
+    if (id === "neotales/editor" && ctx.vars.editor !== "yes") continue;
     packages.push({ id, ensure: ENSURE.PRESENT, reboot: REBOOT.NONE,
-      dependsOn: id === "editor" ? ["git"] : [], sideBySide: true });
+      dependsOn: id === "neotales/editor" ? ["neotales/git"] : [], sideBySide: true });
   }
-  return { schemaVersion: 1, machine: { id: "desktop" },
+  return { schemaVersion: 1, machine: { id: "neotales/desktop" },
     defaults: { scope: "project", rebootPolicy: REBOOT_POLICY.DEFER, allowMajorUpgrades: true }, packages };
 });
 "#;
@@ -900,7 +941,7 @@ export default defineMachineConfig(ctx => {
     assert_eq!(profile.packages.len(), 2);
     assert_eq!(profile.defaults.scope, InstallScope::Project);
     assert!(profile.defaults.allow_major_upgrades);
-    assert_eq!(profile.packages[1].depends_on[0].as_str(), "git");
+    assert_eq!(profile.packages[1].depends_on[0].as_str(), "neotales/git");
     assert!(
         eval_config_source(
             "machine.js",
@@ -921,7 +962,7 @@ fn machine_config_plain_object_and_file() {
     use vaelget_script::{ScriptOptions, eval_config_file, eval_machine_config_file};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("machine.js");
-    std::fs::write(&path, r#"export default defineMachineConfig({ machine: { id: "desktop" }, packages: [{ id: "git", source: { type: "ospm", provider: "winget", package: "Git.Git" } }] });"#).unwrap();
+    std::fs::write(&path, r#"export default defineMachineConfig({ machine: { id: "neotales/desktop" }, packages: [{ id: "neotales/git", source: { type: "ospm", provider: "winget", package: "Git.Git" } }] });"#).unwrap();
     let profile =
         eval_machine_config_file(&path, BTreeMap::new(), &ScriptOptions::default()).unwrap();
     assert_eq!(profile.packages.len(), 1);
@@ -946,7 +987,7 @@ export default {
   name: "workspace",
   tasks: { bootstrap: "true" },
   env: { EDITOR: "nvim" },
-  packages: ["ripgrep@14.1.0", "brew:jq"],
+  packages: ["neotales/ripgrep@14.1.0", "brew:jq"],
 };
 "#;
         let profile = eval_machine_section_source(
@@ -959,7 +1000,7 @@ export default {
         )
         .unwrap();
         assert_eq!(profile.packages.len(), 2, "{name}");
-        assert_eq!(profile.packages[0].id.as_str(), "ripgrep");
+        assert_eq!(profile.packages[0].id.as_str(), "neotales/ripgrep");
         assert_eq!(profile.packages[0].version.as_deref(), Some("14.1.0"));
         assert!(matches!(
             &profile.packages[1].source,
@@ -969,7 +1010,7 @@ export default {
     }
 
     // Named `packages` export, no section.
-    let src = br#"export const packages = ["ripgrep@1.0.0"];"#;
+    let src = br#"export const packages = ["neotales/ripgrep@1.0.0"];"#;
     let profile = eval_machine_section_source(
         "workspace.vts",
         src,
@@ -980,10 +1021,10 @@ export default {
     )
     .unwrap();
     assert_eq!(profile.packages.len(), 1);
-    assert_eq!(profile.packages[0].id.as_str(), "ripgrep");
+    assert_eq!(profile.packages[0].id.as_str(), "neotales/ripgrep");
 
     // Named `vaelget` export, no section.
-    let src = br#"export const vaelget = { packages: ["jq@1.0.0"] };"#;
+    let src = br#"export const vaelget = { packages: ["neotales/jq@1.0.0"] };"#;
     let profile = eval_machine_section_source(
         "workspace.js",
         src,
@@ -993,10 +1034,10 @@ export default {
         &ScriptOptions::default(),
     )
     .unwrap();
-    assert_eq!(profile.packages[0].id.as_str(), "jq");
+    assert_eq!(profile.packages[0].id.as_str(), "neotales/jq");
 
     // `--section deploy.packages` via a named `deploy` export.
-    let src = br#"export const deploy = { packages: ["ripgrep@2.0.0"] };"#;
+    let src = br#"export const deploy = { packages: ["neotales/ripgrep@2.0.0"] };"#;
     let profile = eval_machine_section_source(
         "workspace.vts",
         src,
@@ -1006,11 +1047,11 @@ export default {
         &ScriptOptions::default(),
     )
     .unwrap();
-    assert_eq!(profile.packages[0].id.as_str(), "ripgrep");
+    assert_eq!(profile.packages[0].id.as_str(), "neotales/ripgrep");
     assert_eq!(profile.packages[0].version.as_deref(), Some("2.0.0"));
 
     // `--section deploy.packages` via default-export traversal.
-    let src = br#"export default { deploy: { packages: ["jq"] } };"#;
+    let src = br#"export default { deploy: { packages: ["neotales/jq"] } };"#;
     let profile = eval_machine_section_source(
         "workspace.vts",
         src,
@@ -1020,12 +1061,12 @@ export default {
         &ScriptOptions::default(),
     )
     .unwrap();
-    assert_eq!(profile.packages[0].id.as_str(), "jq");
+    assert_eq!(profile.packages[0].id.as_str(), "neotales/jq");
 
     // Factory export receives ctx.vars; default scope comes from parse options.
     let src = r#"export default (ctx) => ({ packages: [`${ctx.vars.tool}@1.0.0`] });"#;
     let ctx = ConfigEvalContext {
-        vars: BTreeMap::from([("tool".to_owned(), "ripgrep".to_owned())]),
+        vars: BTreeMap::from([("tool".to_owned(), "neotales/ripgrep".to_owned())]),
         ..Default::default()
     };
     let profile = eval_machine_section_source(
@@ -1037,7 +1078,7 @@ export default {
         &ScriptOptions::default(),
     )
     .unwrap();
-    assert_eq!(profile.packages[0].id.as_str(), "ripgrep");
+    assert_eq!(profile.packages[0].id.as_str(), "neotales/ripgrep");
     assert_eq!(profile.defaults.scope, InstallScope::Project);
 }
 
@@ -1047,7 +1088,7 @@ fn machine_section_source_fails_closed_on_unknown_fields_and_foreign_modules() {
     use vaelget_script::{ConfigEvalContext, ScriptOptions, eval_machine_section_source};
 
     // Unknown field inside the extracted packages subtree must fail closed.
-    let src = br#"export const packages = [{ id: "ripgrep", bogusField: true }];"#;
+    let src = br#"export const packages = [{ id: "neotales/ripgrep", bogusField: true }];"#;
     assert!(
         eval_machine_section_source(
             "workspace.vts",
@@ -1061,7 +1102,7 @@ fn machine_section_source_fails_closed_on_unknown_fields_and_foreign_modules() {
     );
 
     // Missing --section target must fail closed.
-    let src = br#"export default { packages: ["ripgrep"] };"#;
+    let src = br#"export default { packages: ["neotales/ripgrep"] };"#;
     assert!(
         eval_machine_section_source(
             "workspace.vts",
@@ -1077,7 +1118,7 @@ fn machine_section_source_fails_closed_on_unknown_fields_and_foreign_modules() {
     // Foreign host-only module import: fail closed with an actionable hint.
     let src = br#"
 import { something } from "vael:hearth";
-export default { packages: ["ripgrep"] };
+export default { packages: ["neotales/ripgrep"] };
 "#;
     let err = eval_machine_section_source(
         "workspace.vts",
@@ -1101,7 +1142,8 @@ fn concise_default_profile_is_machine_via_eval_config_output() {
         ConfigEvalContext, ConfigOutputKind, ScriptOptions, eval_config_output_source,
     };
 
-    let src = br#"export default { name: "myapp", packages: ["ripgrep@14.1.0", "brew:jq"] };"#;
+    let src =
+        br#"export default { name: "myapp", packages: ["neotales/ripgrep@14.1.0", "brew:jq"] };"#;
     let out = eval_config_output_source(
         "workspace.vts",
         src,
@@ -1116,7 +1158,7 @@ fn concise_default_profile_is_machine_via_eval_config_output() {
     assert_eq!(profile.packages.len(), 2);
 
     // Bundle detection must not be stolen by the concise-profile path.
-    let bundle_src = br#"export default defineBundle({ packages: [{ manifest: { package: { id: "a", version: "1.0.0" } } }] });"#;
+    let bundle_src = br#"export default defineBundle({ packages: [{ manifest: { package: { id: "neotales/a", version: "1.0.0" } } }] });"#;
     let out = eval_config_output_source(
         "vpkg.ts",
         bundle_src,
@@ -1130,7 +1172,7 @@ fn concise_default_profile_is_machine_via_eval_config_output() {
     // definePackages identity helper works in section mode.
     let src = br#"
 import { definePackages } from "vaelget:config";
-export const packages = definePackages(["ripgrep@1.0.0"]);
+export const packages = definePackages(["neotales/ripgrep@1.0.0"]);
 "#;
     let profile = vaelget_script::eval_machine_section_source(
         "workspace.vts",
@@ -1141,7 +1183,7 @@ export const packages = definePackages(["ripgrep@1.0.0"]);
         &ScriptOptions::default(),
     )
     .unwrap();
-    assert_eq!(profile.packages[0].id.as_str(), "ripgrep");
+    assert_eq!(profile.packages[0].id.as_str(), "neotales/ripgrep");
 }
 
 #[test]
@@ -1149,11 +1191,11 @@ fn config_helpers_with_vts_and_vjs_extensions_resolve() {
     let helpers = BTreeMap::from([
         (
             "helper.vts".to_owned(),
-            b"export const named: string = \"ripgrep\";\nexport default \"jq\";\n".to_vec(),
+            b"export const named: string = \"neotales/ripgrep\";\nexport default \"neotales/jq\";\n".to_vec(),
         ),
         (
             "helper2.vjs".to_owned(),
-            b"export const named2 = \"fd\";\nexport default \"bat\";\n".to_vec(),
+            b"export const named2 = \"neotales/fd\";\nexport default \"neotales/bat\";\n".to_vec(),
         ),
     ]);
     let src = br#"
@@ -1180,7 +1222,15 @@ export default {
         panic!("expected machine profile");
     };
     let ids: Vec<&str> = profile.packages.iter().map(|p| p.id.as_str()).collect();
-    assert_eq!(ids, vec!["ripgrep", "jq", "fd", "bat"]);
+    assert_eq!(
+        ids,
+        vec![
+            "neotales/ripgrep",
+            "neotales/jq",
+            "neotales/fd",
+            "neotales/bat"
+        ]
+    );
 
     // Dynamic import with a .vts specifier also resolves.
     let src = br#"
@@ -1208,7 +1258,7 @@ fn define_packages_default_map_and_factory_classify_as_machine_profile() {
     // Default-exported map (the M9 regression).
     let src = br#"
 import { definePackages } from "vaelget:config";
-export default definePackages({ ripgrep: "1.0.0", jq: { provider: "brew" } });
+export default definePackages({ "neotales/ripgrep": "1.0.0", "neotales/jq": { provider: "brew" } });
 "#;
     let out = eval_config_output_source(
         "workspace.vts",
@@ -1225,13 +1275,13 @@ export default definePackages({ ripgrep: "1.0.0", jq: { provider: "brew" } });
     let ripgrep = profile
         .packages
         .iter()
-        .find(|p| p.id.as_str() == "ripgrep")
+        .find(|p| p.id.as_str() == "neotales/ripgrep")
         .unwrap();
     assert_eq!(ripgrep.version.as_deref(), Some("1.0.0"));
     let jq = profile
         .packages
         .iter()
-        .find(|p| p.id.as_str() == "jq")
+        .find(|p| p.id.as_str() == "neotales/jq")
         .unwrap();
     assert!(
         matches!(&jq.source, DesiredPackageSource::Ospm { provider, .. } if provider.as_str() == "brew")
@@ -1241,15 +1291,15 @@ export default definePackages({ ripgrep: "1.0.0", jq: { provider: "brew" } });
     for src in [
         &br#"
 import { definePackages } from "vaelget:config";
-export default definePackages(() => ({ ripgrep: "1.0.0" }));
+export default definePackages(() => ({ "neotales/ripgrep": "1.0.0" }));
 "#[..],
         &br#"
 import { definePackages } from "vaelget:config";
-export default definePackages(["ripgrep@1.0.0"]);
+export default definePackages(["neotales/ripgrep@1.0.0"]);
 "#[..],
         &br#"
 import { definePackages } from "vaelget:config";
-export default definePackages(async () => ["ripgrep@1.0.0"]);
+export default definePackages(async () => ["neotales/ripgrep@1.0.0"]);
 "#[..],
     ] {
         let out = eval_config_output_source(
@@ -1269,7 +1319,7 @@ export default definePackages(async () => ["ripgrep@1.0.0"]);
     // `export const packages = definePackages(map)` unwraps in section mode.
     let src = br#"
 import { definePackages } from "vaelget:config";
-export const packages = definePackages({ ripgrep: "1.0.0", jq: "1.7.0" });
+export const packages = definePackages({ "neotales/ripgrep": "1.0.0", "neotales/jq": "1.7.0" });
 "#;
     let profile = vaelget_script::eval_machine_section_source(
         "workspace.vts",
@@ -1293,7 +1343,7 @@ import { defineConfig } from "vaelget:config";
 
 export default defineConfig({
   package: {
-    id: "env-script-pkg",
+    id: "neotales/env-script-pkg",
     version: "1.0.0",
   },
   demands: {

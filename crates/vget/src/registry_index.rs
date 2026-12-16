@@ -3,16 +3,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use tempfile::tempdir;
-use vaelget_core::{CoreError, Outcome, PackageId, SigningKeyPair};
+use vaelget_core::{CoreError, Outcome, PackageAlias, PackageId, SigningKeyPair};
 use vaelget_manifest::{ManifestFormat, PackageKind, VaelManifest};
 use vaelget_registry::{
     FeedDescriptor, PublishStatus, PublishedVersion, init_registry,
-    publish_manifest_value_idempotent, publish_vpkg_idempotent, set_package_latest, sign_feed,
-    update_feed_expiry,
+    publish_manifest_value_idempotent, publish_vpkg_idempotent, set_approved_aliases,
+    set_package_latest, sign_feed, update_feed_expiry,
 };
 use vaelget_script::{
     ConfigOutputKind, ScriptOptions, eval_config_output_file, find_config_script_in_dir,
@@ -43,6 +45,9 @@ pub struct RegistryIndexOptions<'a> {
     pub sign_packages: bool,
     /// Optional snapshot validity TTL in seconds for `feed.json` (`expires_at`).
     pub expires_in_secs: Option<u64>,
+    /// Optional approved alias file (`.toml` or `.json`) applied after crawling
+    /// and before signing `feed.json`.
+    pub aliases_file: Option<&'a Path>,
 }
 
 /// Summary of one package version processed by the crawler.
@@ -97,6 +102,8 @@ pub struct RegistryIndexReport {
     pub snapshot_version: u64,
     /// Final SHA-256 digest of `catalog.ndjson.zst`.
     pub catalog_sha256: String,
+    /// Whether the approved alias index was updated from `aliases_file`.
+    pub aliases_updated: bool,
     /// Whether `feed.json.sig` was written in this run.
     pub signed: bool,
     /// Snapshot expiration timestamp if set.
@@ -123,6 +130,7 @@ pub fn index_directory_into_feed(opts: &RegistryIndexOptions<'_>) -> Outcome<Reg
         init_registry(opts.out, opts.name, opts.base_url)?;
     }
 
+    let approved_aliases = opts.aliases_file.map(load_approved_aliases).transpose()?;
     let excluded_out = canonical_or_normalized(opts.out);
     let mut ctx = CrawlContext {
         opts,
@@ -133,6 +141,11 @@ pub fn index_directory_into_feed(opts: &RegistryIndexOptions<'_>) -> Outcome<Reg
         skipped: Vec::new(),
     };
     ctx.walk_dir(opts.source, 0)?;
+
+    let aliases_updated = match approved_aliases {
+        Some(map) => set_approved_aliases(opts.out, &map)?,
+        None => false,
+    };
 
     let signed = if let Some(key) = opts.sign_key {
         sign_feed(opts.out, key, opts.expires_in_secs)?;
@@ -167,6 +180,7 @@ pub fn index_directory_into_feed(opts: &RegistryIndexOptions<'_>) -> Outcome<Reg
         skipped: ctx.skipped,
         snapshot_version,
         catalog_sha256,
+        aliases_updated,
         signed,
         expires_at,
     })
@@ -253,7 +267,8 @@ impl CrawlContext<'_> {
                         PackageKind::Package => {
                             let vpkg_path = stage.path().join(format!(
                                 "{}-{}.vpkg",
-                                entry.manifest.package.id, entry.manifest.package.version
+                                entry.manifest.package.id.file_slug(),
+                                entry.manifest.package.version
                             ));
                             build_bundle_vpkg(dir, entry, &vpkg_path)?;
                             if self.opts.sign_packages
@@ -325,7 +340,8 @@ impl CrawlContext<'_> {
             attach_default_dirs(&mut builder, dir)?;
             let vpkg_path = stage.path().join(format!(
                 "{}-{}.vpkg",
-                manifest.package.id, manifest.package.version
+                manifest.package.id.file_slug(),
+                manifest.package.version
             ));
             builder.write_file(&vpkg_path)?;
             if self.opts.sign_packages
@@ -487,6 +503,8 @@ fn is_non_package_filename(name: &str) -> bool {
         || lower.starts_with("machine.")
         || BTreeSet::from([
             "feed.json",
+            "aliases.toml",
+            "aliases.json",
             "registry.toml",
             "cargo.toml",
             "package.json",
@@ -496,6 +514,217 @@ fn is_non_package_filename(name: &str) -> bool {
             "vael.jsonc",
         ])
         .contains(lower.as_str())
+}
+
+#[derive(Debug)]
+enum AliasJsonValue {
+    Str(String),
+    Map(BTreeMap<String, String>),
+}
+
+impl<'de> Deserialize<'de> for AliasJsonValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct AliasJsonValueVisitor;
+
+        impl<'de> Visitor<'de> for AliasJsonValueVisitor {
+            type Value = AliasJsonValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a string or an object of alias -> package ID strings")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(AliasJsonValue::Str(value.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(AliasJsonValue::Str(value))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut entries = BTreeMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if entries.contains_key(&key) {
+                        return Err(de::Error::custom(format!(
+                            "duplicate alias key `{key}` in aliases JSON"
+                        )));
+                    }
+                    let value = map.next_value::<String>()?;
+                    entries.insert(key, value);
+                }
+                Ok(AliasJsonValue::Map(entries))
+            }
+        }
+
+        deserializer.deserialize_any(AliasJsonValueVisitor)
+    }
+}
+
+struct AliasJsonDoc {
+    entries: Vec<(String, AliasJsonValue)>,
+}
+
+impl<'de> Deserialize<'de> for AliasJsonDoc {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct AliasJsonDocVisitor;
+
+        impl<'de> Visitor<'de> for AliasJsonDocVisitor {
+            type Value = AliasJsonDoc;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an aliases JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                let mut seen = BTreeSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(de::Error::custom(format!(
+                            "duplicate alias key `{key}` in aliases JSON"
+                        )));
+                    }
+                    let value = map.next_value::<AliasJsonValue>()?;
+                    entries.push((key, value));
+                }
+                Ok(AliasJsonDoc { entries })
+            }
+        }
+
+        deserializer.deserialize_map(AliasJsonDocVisitor)
+    }
+}
+
+fn validate_alias_entries(
+    raw: BTreeMap<String, String>,
+) -> Outcome<BTreeMap<PackageAlias, PackageId>> {
+    let mut out = BTreeMap::new();
+    for (alias_raw, id_raw) in raw {
+        let alias = PackageAlias::new(alias_raw).map_err(|error| {
+            CoreError::Registry(format!("invalid alias in aliases file: {error}"))
+        })?;
+        let id = PackageId::new(id_raw).map_err(|error| {
+            CoreError::Registry(format!(
+                "invalid package id for alias `{alias}` in aliases file: {error}"
+            ))
+        })?;
+        if out.insert(alias.clone(), id).is_some() {
+            return Err(CoreError::Registry(format!(
+                "duplicate alias `{alias}` in aliases file"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+fn parse_aliases_json(raw: &str) -> Outcome<BTreeMap<PackageAlias, PackageId>> {
+    let doc: AliasJsonDoc = serde_json::from_str(raw)
+        .map_err(|e| CoreError::Registry(format!("invalid aliases JSON: {e}")))?;
+    if doc.entries.len() == 1
+        && doc.entries[0].0 == "aliases"
+        && let AliasJsonValue::Map(inner) = &doc.entries[0].1
+    {
+        return validate_alias_entries(inner.clone());
+    }
+    let mut flat = BTreeMap::new();
+    for (key, value) in doc.entries {
+        match value {
+            AliasJsonValue::Str(id) => {
+                flat.insert(key, id);
+            }
+            AliasJsonValue::Map(_) => {
+                return Err(CoreError::Registry(
+                    "aliases JSON must be a flat object or a single `{\"aliases\": {...}}` object"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+    validate_alias_entries(flat)
+}
+
+fn parse_aliases_toml(raw: &str) -> Outcome<BTreeMap<PackageAlias, PackageId>> {
+    let value: toml::Value = toml::from_str(raw)
+        .map_err(|e| CoreError::Registry(format!("invalid aliases TOML: {e}")))?;
+    let toml::Value::Table(mut table) = value else {
+        return Err(CoreError::Registry(
+            "aliases TOML must be a table".to_owned(),
+        ));
+    };
+    let entries = if table.len() == 1 && matches!(table.get("aliases"), Some(toml::Value::Table(_)))
+    {
+        match table.remove("aliases") {
+            Some(toml::Value::Table(inner)) => inner,
+            _ => unreachable!("checked aliases table above"),
+        }
+    } else {
+        table
+    };
+    let mut flat = BTreeMap::new();
+    for (key, value) in entries {
+        let toml::Value::String(id) = value else {
+            return Err(CoreError::Registry(format!(
+                "aliases TOML entry `{key}` must be a string package id"
+            )));
+        };
+        flat.insert(key, id);
+    }
+    validate_alias_entries(flat)
+}
+
+fn load_approved_aliases(path: &Path) -> Outcome<BTreeMap<PackageAlias, PackageId>> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "toml" | "json") {
+        return Err(CoreError::Registry(
+            "aliases file must end in .toml or .json".to_owned(),
+        ));
+    }
+    // Open the path once with no-follow semantics and parse the exact handle's bytes so a
+    // concurrent replacement with a symlink cannot swap the file between check and read.
+    let mut file = vaelget_env::open_regular_nofollow(None, path)
+        .map_err(|error| {
+            CoreError::Registry(format!(
+                "aliases file {} must be a regular non-symlink file: {error}",
+                path.display()
+            ))
+        })?
+        .ok_or_else(|| {
+            CoreError::Registry(format!("aliases file {} does not exist", path.display()))
+        })?;
+    let meta = file.metadata().map_err(|error| {
+        CoreError::Registry(format!(
+            "cannot inspect aliases file {}: {error}",
+            path.display()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(CoreError::Registry(format!(
+            "aliases file {} must be a regular non-symlink file",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|error| {
+        CoreError::Registry(format!(
+            "cannot read aliases file {}: {error}",
+            path.display()
+        ))
+    })?;
+    let raw = String::from_utf8(bytes).map_err(|_| {
+        CoreError::Registry(format!(
+            "aliases file {} is not valid UTF-8",
+            path.display()
+        ))
+    })?;
+    match ext.as_str() {
+        "toml" => parse_aliases_toml(&raw),
+        "json" => parse_aliases_json(&raw),
+        _ => unreachable!("extension validated above"),
+    }
 }
 
 fn canonical_or_normalized(path: &Path) -> PathBuf {

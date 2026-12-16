@@ -18,8 +18,9 @@ mod roots;
 pub use diagnostic::{ParseDiagnostic, parse_diagnostic};
 pub use neoenv::*;
 pub use policy::{
-    DemandsPolicy, FeatureFlags, NetworkPolicy, TrustPolicy, TrustedFeedKeyEntry, TrustedKeyEntry,
-    VaelgetConfig, load_vaelget_config, parse_vaelget_config,
+    DemandsPolicy, FeatureFlags, FeedConfig, NetworkPolicy, OFFICIAL_DEFAULT_FEED_NAME,
+    OFFICIAL_DEFAULT_FEED_PUBKEY, OFFICIAL_DEFAULT_FEED_URL, ResolvedFeed, TrustPolicy,
+    TrustedFeedKeyEntry, TrustedKeyEntry, VaelgetConfig, load_vaelget_config, parse_vaelget_config,
 };
 pub use roots::{
     BinDirectories, BinRootOverrides, BinRootPlatform, PlatformEnvBases, PlatformRoots,

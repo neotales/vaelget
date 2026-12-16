@@ -1,7 +1,7 @@
 schema_version = 1
 
 [package]
-id = "advanced-vpkg"
+id = "neotales/advanced-vpkg"
 name = "Advanced Vpkg Example"
 version = "0.1.0"
 kind = "package"

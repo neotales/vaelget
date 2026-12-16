@@ -18,7 +18,7 @@ const packages = [];
 const metaTargets = [];
 
 for (const build of builds) {
-  const targetId = `forge-${build.os}-${build.arch}`;
+  const targetId = `neotales/forge-${build.os}-${build.arch}`;
   const isWindows = build.os === OS.WINDOWS;
   const binName = isWindows ? "forge.exe" : "forge";
 
@@ -61,7 +61,7 @@ export default defineBundle({
   meta: {
     schemaVersion: 1,
     package: {
-      id: "forge",
+      id: "neotales/forge",
       name: "Forge",
       version,
       kind: KIND.META,

@@ -84,7 +84,12 @@ pub use vaelget_env::{
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let project = std::env::current_dir()?;
-/// let slot = project.join(".vael").join("store").join("tool").join("1.0");
+/// let slot = project
+///     .join(".vael")
+///     .join("store")
+///     .join("neotales")
+///     .join("tool")
+///     .join("1.0");
 /// let owner = slot_owner_key(InstallScope::Project, Some(&project))?;
 /// let newly_added = register_slot_owner(&slot, &owner)?;
 /// let still_registered = register_slot_owner(&slot, &owner)?;
@@ -175,7 +180,13 @@ impl SlotLockGuard {
         key.extend_from_slice(name.as_encoded_bytes());
         let hash = vaelget_core::sha256_hex(&key);
         let lock_name = std::ffi::OsString::from(format!("{}.lock", &hash[..24]));
-        let lock_dir = parent.parent().unwrap_or(parent).join(".locks");
+        // Slots are `<installs_root>/<scope>/<name>/<version>`; `.locks` stays at
+        // `<installs_root>/.locks` (the version's parent is `<installs>/<scope>/<name>`).
+        let installs_root = parent
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| parent.parent().unwrap_or(parent));
+        let lock_dir = installs_root.join(".locks");
         #[cfg(unix)]
         let lock_dir_fd =
             safety::open_directory_nofollow(&safety::normalize_unix_system_root(&lock_dir), true)?
@@ -1588,6 +1599,7 @@ fn apply_actions(
     let mut extract_budget = ExtractionBudget::default();
     let mut env_lines: Vec<String> = Vec::new();
     let mut env_metadata: Vec<ManagedEnvRecord> = Vec::new();
+    let package_slug = plan.package_id.file_slug();
     let protected_slot = match (&opts.shared_slot_dir, &opts.shared_slot_owner) {
         (Some(slot), Some(owner))
             if read_slot_owners(
@@ -1993,7 +2005,7 @@ fn apply_actions(
                 let files = render_launcher_files_with_exec(
                     &LauncherEntry {
                         os: opts.target_os,
-                        package_id: plan.package_id.as_str(),
+                        package_id: &package_slug,
                         name,
                         exec,
                         icon: icon.as_deref(),
@@ -2045,7 +2057,7 @@ fn apply_actions(
                 if opts.target_os == TargetOs::Windows
                     && let Some(lnk_path) = create_windows_lnk_shortcut(
                         desktop_root,
-                        plan.package_id.as_str(),
+                        &package_slug,
                         name,
                         &resolved_exec,
                         icon.as_deref(),
@@ -2077,7 +2089,7 @@ fn apply_actions(
                 let files = render_launcher_files_with_exec(
                     &LauncherEntry {
                         os: opts.target_os,
-                        package_id: plan.package_id.as_str(),
+                        package_id: &package_slug,
                         name,
                         exec,
                         icon: icon.as_deref(),
@@ -2117,7 +2129,7 @@ fn apply_actions(
                 if opts.target_os == TargetOs::Windows
                     && let Some(lnk_path) = create_windows_lnk_shortcut(
                         menu_root,
-                        plan.package_id.as_str(),
+                        &package_slug,
                         name,
                         &resolved_exec,
                         icon.as_deref(),
@@ -2165,7 +2177,7 @@ fn apply_actions(
                 let resolved_exec = resolve_launcher_exec(roots, exec, opts.target_os);
                 let ext_entry = FileExtensionEntry {
                     os: opts.target_os,
-                    package_id: plan.package_id.as_str(),
+                    package_id: &package_slug,
                     extension: &norm_ext,
                     mime_type,
                     app_name,
@@ -2274,7 +2286,7 @@ fn apply_actions(
                         InstallScope::User => RegistryHive::Hkcu,
                         InstallScope::Global => RegistryHive::Hklm,
                     };
-                    let prog_id = format!("Vaelget.{}.{ext_no_dot}", plan.package_id.as_str());
+                    let prog_id = format!("Vaelget.{}.{ext_no_dot}", package_slug);
                     let desc = description.as_deref().unwrap_or(app_name);
                     let reg_dir = roots.get(SafeRoot::Registry);
                     let reg_writes = [
@@ -2455,7 +2467,7 @@ fn apply_actions(
                 }
                 let rendered = install_service(
                     &ServiceInstallRequest {
-                        package_id: plan.package_id.as_str(),
+                        package_id: &package_slug,
                         spec,
                         target_os: opts.target_os,
                         scope: opts.scope,
@@ -2486,7 +2498,7 @@ fn apply_actions(
                 }
                 let rendered = install_service(
                     &ServiceInstallRequest {
-                        package_id: plan.package_id.as_str(),
+                        package_id: &package_slug,
                         spec,
                         target_os: opts.target_os,
                         scope: opts.scope,
@@ -2816,7 +2828,7 @@ fn apply_actions(
             "\n"
         };
         let body = format!("{header}{}{sep}", env_lines.join(sep));
-        let filename = format!("vaelget-{}.{ext}", plan.package_id.as_str());
+        let filename = format!("vaelget-{}.{ext}", plan.package_id.file_slug());
         let env_path =
             resolve_contained_file(env_root, Path::new(&filename), &mut journal.created_dirs)?;
         let (sha, backup, reused) = write_install_bytes(
@@ -2839,7 +2851,7 @@ fn apply_actions(
     if !env_metadata.is_empty() {
         let metadata_path = resolve_contained_file(
             env_root,
-            Path::new(&format!("vaelget-{}.json", plan.package_id.as_str())),
+            Path::new(&format!("vaelget-{}.json", plan.package_id.file_slug())),
             &mut journal.created_dirs,
         )?;
         let metadata =
@@ -3517,7 +3529,7 @@ mod slot_lock_anchor_tests {
         };
         use std::time::Duration;
         let temp = tempfile::tempdir().unwrap();
-        let parent = temp.path().join("id");
+        let parent = temp.path().join("installs").join("scope").join("id");
         let slot = parent.join("version");
         let guard = SlotLockGuard::acquire(&slot).unwrap();
         fs::rename(&parent, temp.path().join("moved")).unwrap();
@@ -3543,8 +3555,8 @@ mod slot_lock_anchor_tests {
     #[test]
     fn owner_registration_stays_in_the_locked_parent_after_path_replacement() {
         let temp = tempfile::tempdir().unwrap();
-        let parent = temp.path().join("parent");
-        fs::create_dir(&parent).unwrap();
+        let parent = temp.path().join("installs").join("scope").join("parent");
+        fs::create_dir_all(&parent).unwrap();
         let slot = parent.join("slot");
         fs::create_dir(&slot).unwrap();
 
@@ -3566,8 +3578,8 @@ mod slot_lock_anchor_tests {
     #[test]
     fn lock_entry_replacement_fails_anchored_verification_and_owner_update() {
         let temp = tempfile::tempdir().unwrap();
-        let parent = temp.path().join("parent");
-        fs::create_dir(&parent).unwrap();
+        let parent = temp.path().join("installs").join("scope").join("parent");
+        fs::create_dir_all(&parent).unwrap();
         let slot = parent.join("slot");
         fs::create_dir(&slot).unwrap();
         let lock = SlotLockGuard::acquire(&slot).unwrap();
