@@ -143,6 +143,21 @@ pub fn detect_color_level<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
+    detect_color_level_for_os(mode, is_tty, cfg!(windows), windows_vt_ok, env_lookup)
+}
+
+/// Pure color-level detection parameterized by the target OS, used by [`detect_color_level`]
+/// and by tests that exercise both Unix and Windows behavior on any host.
+fn detect_color_level_for_os<F>(
+    mode: ColorMode,
+    is_tty: bool,
+    is_windows: bool,
+    windows_vt_ok: bool,
+    env_lookup: F,
+) -> ColorLevel
+where
+    F: Fn(&str) -> Option<String>,
+{
     if mode == ColorMode::Never {
         return ColorLevel::None;
     }
@@ -170,9 +185,9 @@ where
         if !is_tty {
             return ColorLevel::None;
         }
-        if cfg!(windows) {
+        if is_windows {
             let windows_ok = windows_vt_ok
-                || nonempty("WT_SESSION")
+                || supports_truecolor(&env_lookup)
                 || nonempty("ANSICON")
                 || env_lookup("ConEmuANSI").is_some_and(|value| value.eq_ignore_ascii_case("ON"))
                 || nonempty("TERM");
@@ -522,11 +537,23 @@ mod tests {
         windows_vt_ok: bool,
         vars: &[(&str, &str)],
     ) -> ColorLevel {
+        detect_for_os(mode, is_tty, cfg!(windows), windows_vt_ok, vars)
+    }
+
+    fn detect_for_os(
+        mode: ColorMode,
+        is_tty: bool,
+        is_windows: bool,
+        windows_vt_ok: bool,
+        vars: &[(&str, &str)],
+    ) -> ColorLevel {
         let map: BTreeMap<String, String> = vars
             .iter()
             .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
             .collect();
-        detect_color_level(mode, is_tty, windows_vt_ok, |key| map.get(key).cloned())
+        detect_color_level_for_os(mode, is_tty, is_windows, windows_vt_ok, |key| {
+            map.get(key).cloned()
+        })
     }
 
     #[test]
@@ -605,6 +632,62 @@ mod tests {
             } else {
                 ColorLevel::Ansi256
             }
+        );
+
+        // Explicitly exercise both OS branches regardless of the host platform.
+        for is_windows in [false, true] {
+            assert_eq!(
+                detect_for_os(
+                    ColorMode::Auto,
+                    true,
+                    is_windows,
+                    false,
+                    &[("COLORTERM", "truecolor")]
+                ),
+                ColorLevel::TrueColor
+            );
+            assert_eq!(
+                detect_for_os(
+                    ColorMode::Auto,
+                    true,
+                    is_windows,
+                    false,
+                    &[("WT_SESSION", "1")]
+                ),
+                ColorLevel::TrueColor
+            );
+            assert_eq!(
+                detect_for_os(
+                    ColorMode::Auto,
+                    true,
+                    is_windows,
+                    false,
+                    &[("TERM_PROGRAM", "WezTerm")]
+                ),
+                ColorLevel::TrueColor
+            );
+            assert_eq!(
+                detect_for_os(
+                    ColorMode::Auto,
+                    true,
+                    is_windows,
+                    false,
+                    &[("TERM", "xterm-256color")]
+                ),
+                ColorLevel::Ansi256
+            );
+        }
+        assert_eq!(
+            detect_for_os(ColorMode::Auto, true, true, true, &[]),
+            ColorLevel::Ansi256
+        );
+        assert_eq!(
+            detect_for_os(ColorMode::Auto, true, true, false, &[]),
+            ColorLevel::None
+        );
+        assert_eq!(
+            detect_for_os(ColorMode::Auto, true, false, false, &[]),
+            ColorLevel::Ansi256
         );
     }
 
