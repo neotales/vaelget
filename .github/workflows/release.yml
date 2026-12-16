@@ -338,8 +338,8 @@ jobs:
           run_bin "${smoke_dir}/vget" validate examples/machine-dsc/vaelenv.yaml --section packages
           rendered="$(run_bin "${smoke_dir}/vget" render examples/machine-dsc/vaelenv.yaml --section packages --format json)"
           case "${rendered}" in
-            *'"ripgrep"'*) ;;
-            *) echo "rendered output lacks \"ripgrep\": ${rendered}" >&2; exit 1 ;;
+            *'"acme/ripgrep"'*) ;;
+            *) echo "rendered output lacks \"acme/ripgrep\": ${rendered}" >&2; exit 1 ;;
           esac
 
       - name: Smoke-test unpacked archive (Windows)
@@ -362,7 +362,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "vget validate failed" }
           $rendered = & (Join-Path $smokeDir 'vget.exe') render examples/machine-dsc/vaelenv.yaml --section packages --format json
           if ($LASTEXITCODE -ne 0) { throw "vget render failed" }
-          if (($rendered -join "`n") -notlike '*"ripgrep"*') { throw "rendered output lacks ripgrep" }
+          if (($rendered -join "`n") -notlike '*"acme/ripgrep"*') { throw "rendered output lacks acme/ripgrep" }
 
       - name: Upload release archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
