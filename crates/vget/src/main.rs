@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use tempfile::tempdir;
@@ -21,9 +21,9 @@ use vaelget_config::{
     ResolvedFeed, VaelgetConfig, load_vaelget_config,
 };
 use vaelget_core::{
-    CoreError, EnvVarOp, InstallJournal, InstallScope, InstalledDependency, Outcome, PackageAlias,
-    PackageId, PackageTag, SafeRoot, SigningKeyPair, TargetOs, TargetTriple, VerifyingKey,
-    sha256_hex, validate_filename, validate_relative_path,
+    CoreError, DELEGATION_CHAIN_ENV, EnvVarOp, InstallJournal, InstallScope, InstalledDependency,
+    Outcome, PackageAlias, PackageId, PackageTag, SafeRoot, SigningKeyPair, TargetOs, TargetTriple,
+    VerifyingKey, next_delegation_chain, sha256_hex, validate_filename, validate_relative_path,
 };
 use vaelget_installer::download::download_to_path_with_hosts;
 use vaelget_installer::{
@@ -35,9 +35,11 @@ use vaelget_installer::{
     verify_package,
 };
 use vaelget_manifest::{
-    DemandCategory, DemandRisk, MachineParseOptions, MachineProfile, ManifestFormat, PackageKind,
-    VaelManifest, diff_demands, privileged_script_modules, validate_script_module,
+    DemandCategory, DemandRisk, MachineParseOptions, MachineProfile, ManifestFormat,
+    MetaTargetPreference, OspmTarget, PackageKind, VaelManifest, diff_demands,
+    parse_provider_preference, privileged_script_modules, validate_script_module,
 };
+use vaelget_ospm::{ProviderOp, normalize_provider_name};
 use vaelget_registry::{
     RegistryClient, ResolvedArtifact, approve_alias, init_registry, parse_duration_spec,
     publish_manifest, publish_manifest_value, publish_vpkg, revoke_alias, set_package_latest,
@@ -378,6 +380,9 @@ enum Commands {
     Plan {
         /// `.vpkg` path, manifest path, or source package ID.
         target: String,
+        /// Target provider preference (`auto`, `vpkg`, `native`, `ospm`, or an OSPM provider such as `winget`, `brew`, `apt`; defaults to `VAELGET_PROVIDER` or non-OSPM first).
+        #[arg(long, value_name = "PROVIDER")]
+        provider: Option<String>,
         #[arg(long)]
         verify_sig: bool,
         #[arg(long)]
@@ -391,6 +396,9 @@ enum Commands {
         /// One or more `.vpkg` paths, manifest paths, or source package IDs.
         #[arg(required = true, num_args = 1..)]
         targets: Vec<String>,
+        /// Target provider preference (`auto`, `vpkg`, `native`, `ospm`, or an OSPM provider such as `winget`, `brew`, `apt`; defaults to `VAELGET_PROVIDER` or non-OSPM first).
+        #[arg(long, value_name = "PROVIDER")]
+        provider: Option<String>,
         #[arg(long)]
         verify_sig: bool,
         #[arg(long)]
@@ -646,6 +654,9 @@ enum SourcesCmd {
         /// Optional SemVer requirement.
         #[arg(long)]
         version: Option<String>,
+        /// Target provider preference (`auto`, `vpkg`, `native`, `ospm`, or an OSPM provider such as `winget`, `brew`, `apt`; defaults to `VAELGET_PROVIDER` or non-OSPM first).
+        #[arg(long, value_name = "PROVIDER")]
+        provider: Option<String>,
     },
     /// Recursively crawl a source tree (`vpkg.vts`/`vpkg.ts`/`vpkg.toml`/`vpkg.yaml`/`vpkg.json`/`.vpkg`)
     /// into a v2 canonical-JSON flat feed (`feed.json` + `catalog.ndjson.zst` + Cargo-sharded `index/`).
@@ -840,6 +851,402 @@ fn print_collected_json(results: &[serde_json::Value]) -> Outcome<()> {
         "{}",
         serde_json::to_string_pretty(results).map_err(|e| CoreError::Installer(e.to_string()))?
     );
+    Ok(())
+}
+
+/// Sanitizes each line of untrusted multiline terminal output while preserving line breaks.
+fn sanitize_multiline_terminal_text(input: &str) -> String {
+    input
+        .split('\n')
+        .map(ui::sanitize_terminal_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Resolves the effective metapackage target preference from CLI and environment.
+pub(crate) fn effective_meta_preference(
+    cli_provider: Option<&str>,
+) -> Outcome<MetaTargetPreference> {
+    if let Some(raw) = cli_provider {
+        return parse_provider_preference(raw);
+    }
+    match std::env::var_os("VAELGET_PROVIDER") {
+        Some(raw) => {
+            let Some(raw) = raw.to_str() else {
+                return Err(CoreError::InvalidIdentity("invalid VAELGET_PROVIDER"));
+            };
+            parse_provider_preference(raw)
+        }
+        None => Ok(MetaTargetPreference::NativeFirst),
+    }
+}
+
+fn provider_op_verb(op: ProviderOp) -> &'static str {
+    match op {
+        ProviderOp::Install => "install",
+        ProviderOp::Update => "upgrade",
+        ProviderOp::Remove => "uninstall",
+        ProviderOp::List => "list",
+        ProviderOp::Search => "search",
+        ProviderOp::Refresh => "refresh",
+    }
+}
+
+/// Planned `vpm` delegation invocation for a metapackage OSPM target.
+pub(crate) struct VpmDelegationPlan {
+    pub(crate) pkg_id: PackageId,
+    pub(crate) provider: String,
+    pub(crate) package: String,
+    pub(crate) exact_version: Option<String>,
+    pub(crate) op: ProviderOp,
+    pub(crate) scope: InstallScope,
+    pub(crate) json: bool,
+    pub(crate) next_chain: String,
+    pub(crate) args: Vec<String>,
+}
+
+/// Output of a spawned `vpm` delegation.
+pub(crate) struct VpmDelegationResult {
+    pub(crate) plan: VpmDelegationPlan,
+    pub(crate) code: i32,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) raw_json: Option<serde_json::Value>,
+}
+
+/// Validates delegation guards and builds the `vpm` argv for an OSPM target.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_vpm_delegation(
+    pkg_id: &PackageId,
+    provider: &str,
+    package: &str,
+    exact_version: Option<&str>,
+    op: ProviderOp,
+    scope: InstallScope,
+    dry_run: bool,
+    json: bool,
+) -> Outcome<VpmDelegationPlan> {
+    if normalize_provider_name(provider) == "vget" {
+        return Err(CoreError::Installer(
+            "delegation loop detected: metapackage OSPM target cannot delegate back to vget/vpkg"
+                .to_owned(),
+        ));
+    }
+    let hop = format!("vget:{pkg_id}->{provider}:{package}");
+    let next_chain =
+        next_delegation_chain(std::env::var(DELEGATION_CHAIN_ENV).ok().as_deref(), &hop)?;
+    let mut args = vec!["--scope".to_owned(), scope.as_str().to_owned()];
+    if dry_run {
+        args.push("--dry-run".to_owned());
+    }
+    if json {
+        args.push("--json".to_owned());
+    }
+    args.push(provider_op_verb(op).to_owned());
+    let spec = match exact_version {
+        Some(version) if !version.trim().is_empty() => {
+            format!("{provider}:{package}@{version}")
+        }
+        _ => format!("{provider}:{package}"),
+    };
+    args.push(spec);
+    Ok(VpmDelegationPlan {
+        pkg_id: pkg_id.clone(),
+        provider: provider.to_owned(),
+        package: package.to_owned(),
+        exact_version: exact_version.map(str::to_owned),
+        op,
+        scope,
+        json,
+        next_chain,
+        args,
+    })
+}
+
+fn missing_vpm_error(plan: &VpmDelegationPlan) -> CoreError {
+    let verb = provider_op_verb(plan.op);
+    CoreError::Installer(format!(
+        "vpm not found on PATH: `vpm` is required to {verb} {} via {}:{} (install vpm alongside vget or ensure vpm is on PATH)",
+        plan.pkg_id, plan.provider, plan.package
+    ))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .map(|meta| meta.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn resolve_vpm_executable() -> Outcome<Option<PathBuf>> {
+    if let Some(raw) = std::env::var_os("VAELGET_VPM_BIN") {
+        let Some(raw) = raw.to_str() else {
+            return Err(CoreError::InvalidIdentity("invalid VAELGET_VPM_BIN"));
+        };
+        if raw.trim().is_empty() || raw.chars().any(char::is_control) {
+            return Err(CoreError::InvalidIdentity("invalid VAELGET_VPM_BIN"));
+        }
+        let path = PathBuf::from(raw);
+        if !is_executable_file(&path) {
+            return Ok(None);
+        }
+        return Ok(Some(path));
+    }
+    if let Ok(current) = std::env::current_exe()
+        && let Some(parent) = current.parent()
+    {
+        for name in ["vpm", "vpm.exe"] {
+            let candidate = parent.join(name);
+            if candidate.is_file() {
+                return Ok(Some(candidate));
+            }
+        }
+    }
+    Ok(Some(PathBuf::from("vpm")))
+}
+
+/// Spawns `vpm` for an already planned delegation and captures its result.
+pub(crate) fn delegate_to_vpm(plan: VpmDelegationPlan) -> Outcome<VpmDelegationResult> {
+    let Some(executable) = resolve_vpm_executable()? else {
+        return Err(missing_vpm_error(&plan));
+    };
+    let output = match Command::new(&executable)
+        .args(&plan.args)
+        .env(DELEGATION_CHAIN_ENV, &plan.next_chain)
+        .output()
+    {
+        Ok(output) => output,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(missing_vpm_error(&plan));
+        }
+        Err(err) => {
+            return Err(CoreError::Installer(format!(
+                "failed to execute vpm: {}",
+                err.kind()
+            )));
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !output.status.success() {
+        return Err(CoreError::Installer(format!(
+            "vpm exited with status {}: {}",
+            output.status.code().unwrap_or(1),
+            sanitize_multiline_terminal_text(stderr.trim())
+        )));
+    }
+    let mut code = output.status.code().unwrap_or(0);
+    let mut parsed_stdout = stdout.clone();
+    let mut parsed_stderr = stderr.clone();
+    let raw_json = if plan.json {
+        match serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+            Ok(value) => {
+                if let Some(field) = value.get("code").and_then(serde_json::Value::as_i64) {
+                    code = field as i32;
+                }
+                if let Some(field) = value.get("stdout").and_then(serde_json::Value::as_str) {
+                    parsed_stdout = field.to_owned();
+                } else {
+                    parsed_stdout = String::new();
+                }
+                if let Some(field) = value.get("stderr").and_then(serde_json::Value::as_str) {
+                    parsed_stderr = field.to_owned();
+                } else {
+                    parsed_stderr = String::new();
+                }
+                Some(value)
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    Ok(VpmDelegationResult {
+        plan,
+        code,
+        stdout: parsed_stdout,
+        stderr: parsed_stderr,
+        raw_json,
+    })
+}
+
+/// Prints a planned `vpm` delegation for `vget plan`.
+fn print_vpm_delegation_plan(
+    cli: &Cli,
+    scope: InstallScope,
+    pkg_id: &PackageId,
+    ospm: &OspmTarget,
+    op: ProviderOp,
+) -> Outcome<()> {
+    let plan = plan_vpm_delegation(
+        pkg_id,
+        ospm.provider.as_str(),
+        &ospm.package,
+        ospm.version.as_deref(),
+        op,
+        scope,
+        cli.dry_run,
+        cli.json,
+    )?;
+    if cli.json {
+        let value = serde_json::json!({
+            "id": pkg_id.as_str(),
+            "version": ospm.version,
+            "delegated_to": "vpm",
+            "provider": plan.provider,
+            "package": plan.package,
+            "scope": plan.scope.as_str(),
+            "operation": provider_op_verb(op),
+            "command": { "program": "vpm", "args": plan.args },
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).map_err(|e| CoreError::Manifest(e.to_string()))?
+        );
+    } else {
+        println!(
+            "plan: delegate {} to vpm: vpm {}",
+            ui::sanitize_terminal_text(pkg_id.as_str()),
+            plan.args
+                .iter()
+                .map(|arg| ui::sanitize_terminal_text(arg))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn guard_ospm_install(
+    cli: &Cli,
+    scope: InstallScope,
+    target: &TargetTriple,
+    _pkg_id: &PackageId,
+    ospm: &OspmTarget,
+    interactive: bool,
+) -> Outcome<()> {
+    if cli.root.is_some() {
+        return Err(CoreError::Installer(format!(
+            "cannot delegate OS package manager {}:{} to vpm with --root: it would modify the host OS",
+            ospm.provider, ospm.package
+        )));
+    }
+    if target.os != TargetOs::current() && !cli.dry_run {
+        return Err(CoreError::Installer(format!(
+            "refusing cross-OS delegation to OS package manager {}:{} for target {} on host {}",
+            ospm.provider,
+            ospm.package,
+            target.os,
+            TargetOs::current()
+        )));
+    }
+    if !cli.dry_run && !cli.yes {
+        if cli.json || !(io::stdin().is_terminal() || interactive) {
+            return Err(CoreError::Installer(format!(
+                "delegating OS package manager {}:{} to vpm requires approval; pass `--yes` or `--interactive`",
+                ospm.provider, ospm.package
+            )));
+        }
+        let prompt = format!(
+            "Allow vpm to install {}:{} in {} scope? [y/N]: ",
+            ospm.provider, ospm.package, scope
+        );
+        eprint!("{}", ui::sanitize_terminal_text(&prompt));
+        io::stderr().flush()?;
+        let mut answer = String::new();
+        io::stdin().lock().read_line(&mut answer)?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            return Err(CoreError::Installer(
+                "delegation to vpm declined by user".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_ospm_install(
+    cli: &Cli,
+    scope: InstallScope,
+    target: &TargetTriple,
+    pkg_id: &PackageId,
+    ospm: &OspmTarget,
+    interactive: bool,
+    collect_json: bool,
+    json_results: &mut Vec<serde_json::Value>,
+) -> Outcome<()> {
+    guard_ospm_install(cli, scope, target, pkg_id, ospm, interactive)?;
+    complete_ospm_install(cli, scope, pkg_id, ospm, collect_json, json_results)
+}
+
+fn complete_ospm_install(
+    cli: &Cli,
+    scope: InstallScope,
+    pkg_id: &PackageId,
+    ospm: &OspmTarget,
+    collect_json: bool,
+    json_results: &mut Vec<serde_json::Value>,
+) -> Outcome<()> {
+    let plan = plan_vpm_delegation(
+        pkg_id,
+        ospm.provider.as_str(),
+        &ospm.package,
+        ospm.version.as_deref(),
+        ProviderOp::Install,
+        scope,
+        cli.dry_run,
+        cli.json,
+    )?;
+    let result = delegate_to_vpm(plan)?;
+    if !matches!(result.code, 0 | 3010) {
+        return Err(CoreError::Installer(format!(
+            "vpm delegation exited with status {}: {}",
+            result.code,
+            sanitize_multiline_terminal_text(result.stderr.trim())
+        )));
+    }
+    if cli.json {
+        let mut value = serde_json::json!({
+            "delegated_to": "vpm",
+            "id": pkg_id.as_str(),
+            "provider": result.plan.provider,
+            "package": result.plan.package,
+            "version": result.plan.exact_version,
+            "scope": scope.as_str(),
+            "dry_run": cli.dry_run,
+            "code": result.code,
+            "stdout": result.stdout,
+            "stderr": result.stderr,
+        });
+        if let Some(raw) = &result.raw_json {
+            value["vpm_output"] = raw.clone();
+        }
+        emit_json_result(collect_json, json_results, &value)?;
+    } else {
+        if !result.stderr.is_empty() {
+            eprint!("{}", sanitize_multiline_terminal_text(&result.stderr));
+            if !result.stderr.ends_with('\n') {
+                eprintln!();
+            }
+        }
+        if !result.stdout.is_empty() {
+            print!("{}", sanitize_multiline_terminal_text(&result.stdout));
+            if !result.stdout.ends_with('\n') {
+                println!();
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1537,9 +1944,11 @@ fn run_inner(
         }
         Commands::Plan {
             target: tgt,
+            provider,
             verify_sig,
             pubkey,
         } => {
+            let meta_pref = effective_meta_preference(provider.as_deref())?;
             let cfg = active_config(&cli, scope, project_root.as_deref())?;
             let feed = resolve_feed_optional(&cli, &cfg, None)?;
             let staging = staging_dir(
@@ -1548,17 +1957,36 @@ fn run_inner(
                 cli.root.as_deref(),
                 target.os,
             )?;
-            let input = prepare_input(
+            let verify = *verify_sig || !pubkey.is_empty() || cfg.trust.require_signatures;
+            let mut input = prepare_input(
                 tgt,
                 &target,
                 feed.as_ref(),
                 cli.allow_file_urls,
                 staging.path(),
                 &cfg,
-                *verify_sig || !pubkey.is_empty() || cfg.trust.require_signatures,
+                verify,
                 pubkey,
                 &cli.source_pubkeys,
+                &meta_pref,
             )?;
+            input = expand_local_meta_input(
+                input,
+                &target,
+                &meta_pref,
+                feed.as_ref(),
+                cli.allow_file_urls,
+                staging.path(),
+                &cfg,
+                verify,
+                pubkey,
+                &cli.source_pubkeys,
+                0,
+            )?;
+            if let PreparedInput::Ospm { id, ospm, .. } = &input {
+                print_vpm_delegation_plan(&cli, scope, id, ospm, ProviderOp::Install)?;
+                return Ok(());
+            }
             let compiled = input.prepare(
                 staging.path(),
                 &PrepareOptions {
@@ -1605,6 +2033,7 @@ fn run_inner(
         }
         Commands::Install {
             targets,
+            provider,
             verify_sig,
             pubkey,
             side_by_side,
@@ -1629,6 +2058,7 @@ fn run_inner(
                     TargetOs::current()
                 )));
             }
+            let meta_pref = effective_meta_preference(provider.as_deref())?;
             let bases = PlatformEnvBases::from_env();
             let cfg_path = match &cli.config {
                 Some(p) => p.clone(),
@@ -1715,10 +2145,42 @@ fn run_inner(
                                 verify,
                                 pubkey,
                                 &cli.source_pubkeys,
+                                &meta_pref,
                             )?)
                         } else {
                             None
                         };
+                    if let Some(input) = root_input.take() {
+                        let expanded = expand_local_meta_input(
+                            input,
+                            &target,
+                            &meta_pref,
+                            active_feed.as_ref(),
+                            cli.allow_file_urls,
+                            staging.path(),
+                            &cfg,
+                            verify,
+                            pubkey,
+                            &cli.source_pubkeys,
+                            0,
+                        )?;
+                        root_input = Some(expanded);
+                    }
+                    if let Some(input) = root_input.take() {
+                        if let PreparedInput::Ospm { id, ospm } = input {
+                            return handle_ospm_install(
+                                &cli,
+                                scope,
+                                &target,
+                                &id,
+                                &ospm,
+                                *interactive,
+                                collect_json,
+                                &mut json_results,
+                            );
+                        }
+                        root_input = Some(input);
+                    }
                     let mut prepared_dependencies = Vec::new();
                     if !*no_deps && !*side_by_side {
                         let local_manifest_needs_feed = match &root_input {
@@ -1748,18 +2210,20 @@ fn run_inner(
                         {
                             let client = open_resolved_feed(feed, &cli.source_pubkeys, &cfg)?;
                             Some(if let Some(input) = &root_input {
-                                client.resolve_manifest_dependencies(
+                                client.resolve_manifest_dependencies_with_preference(
                                     &input.manifest()?,
                                     &target,
                                     &installed,
+                                    &meta_pref,
                                 )?
                             } else {
                                 let root_id = client.resolve_ref(&target_ref)?;
-                                client.resolve_dependency_graph(
+                                client.resolve_dependency_graph_with_preference(
                                     &root_id,
                                     target_req.as_deref(),
                                     &target,
                                     &installed,
+                                    &meta_pref,
                                 )?
                             })
                         } else if !local_manifest_needs_feed {
@@ -1803,6 +2267,19 @@ fn run_inner(
                                     cli.root.as_deref(),
                                     target.os,
                                 )?;
+                                if let ResolvedArtifact::Ospm { id, ospm, .. } = &node.artifact {
+                                    if !node.is_root {
+                                        return Err(CoreError::Registry(format!(
+                                            "dependency {id} resolves to OS package manager {}:{}; OSPM delegation is only supported for root metapackages",
+                                            ospm.provider, ospm.package
+                                        )));
+                                    }
+                                    root_input = Some(PreparedInput::Ospm {
+                                        id: id.clone(),
+                                        ospm: ospm.clone(),
+                                    });
+                                    continue;
+                                }
                                 let input = prepare_registry_artifact(
                                     node.artifact,
                                     &node.id,
@@ -1856,6 +2333,32 @@ fn run_inner(
                             }
                         }
                     }
+                    if let Some(input) = root_input.take() {
+                        if let PreparedInput::Ospm { id, ospm } = input {
+                            guard_ospm_install(&cli, scope, &target, &id, &ospm, *interactive)?;
+                            if !cli.dry_run {
+                                install_prepared_dependencies(
+                                    &cli,
+                                    scope,
+                                    &target,
+                                    &bases,
+                                    &cfg,
+                                    project_root.as_deref(),
+                                    &mut store,
+                                    prepared_dependencies,
+                                )?;
+                            }
+                            return complete_ospm_install(
+                                &cli,
+                                scope,
+                                &id,
+                                &ospm,
+                                collect_json,
+                                &mut json_results,
+                            );
+                        }
+                        root_input = Some(input);
+                    }
                     let input = root_input.ok_or_else(|| {
                         CoreError::Registry("dependency resolution omitted root package".into())
                     })?;
@@ -1908,61 +2411,16 @@ fn run_inner(
                         project_root.as_deref(),
                     );
 
-                    for (dep_staging, dep_compiled, was_explicit) in prepared_dependencies {
-                        let version = &dep_compiled.plan.version;
-                        let roots = if scope == InstallScope::Project {
-                            PlatformRoots::resolve_versioned_with_project(
-                                scope,
-                                target.os,
-                                &bases,
-                                &dep_compiled.plan.package_id,
-                                version,
-                                cli.root.as_deref(),
-                                project_root.as_deref(),
-                            )?
-                        } else {
-                            PlatformRoots::resolve_with_project(
-                                scope,
-                                target.os,
-                                &bases,
-                                &dep_compiled.plan.package_id,
-                                cli.root.as_deref(),
-                                project_root.as_deref(),
-                            )?
-                        };
-                        let mut opts = dep_compiled.install_options_with_features(
-                            cli.force,
-                            cli.root.is_some(),
-                            cfg.features.clone(),
-                        );
-                        if scope == InstallScope::Project {
-                            opts.allow_identical_existing = true;
-                            opts.shared_slot_dir = Some(PlatformRoots::version_dir_with_project(
-                                scope,
-                                target.os,
-                                &bases,
-                                &dep_compiled.plan.package_id,
-                                version,
-                                cli.root.as_deref(),
-                                project_root.as_deref(),
-                            )?);
-                            opts.shared_slot_owner = Some(vaelget_installer::slot_owner_key(
-                                scope,
-                                project_root.as_deref(),
-                            )?);
-                        }
-                        let deps =
-                            install_dependencies(&store, &dep_compiled.manifest, scope, &target)?;
-                        execute_compiled_install_with_metadata(
-                            &dep_compiled,
-                            dep_staging.path(),
-                            &roots,
-                            &mut store,
-                            &opts,
-                            &deps,
-                            was_explicit,
-                        )?;
-                    }
+                    install_prepared_dependencies(
+                        &cli,
+                        scope,
+                        &target,
+                        &bases,
+                        &cfg,
+                        project_root.as_deref(),
+                        &mut store,
+                        prepared_dependencies,
+                    )?;
                     if *side_by_side {
                         let sbs = commit_compiled_side_by_side_with_project(
                             compiled,
@@ -3228,13 +3686,15 @@ fn run_inner(
             SourcesCmd::Resolve {
                 package_id,
                 version,
+                provider,
             } => {
+                let meta_pref = effective_meta_preference(provider.as_deref())?;
                 let cfg = active_config(&cli, scope, project_root.as_deref())?;
                 let client = open_selected_feed(&cli, &cfg, None)?;
                 let (base, inline_version) = split_package_ref(package_id);
                 let id = client.resolve_ref(&base)?;
                 let version = version.as_deref().or(inline_version.as_deref());
-                let resolved = client.resolve(&id, version, &target)?;
+                let resolved = client.resolve_with_preference(&id, version, &target, &meta_pref)?;
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&resolved)
@@ -4453,6 +4913,71 @@ fn handle_pin(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn install_prepared_dependencies(
+    cli: &Cli,
+    scope: InstallScope,
+    target: &TargetTriple,
+    bases: &PlatformEnvBases,
+    cfg: &VaelgetConfig,
+    project_root: Option<&Path>,
+    store: &mut StateStore,
+    prepared_dependencies: Vec<(tempfile::TempDir, CompiledPackage, bool)>,
+) -> Outcome<()> {
+    for (dep_staging, dep_compiled, was_explicit) in prepared_dependencies {
+        let version = &dep_compiled.plan.version;
+        let roots = if scope == InstallScope::Project {
+            PlatformRoots::resolve_versioned_with_project(
+                scope,
+                target.os,
+                bases,
+                &dep_compiled.plan.package_id,
+                version,
+                cli.root.as_deref(),
+                project_root,
+            )?
+        } else {
+            PlatformRoots::resolve_with_project(
+                scope,
+                target.os,
+                bases,
+                &dep_compiled.plan.package_id,
+                cli.root.as_deref(),
+                project_root,
+            )?
+        };
+        let mut opts = dep_compiled.install_options_with_features(
+            cli.force,
+            cli.root.is_some(),
+            cfg.features.clone(),
+        );
+        if scope == InstallScope::Project {
+            opts.allow_identical_existing = true;
+            opts.shared_slot_dir = Some(PlatformRoots::version_dir_with_project(
+                scope,
+                target.os,
+                bases,
+                &dep_compiled.plan.package_id,
+                version,
+                cli.root.as_deref(),
+                project_root,
+            )?);
+            opts.shared_slot_owner = Some(vaelget_installer::slot_owner_key(scope, project_root)?);
+        }
+        let deps = install_dependencies(store, &dep_compiled.manifest, scope, target)?;
+        execute_compiled_install_with_metadata(
+            &dep_compiled,
+            dep_staging.path(),
+            &roots,
+            store,
+            &opts,
+            &deps,
+            was_explicit,
+        )?;
+    }
+    Ok(())
+}
+
 #[inline(never)]
 fn handle_outdated(
     cli: &Cli,
@@ -5141,6 +5666,10 @@ enum PreparedInput {
         base: Option<PathBuf>,
         label: String,
     },
+    Ospm {
+        id: PackageId,
+        ospm: OspmTarget,
+    },
 }
 
 fn install_dependencies(
@@ -5196,11 +5725,23 @@ impl PreparedInput {
                     source_label: label.clone(),
                 }
             }
+            Self::Ospm { id, ospm, .. } => {
+                unreachable!(
+                    "OSPM delegation target {id} ({}:{}) cannot be prepared as a native package",
+                    ospm.provider, ospm.package
+                )
+            }
         }
     }
 
     fn manifest(&self) -> Outcome<VaelManifest> {
-        inspect_source_manifest(self.source(), &PrepareOptions::default())
+        match self {
+            Self::Ospm { id, ospm, .. } => Err(CoreError::Registry(format!(
+                "package {id} resolves to OS package manager {}:{}",
+                ospm.provider, ospm.package
+            ))),
+            _ => inspect_source_manifest(self.source(), &PrepareOptions::default()),
+        }
     }
 
     fn prepare(&self, staging: &Path, options: &PrepareOptions) -> Outcome<CompiledPackage> {
@@ -5225,9 +5766,110 @@ impl PreparedInput {
                     options,
                 )
             }
+            Self::Ospm { id, ospm, .. } => Err(CoreError::Registry(format!(
+                "package {id} resolves to OS package manager {}:{}",
+                ospm.provider, ospm.package
+            ))),
             _ => prepare_package(self.source(), staging, options),
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_local_meta_input(
+    input: PreparedInput,
+    target: &TargetTriple,
+    meta_pref: &MetaTargetPreference,
+    feed: Option<&ResolvedFeed>,
+    allow_file_urls: bool,
+    staging: &Path,
+    cfg: &VaelgetConfig,
+    verify: bool,
+    pubkey: &[String],
+    feed_pubkeys: &[String],
+    depth: usize,
+) -> Outcome<PreparedInput> {
+    if depth >= 8 {
+        return Err(CoreError::Manifest(
+            "metapackage expansion exceeded maximum depth".to_owned(),
+        ));
+    }
+    let PreparedInput::Manifest { manifest, .. } = &input else {
+        return Ok(input);
+    };
+    if manifest.package.kind != PackageKind::Meta {
+        return Ok(input);
+    }
+    let meta_target = manifest.resolve_meta_target_with_preference(target, meta_pref)?;
+    if let Some(ospm) = &meta_target.ospm {
+        return Ok(PreparedInput::Ospm {
+            id: manifest.package.id.clone(),
+            ospm: ospm.clone(),
+        });
+    }
+    if let Some(child_id) = &meta_target.package {
+        let feed = feed.ok_or_else(|| {
+            CoreError::Registry(format!(
+                "metapackage {} targets {} but no package feed is selected",
+                manifest.package.id, child_id
+            ))
+        })?;
+        let spec = match &meta_target.version {
+            Some(version) => format!("{child_id}@{version}"),
+            None => child_id.to_string(),
+        };
+        let child = prepare_input(
+            &spec,
+            target,
+            Some(feed),
+            allow_file_urls,
+            staging,
+            cfg,
+            verify,
+            pubkey,
+            feed_pubkeys,
+            meta_pref,
+        )?;
+        return expand_local_meta_input(
+            child,
+            target,
+            meta_pref,
+            Some(feed),
+            allow_file_urls,
+            staging,
+            cfg,
+            verify,
+            pubkey,
+            feed_pubkeys,
+            depth + 1,
+        );
+    }
+    if let Some(url) = &meta_target.url {
+        let sha = meta_target.sha256.clone().ok_or_else(|| {
+            CoreError::Manifest("metapackage URL target missing sha256".to_owned())
+        })?;
+        let downloaded = staging.join(".downloaded-meta.vpkg");
+        download_to_path_with_hosts(
+            url,
+            &downloaded,
+            allow_file_urls,
+            &cfg.network.allowed_external_hosts,
+        )?;
+        let bytes = fs::read(&downloaded)?;
+        vaelget_core::Checksum::sha256(&sha)?.verify_bytes(&bytes)?;
+        let embedded = vaelget_vpkg::inspect_bytes(&bytes)?.manifest;
+        if verify {
+            verify_input_signature(&bytes, &downloaded, &embedded, cfg, pubkey)?;
+        }
+        return Ok(PreparedInput::VpkgBytes {
+            bytes,
+            expected_sha256: Some(sha),
+            label: url.clone(),
+        });
+    }
+    Err(CoreError::Manifest(
+        "metapackage target had no destination".to_owned(),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5241,6 +5883,7 @@ pub(crate) fn prepare_input(
     verify: bool,
     pubkey: &[String],
     feed_pubkeys: &[String],
+    meta_pref: &MetaTargetPreference,
 ) -> Outcome<PreparedInput> {
     let path = Path::new(target_arg);
     if path.is_dir() {
@@ -5259,6 +5902,7 @@ pub(crate) fn prepare_input(
             verify,
             pubkey,
             feed_pubkeys,
+            meta_pref,
         );
     }
     if path.is_file() {
@@ -5331,7 +5975,8 @@ pub(crate) fn prepare_input(
     let version_req = version_req_from_spec(version.as_deref())?;
     let client = open_resolved_feed(feed, feed_pubkeys, cfg)?;
     let pkg_id = client.resolve_ref(&base_spec)?;
-    let resolved = client.resolve(&pkg_id, version_req.as_deref(), target)?;
+    let resolved =
+        client.resolve_with_preference(&pkg_id, version_req.as_deref(), target, meta_pref)?;
     prepare_registry_artifact(
         resolved,
         &pkg_id,
@@ -5347,7 +5992,7 @@ pub(crate) fn prepare_input(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_registry_artifact(
     resolved: ResolvedArtifact,
-    pkg_id: &PackageId,
+    _pkg_id: &PackageId,
     reg: &str,
     allow_file_urls: bool,
     staging: &Path,
@@ -5376,11 +6021,8 @@ pub(crate) fn prepare_registry_artifact(
                 label: format!("registry-external:{reg}"),
             });
         }
-        ResolvedArtifact::Ospm { ospm, .. } => {
-            return Err(CoreError::Registry(format!(
-                "package {} resolves to OS package manager {}:{} — run `vpm install {}:{}`",
-                pkg_id, ospm.provider, ospm.package, ospm.provider, ospm.package
-            )));
+        ResolvedArtifact::Ospm { id, ospm, .. } => {
+            return Ok(PreparedInput::Ospm { id, ospm });
         }
     };
     let remote = location.contains("://");

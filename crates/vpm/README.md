@@ -10,7 +10,9 @@ vpm --help
 
 ## Role
 
-`vpm` orchestrates external package managers through provider adapters; it does not install Vaelget `.vpkg` packages. Supported providers are determined by the bundled `neotales-ospm` adapters and platform availability.
+`vpm` orchestrates external package managers through provider adapters and includes a `vget` provider (alias `vpkg:`) that delegates Vaelget `.vpkg`/metapackage work to the sibling or `PATH` `vget` binary. Supported providers are determined by the bundled `neotales-ospm` adapters and platform availability.
+
+Delegating to `vget` forwards `--root`, `-y`, `--json`, and `--scope`, sets `VAELGET_DELEGATION_CHAIN`, and fails with `vget not found on PATH` when `vget` cannot be located (`VAELGET_VGET_BIN`, sibling `vget`, then `PATH`). Delegation chains share the same `VAELGET_DELEGATION_CHAIN` guard as `vget` -> `vpm`: repeated hops are rejected as loops and nesting depth above 4 fails closed.
 
 The crate is a binary package. Its OSPM integration uses `neotales-ospm` and `neotales-ospm-core` 0.1.0, with `ureq` 3.6 and `rustls` using the `ring` provider.
 

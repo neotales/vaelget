@@ -1911,3 +1911,110 @@ tags = ["-bad"]
         );
     }
 }
+
+#[test]
+fn meta_target_preference_selects_native_or_ospm_for_shared_platform() {
+    use vaelget_manifest::{MetaTargetPreference, parse_provider_preference};
+
+    let toml = r#"
+schema_version = 1
+[package]
+id = "acme/shared"
+version = "1.0.0"
+kind = "meta"
+
+[[targets]]
+os = "linux"
+arch = "x86_64"
+package = "acme/shared-native"
+
+[[targets]]
+os = "linux"
+arch = "x86_64"
+[targets.ospm]
+provider = "apt"
+package = "shared"
+
+[[targets]]
+os = "windows"
+arch = "x86_64"
+[targets.ospm]
+provider = "winget"
+package = "Acme.Shared"
+
+[[targets]]
+os = "macos"
+arch = "aarch64"
+package = "acme/shared-mac"
+
+[[targets]]
+os = "macos"
+arch = "aarch64"
+[targets.ospm]
+provider = "brew"
+package = "shared"
+"#;
+    let manifest = VaelManifest::parse(toml, ManifestFormat::Toml).unwrap();
+    let linux = TargetTriple::new(TargetOs::Linux, TargetArch::X86_64, None).unwrap();
+    let windows = TargetTriple::new(TargetOs::Windows, TargetArch::X86_64, None).unwrap();
+
+    // Default NativeFirst prefers the non-OSPM target instead of failing ambiguous.
+    let native = manifest.resolve_meta_target(&linux).unwrap();
+    assert_eq!(
+        native.package.as_ref().unwrap().as_str(),
+        "acme/shared-native"
+    );
+    assert!(native.ospm.is_none());
+
+    // OspmFirst and explicit Provider select the OSPM entry.
+    let ospm_first = manifest
+        .resolve_meta_target_with_preference(&linux, &MetaTargetPreference::OspmFirst)
+        .unwrap();
+    assert_eq!(ospm_first.ospm.as_ref().unwrap().provider.as_str(), "apt");
+    let provider = manifest
+        .resolve_meta_target_with_preference(
+            &windows,
+            &MetaTargetPreference::Provider("winget".to_owned()),
+        )
+        .unwrap();
+    assert_eq!(provider.ospm.as_ref().unwrap().package, "Acme.Shared");
+
+    // NativeOnly rejects an OSPM-only platform.
+    let err = manifest
+        .resolve_meta_target_with_preference(&windows, &MetaTargetPreference::NativeOnly)
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("no non-OSPM metapackage target available"),
+        "{err}"
+    );
+
+    // NativeFirst falls back to OSPM when no non-OSPM target exists for that OS/arch.
+    let fallback = manifest
+        .resolve_meta_target_with_preference(&windows, &MetaTargetPreference::NativeFirst)
+        .unwrap();
+    assert_eq!(fallback.ospm.as_ref().unwrap().provider.as_str(), "winget");
+
+    // Provider preference alias normalization.
+    assert_eq!(
+        parse_provider_preference("CHOCO").unwrap(),
+        MetaTargetPreference::Provider("chocolatey".to_owned())
+    );
+    assert_eq!(
+        parse_provider_preference("auto").unwrap(),
+        MetaTargetPreference::NativeFirst
+    );
+    assert_eq!(
+        parse_provider_preference("vpkg").unwrap(),
+        MetaTargetPreference::NativeOnly
+    );
+    assert_eq!(
+        parse_provider_preference("ospm").unwrap(),
+        MetaTargetPreference::OspmFirst
+    );
+    assert_eq!(
+        parse_provider_preference("freebsd-ports").unwrap(),
+        MetaTargetPreference::Provider("ports".to_owned())
+    );
+    assert!(parse_provider_preference("bad provider!").is_err());
+}

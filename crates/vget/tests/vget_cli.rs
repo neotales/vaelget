@@ -416,6 +416,21 @@ fn dsc_ospm_checks_presence_trust_and_approval_before_changes() {
              [ \"$1\" = install ] && [ \"$4\" = test-pkg ] || exit 1\n\
              printf 'installed' > \"$FAKE_INSTALLED\"\n",
         ),
+        (
+            "vpm",
+            "#!/bin/sh\n\
+             seen_install=0; target=''\n\
+             while [ $# -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 install) seen_install=1 ;;\n\
+                 apt:test-pkg) target='apt:test-pkg' ;;\n\
+               esac\n\
+               shift\n\
+             done\n\
+             [ \"$seen_install\" = 1 ] && [ \"$target\" = 'apt:test-pkg' ] || exit 1\n\
+             printf 'installed' > \"$FAKE_INSTALLED\"\n\
+             printf '{\"provider\":\"apt\",\"code\":0,\"stdout\":\"\",\"stderr\":\"\"}\n'\n",
+        ),
     ] {
         let path = bin.join(name);
         fs::write(&path, script).unwrap();
@@ -443,6 +458,8 @@ reboot = "required"
             .env("XDG_DATA_HOME", dir.path().join("data"))
             .env("XDG_STATE_HOME", dir.path().join("state"))
             .env("FAKE_INSTALLED", &installed)
+            .env("VAELGET_VPM_BIN", bin.join("vpm"))
+            .env_remove("VAELGET_DELEGATION_CHAIN")
             .arg("--config")
             .arg(&config)
             .args(["--json", "apply"])
@@ -6599,4 +6616,315 @@ fn narrow_terminal_help_wraps_and_indents_continuations() {
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn write_fake_vpm(dir: &std::path::Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("fake-vpm");
+    fs::write(
+        &script,
+        "#!/bin/sh\n\
+         {\n\
+           printf 'CHAIN=%s\\n' \"$VAELGET_DELEGATION_CHAIN\"\n\
+           for a in \"$@\"; do printf 'ARG=%s\\n' \"$a\"; done\n\
+         } >> \"$FAKE_VPM_LOG\"\n\
+         has_json=0\n\
+         for a in \"$@\"; do [ \"$a\" = \"--json\" ] && has_json=1; done\n\
+         if [ \"$has_json\" = \"1\" ]; then\n\
+           printf '{\"provider\":\"fake\",\"code\":0,\"stdout\":\"fake-vpm-ok\\n\",\"stderr\":\"\"}\\n'\n\
+         else\n\
+           printf 'fake-vpm-ok\\n'\n\
+         fi\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    script
+}
+
+#[cfg(unix)]
+fn vget_without_root(
+    tmp: &std::path::Path,
+    args: &[&str],
+    envs: &[(&str, String)],
+) -> std::process::Output {
+    let home = tmp.join("delegation-home");
+    fs::create_dir_all(&home).unwrap();
+    let mut cmd = Command::new(vget_bin());
+    isolate_host_env(&mut cmd, &home, &home.join("vael-data"));
+    cmd.env_remove("VAELGET_DELEGATION_CHAIN");
+    cmd.env_remove("VAELGET_PROVIDER");
+    cmd.env_remove("VAELGET_VPM_BIN");
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    cmd.args(args);
+    cmd.output().unwrap()
+}
+
+#[cfg(unix)]
+fn publish_shared_preference_meta(f: &DependencyFixture) -> PathBuf {
+    let meta = f.tmp.path().join("shared-meta.toml");
+    fs::write(
+        &meta,
+        r#"
+schema_version = 1
+[package]
+id = "acme/shared-meta"
+version = "1.0.0"
+kind = "meta"
+
+[[targets]]
+os = "linux"
+arch = "x86_64"
+package = "acme/nativepkg"
+version = "^1.0"
+
+[[targets]]
+os = "linux"
+arch = "x86_64"
+[targets.ospm]
+provider = "apt"
+package = "shared-pkg"
+"#,
+    )
+    .unwrap();
+    f.ok(&[
+        "registry",
+        "publish",
+        f.registry.to_str().unwrap(),
+        meta.to_str().unwrap(),
+    ]);
+    meta
+}
+
+#[cfg(unix)]
+#[test]
+fn meta_preference_native_default_and_vpm_delegation_work_end_to_end() {
+    let f = DependencyFixture::new();
+    f.publish("nativepkg", "1.0.0", &[], "");
+    publish_shared_preference_meta(&f);
+    let script = write_fake_vpm(f.tmp.path());
+    let log = f.tmp.path().join("vpm.log");
+
+    // Default NativeFirst installs the native .vpkg target inside --root.
+    f.ok(&["install", "acme/shared-meta"]);
+    assert!(f.root.join("user/bin/nativepkg").is_file());
+
+    // `--provider apt` selects the OSPM target and delegates to vpm without --root.
+    let out = vget_without_root(
+        f.tmp.path(),
+        &[
+            "--registry",
+            f.registry.to_str().unwrap(),
+            "install",
+            "--provider",
+            "apt",
+            "--yes",
+            "acme/shared-meta",
+        ],
+        &[
+            ("VAELGET_VPM_BIN", script.to_string_lossy().into_owned()),
+            ("FAKE_VPM_LOG", log.to_string_lossy().into_owned()),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let logged = fs::read_to_string(&log).unwrap();
+    assert!(logged.contains("ARG=--scope"), "{logged}");
+    assert!(logged.contains("ARG=user"), "{logged}");
+    assert!(logged.contains("ARG=install"), "{logged}");
+    assert!(logged.contains("ARG=apt:shared-pkg"), "{logged}");
+    assert!(
+        logged.contains("CHAIN=vget:acme/shared-meta->apt:shared-pkg"),
+        "{logged}"
+    );
+
+    // `VAELGET_PROVIDER=apt` behaves like `--provider apt` with structured JSON output.
+    let _ = fs::remove_file(&log);
+    let out = vget_without_root(
+        f.tmp.path(),
+        &[
+            "--json",
+            "--registry",
+            f.registry.to_str().unwrap(),
+            "install",
+            "--yes",
+            "acme/shared-meta",
+        ],
+        &[
+            ("VAELGET_VPM_BIN", script.to_string_lossy().into_owned()),
+            ("FAKE_VPM_LOG", log.to_string_lossy().into_owned()),
+            ("VAELGET_PROVIDER", "apt".to_owned()),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["delegated_to"], "vpm");
+    assert_eq!(parsed["provider"], "apt");
+    assert_eq!(parsed["package"], "shared-pkg");
+    assert_eq!(parsed["code"], 0);
+    assert!(parsed["stdout"].as_str().unwrap().contains("fake-vpm-ok"));
+
+    // `vget plan` displays the planned vpm delegation without spawning vpm.
+    let plan = vget_without_root(
+        f.tmp.path(),
+        &[
+            "--json",
+            "--registry",
+            f.registry.to_str().unwrap(),
+            "plan",
+            "--provider",
+            "apt",
+            "acme/shared-meta",
+        ],
+        &[],
+    );
+    assert!(
+        plan.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&plan.stdout),
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    let plan_json: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+    assert_eq!(plan_json["delegated_to"], "vpm");
+    assert_eq!(plan_json["provider"], "apt");
+    assert_eq!(plan_json["package"], "shared-pkg");
+
+    // `registry resolve` honors provider preference.
+    let native_resolve = f.ok(&[
+        "--os",
+        "linux",
+        "--arch",
+        "x86_64",
+        "registry",
+        "resolve",
+        "acme/shared-meta",
+    ]);
+    assert!(native_resolve.contains("nativepkg"), "{native_resolve}");
+    let ospm_resolve = f.ok(&[
+        "--os",
+        "linux",
+        "--arch",
+        "x86_64",
+        "registry",
+        "resolve",
+        "acme/shared-meta",
+        "--provider",
+        "apt",
+    ]);
+    assert!(ospm_resolve.contains("shared-pkg"), "{ospm_resolve}");
+}
+
+#[cfg(unix)]
+#[test]
+fn meta_ospm_delegation_rejects_root_missing_vpm_and_loops() {
+    let f = DependencyFixture::new();
+    f.publish("nativepkg", "1.0.0", &[], "");
+    publish_shared_preference_meta(&f);
+    let script = write_fake_vpm(f.tmp.path());
+    let log = f.tmp.path().join("vpm.log");
+
+    // --root refuses OSPM delegation and never invokes vpm.
+    let rooted = f.run(&["install", "--provider", "apt", "--yes", "acme/shared-meta"]);
+    assert!(!rooted.status.success());
+    let stderr = String::from_utf8_lossy(&rooted.stderr);
+    assert!(
+        stderr.contains("cannot delegate OS package manager apt:shared-pkg to vpm with --root"),
+        "{stderr}"
+    );
+    assert!(!log.exists());
+
+    // Missing vpm reports the exact missing-binary requirement.
+    let missing = vget_without_root(
+        f.tmp.path(),
+        &[
+            "--registry",
+            f.registry.to_str().unwrap(),
+            "install",
+            "--provider",
+            "apt",
+            "--yes",
+            "acme/shared-meta",
+        ],
+        &[(
+            "VAELGET_VPM_BIN",
+            f.tmp
+                .path()
+                .join("does-not-exist")
+                .to_string_lossy()
+                .into_owned(),
+        )],
+    );
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("vpm not found on PATH"), "{stderr}");
+    assert!(
+        stderr.contains("`vpm` is required to install acme/shared-meta via apt:shared-pkg"),
+        "{stderr}"
+    );
+
+    // Pre-seeded active hop fails closed with a loop error.
+    let looped = vget_without_root(
+        f.tmp.path(),
+        &[
+            "--registry",
+            f.registry.to_str().unwrap(),
+            "install",
+            "--provider",
+            "apt",
+            "--yes",
+            "acme/shared-meta",
+        ],
+        &[
+            ("VAELGET_VPM_BIN", script.to_string_lossy().into_owned()),
+            ("FAKE_VPM_LOG", log.to_string_lossy().into_owned()),
+            (
+                "VAELGET_DELEGATION_CHAIN",
+                "vget:acme/shared-meta->apt:shared-pkg".to_owned(),
+            ),
+        ],
+    );
+    assert!(!looped.status.success());
+    assert!(
+        String::from_utf8_lossy(&looped.stderr).contains("delegation loop detected"),
+        "{}",
+        String::from_utf8_lossy(&looped.stderr)
+    );
+    assert!(!log.exists());
+
+    // Four active hops hit the nesting limit on the fifth.
+    let nested = vget_without_root(
+        f.tmp.path(),
+        &[
+            "--registry",
+            f.registry.to_str().unwrap(),
+            "install",
+            "--provider",
+            "apt",
+            "--yes",
+            "acme/shared-meta",
+        ],
+        &[
+            ("VAELGET_VPM_BIN", script.to_string_lossy().into_owned()),
+            ("FAKE_VPM_LOG", log.to_string_lossy().into_owned()),
+            ("VAELGET_DELEGATION_CHAIN", "h1,h2,h3,h4".to_owned()),
+        ],
+    );
+    assert!(!nested.status.success());
+    assert!(
+        String::from_utf8_lossy(&nested.stderr).contains("delegation nesting limit (4) exceeded"),
+        "{}",
+        String::from_utf8_lossy(&nested.stderr)
+    );
+    assert!(!log.exists());
 }

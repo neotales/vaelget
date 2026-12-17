@@ -235,3 +235,250 @@ fn narrow_terminal_help_wraps_and_indents_continuations() {
         }
     }
 }
+
+#[cfg(unix)]
+fn vget_binary_for_vpm_tests() -> PathBuf {
+    use std::process::Command;
+    let debug_dir = vpm_bin().parent().unwrap().to_path_buf();
+    for name in ["vget", "vget.exe"] {
+        let candidate = debug_dir.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let status = Command::new("cargo")
+        .current_dir(&workspace)
+        .args(["build", "-p", "vaelget", "--bin", "vget"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let candidate = debug_dir.join(if cfg!(windows) { "vget.exe" } else { "vget" });
+    assert!(
+        candidate.is_file(),
+        "missing built vget at {}",
+        candidate.display()
+    );
+    candidate
+}
+
+#[cfg(unix)]
+fn write_fake_vget(dir: &std::path::Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("fake-vget");
+    fs::write(
+        &script,
+        "#!/bin/sh\n\
+         {\n\
+           printf 'CHAIN=%s\\n' \"$VAELGET_DELEGATION_CHAIN\"\n\
+           for a in \"$@\"; do printf 'ARG=%s\\n' \"$a\"; done\n\
+         } >> \"$FAKE_VGET_LOG\"\n\
+         has_json=0\n\
+         for a in \"$@\"; do [ \"$a\" = \"--json\" ] && has_json=1; done\n\
+         if [ \"$has_json\" = \"1\" ]; then\n\
+           printf '{\"delegated_to\":\"vmp-fake\",\"code\":0,\"stdout\":\"fake-vget-ok\\n\",\"stderr\":\"\"}\\n'\n\
+         else\n\
+           printf 'fake-vget-ok\\n'\n\
+         fi\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    script
+}
+
+#[cfg(unix)]
+#[test]
+fn vpm_delegates_vget_install_to_built_vget_binary() {
+    let tmp = tempdir().unwrap();
+    let src = tmp.path().join("tool-src");
+    fs::create_dir_all(src.join("bin")).unwrap();
+    fs::write(src.join("bin/tool"), b"tool-binary").unwrap();
+    fs::write(
+        src.join("vpkg.toml"),
+        r#"[package]
+id = "acme/tool"
+version = "1.0.0"
+
+[install]
+bins = ["tool"]
+"#,
+    )
+    .unwrap();
+    let vget = vget_binary_for_vpm_tests();
+    let archive = tmp.path().join("tool-1.0.0.vpkg");
+    let pack = Command::new(&vget)
+        .args(["pack"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&archive)
+        .output()
+        .unwrap();
+    assert!(
+        pack.status.success(),
+        "pack failed: {}",
+        String::from_utf8_lossy(&pack.stderr)
+    );
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let sandbox = tmp.path().join("sandbox");
+    let result = Command::new(vpm_bin())
+        .args(["-y", "--root"])
+        .arg(&sandbox)
+        .args(["install", &format!("vget:{}", archive.display())])
+        .env("VAELGET_VGET_BIN", &vget)
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("XDG_CACHE_HOME", home.join("cache"))
+        .env_remove("VAELGET_DELEGATION_CHAIN")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "vpm vget install failed: stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        sandbox.join("user/bin/tool").is_file(),
+        "expected vget installation in sandbox"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn vpm_vget_delegation_forwards_args_chain_and_fails_closed() {
+    let tmp = tempdir().unwrap();
+    let script = write_fake_vget(tmp.path());
+    let log = tmp.path().join("vget.log");
+
+    // Real delegation forwards --root, -y, --json and --scope, plus chain env.
+    let linked = Command::new(vpm_bin())
+        .args([
+            "install",
+            "--scope",
+            "user",
+            "--json",
+            "-y",
+            "--root",
+            tmp.path().join("sandbox").to_str().unwrap(),
+            "vget:acme/tool",
+        ])
+        .env("VAELGET_VGET_BIN", &script)
+        .env("FAKE_VGET_LOG", &log)
+        .env_remove("VAELGET_DELEGATION_CHAIN")
+        .output()
+        .unwrap();
+    assert!(
+        linked.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&linked.stdout),
+        String::from_utf8_lossy(&linked.stderr)
+    );
+    let logged = fs::read_to_string(&log).unwrap();
+    assert!(logged.contains("ARG=--root"), "{logged}");
+    assert!(logged.contains("ARG=-y"), "{logged}");
+    assert!(logged.contains("ARG=--json"), "{logged}");
+    assert!(logged.contains("ARG=--scope"), "{logged}");
+    assert!(logged.contains("ARG=install"), "{logged}");
+    assert!(logged.contains("ARG=acme/tool"), "{logged}");
+    assert!(
+        logged.contains("CHAIN=vpm:vget:install:acme/tool"),
+        "{logged}"
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&linked.stdout).unwrap();
+    assert_eq!(parsed["provider"], "vget");
+    assert_eq!(parsed["code"], 0);
+    assert!(parsed["stdout"].as_str().unwrap().contains("fake-vget-ok"));
+
+    // Missing vget fails clearly.
+    let missing = Command::new(vpm_bin())
+        .args([
+            "-y",
+            "--root",
+            tmp.path().join("sandbox").to_str().unwrap(),
+            "install",
+            "vget:acme/tool",
+        ])
+        .env("VAELGET_VGET_BIN", tmp.path().join("missing-vget"))
+        .env_remove("VAELGET_DELEGATION_CHAIN")
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("vget not found on PATH"), "{stderr}");
+    assert!(
+        stderr.contains("`vget` is required to manage vget/vpkg packages"),
+        "{stderr}"
+    );
+
+    // Loop and nesting-limit protection fail closed before spawning vget.
+    let _ = fs::remove_file(&log);
+    let looped = Command::new(vpm_bin())
+        .args(["--dry-run", "install", "vget:acme/tool"])
+        .env("VAELGET_VGET_BIN", &script)
+        .env("FAKE_VGET_LOG", &log)
+        .env("VAELGET_DELEGATION_CHAIN", "vpm:vget:install:acme/tool")
+        .output()
+        .unwrap();
+    assert!(!looped.status.success());
+    assert!(
+        String::from_utf8_lossy(&looped.stderr).contains("delegation loop detected"),
+        "{}",
+        String::from_utf8_lossy(&looped.stderr)
+    );
+    assert!(!log.exists());
+
+    let nested = Command::new(vpm_bin())
+        .args(["--dry-run", "install", "vget:acme/tool"])
+        .env("VAELGET_VGET_BIN", &script)
+        .env("FAKE_VGET_LOG", &log)
+        .env("VAELGET_DELEGATION_CHAIN", "h1,h2,h3,h4")
+        .output()
+        .unwrap();
+    assert!(!nested.status.success());
+    assert!(
+        String::from_utf8_lossy(&nested.stderr).contains("delegation nesting limit (4) exceeded"),
+        "{}",
+        String::from_utf8_lossy(&nested.stderr)
+    );
+    assert!(!log.exists());
+
+    // `vpm plan` + `vpm apply --dry-run` reject/plan vget delegation.
+    let state_root = tmp.path().join("state");
+    let plan = Command::new(vpm_bin())
+        .arg("--root")
+        .arg(&state_root)
+        .args(["plan", "install", "vget:acme/tool"])
+        .output()
+        .unwrap();
+    assert!(plan.status.success());
+    let digest = String::from_utf8_lossy(&plan.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("plan digest: "))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let apply = Command::new(vpm_bin())
+        .arg("--root")
+        .arg(&state_root)
+        .args(["apply", &digest, "--dry-run"])
+        .env_remove("VAELGET_DELEGATION_CHAIN")
+        .output()
+        .unwrap();
+    assert!(
+        apply.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&apply.stdout),
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&apply.stdout).contains("[dry-run] vget"),
+        "{}",
+        String::from_utf8_lossy(&apply.stdout)
+    );
+}

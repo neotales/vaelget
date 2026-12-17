@@ -89,7 +89,7 @@ pub struct ProviderInfo {
     pub origin: String,
 }
 
-/// All 25 provider IDs known to `vaelget-ospm` (all backed by upstream `vendor/rs-ospm` crates).
+/// All 26 provider IDs known to `vaelget-ospm` (25 backed by upstream `vendor/rs-ospm` crates plus `vget`).
 pub const ALL_PROVIDERS: &[&str] = &[
     "apt",
     "pacman",
@@ -116,6 +116,7 @@ pub const ALL_PROVIDERS: &[&str] = &[
     "mix",
     "cabal",
     "luarocks",
+    "vget",
 ];
 
 /// Normalizes provider aliases (`choco` -> `chocolatey`, `freebsd-ports` -> `ports`,
@@ -135,6 +136,7 @@ pub fn normalize_provider_name(provider: &str) -> &str {
         "elixir" | "mix-escript" => "mix",
         "haskell" => "cabal",
         "lua" => "luarocks",
+        "vpkg" => "vget",
         other => other,
     }
 }
@@ -147,7 +149,7 @@ pub fn provider_supported_scopes(provider: &str) -> &'static [InstallScope] {
         "scoop" => &[User],
         "winget" | "flatpak" | "brew" => &[User, Global],
         "cargo" | "go" | "dotnet" | "pnpm" | "uv" | "gem" | "rv" | "mint" | "composer"
-        | "jbang" | "mix" | "cabal" | "luarocks" => &[Project, User, Global],
+        | "jbang" | "mix" | "cabal" | "luarocks" | "vget" => &[Project, User, Global],
         _ => &[],
     }
 }
@@ -194,6 +196,7 @@ pub fn list_providers(host: TargetOs, probe: &dyn ExecutableProbe) -> Vec<Provid
                 "mix" => ("mix", "rs-ospm"),
                 "cabal" => ("cabal", "rs-ospm"),
                 "luarocks" => ("luarocks", "rs-ospm"),
+                "vget" => ("vget", "vaelget"),
                 _ => (id, "rs-ospm"),
             };
             ProviderInfo {
@@ -233,7 +236,8 @@ pub fn provider_applies(provider: &str, host: TargetOs) -> bool {
                     | "jbang"
                     | "mix"
                     | "cabal"
-                    | "luarocks",
+                    | "luarocks"
+                    | "vget",
                 _,
             )
     )
@@ -927,6 +931,88 @@ pub fn plan_invocation_with_ctx(
             "luarocks does not support update/refresh",
         )),
 
+        ("vget", ProviderOp::Install) => {
+            let pkg = require_vget_target(target)?;
+            let mut args = Vec::new();
+            if let Some(sc) = ctx.scope {
+                args.push("--scope".to_owned());
+                args.push(sc.as_str().to_owned());
+            }
+            let spec = match &ctx.exact_version {
+                Some(v) => format!("{pkg}@{v}"),
+                None => pkg,
+            };
+            args.push("install".to_owned());
+            args.push(spec);
+            Ok(Invocation {
+                program: "vget".to_owned(),
+                args,
+            })
+        }
+        ("vget", ProviderOp::Remove) => {
+            let pkg = require_vget_target(target)?;
+            let mut args = Vec::new();
+            if let Some(sc) = ctx.scope {
+                args.push("--scope".to_owned());
+                args.push(sc.as_str().to_owned());
+            }
+            args.push("uninstall".to_owned());
+            args.push(pkg);
+            Ok(Invocation {
+                program: "vget".to_owned(),
+                args,
+            })
+        }
+        ("vget", ProviderOp::Update) => {
+            let mut args = Vec::new();
+            if let Some(sc) = ctx.scope {
+                args.push("--scope".to_owned());
+                args.push(sc.as_str().to_owned());
+            }
+            args.push("upgrade".to_owned());
+            match target {
+                Some(t) => args.push(require_vget_target(Some(t))?),
+                None => args.push("--all".to_owned()),
+            }
+            Ok(Invocation {
+                program: "vget".to_owned(),
+                args,
+            })
+        }
+        ("vget", ProviderOp::List) => {
+            let mut args = Vec::new();
+            if let Some(sc) = ctx.scope {
+                args.push("--scope".to_owned());
+                args.push(sc.as_str().to_owned());
+            }
+            args.push("list".to_owned());
+            Ok(Invocation {
+                program: "vget".to_owned(),
+                args,
+            })
+        }
+        ("vget", ProviderOp::Search) => {
+            let mut args = Vec::new();
+            if let Some(sc) = ctx.scope {
+                args.push("--scope".to_owned());
+                args.push(sc.as_str().to_owned());
+            }
+            args.push("sources".to_owned());
+            args.push("search".to_owned());
+            if let Some(query) = target {
+                validate_safe_query(query, false)
+                    .map_err(|_| CoreError::InvalidIdentity("invalid search query"))?;
+                args.push(query.to_owned());
+            }
+            Ok(Invocation {
+                program: "vget".to_owned(),
+                args,
+            })
+        }
+        ("vget", ProviderOp::Refresh) => Err(CoreError::Unsupported(
+            "vget refreshes sources automatically on demand",
+        )),
+
         _ => Err(CoreError::provider_failure(
             "UNKNOWN_PROVIDER",
             format!("unknown provider: {provider}"),
@@ -990,7 +1076,7 @@ pub fn execute_operation_with_ctx(
             let out = runner.capture(&invocation).map_err(|e| {
                 CoreError::provider_failure_with_source("PROVIDER_EXEC", e.message.clone(), e)
             })?;
-            if out.code != 0 {
+            if !matches!(out.code, 0 | 3010) {
                 return Err(CoreError::provider_failure(
                     "PROVIDER_EXIT",
                     format!("{provider} exited with {}: {}", out.code, out.stderr),
@@ -1215,6 +1301,20 @@ fn require_port_origin(target: Option<&str>) -> Outcome<PortOrigin> {
     PortOrigin::new(raw).map_err(|_| {
         CoreError::InvalidIdentity("invalid FreeBSD port origin (expected `<category>/<port>`)")
     })
+}
+
+fn require_vget_target(target: Option<&str>) -> Outcome<String> {
+    let raw = target.ok_or_else(|| {
+        CoreError::provider_failure("MISSING_TARGET", "operation requires a package target")
+    })?;
+    if raw.trim().is_empty()
+        || raw.len() > 512
+        || raw.starts_with('-')
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(CoreError::InvalidIdentity("invalid vget package target"));
+    }
+    Ok(raw.to_owned())
 }
 
 fn require_composer_pkg(target: Option<&str>) -> Outcome<composer_cli::ComposerPackage> {

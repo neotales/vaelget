@@ -67,6 +67,15 @@ Each `[[targets]]` entry selects exactly one of:
 - `url = "https://..."` plus mandatory `sha256 = "..."`
 - `[targets.ospm]` (`provider`, `package`, optional `version`)
 
+When both a non-OSPM (`package`/`url`) target and an `ospm` target exist for the same OS/arch, resolution defaults to **`NativeFirst`**: prefer the non-OSPM target, and fall back to `ospm` only when no non-OSPM target matches. Override per invocation with `vget install --provider <value>` / `vget plan --provider <value>` / `vget sources resolve --provider <value>` or `VAELGET_PROVIDER`:
+
+- `auto` / `default` (default) — `NativeFirst`
+- `vpkg` / `native` — `NativeOnly` (reject OSPM-only platforms)
+- `ospm` — `OspmFirst`
+- any OSPM provider name or alias (for example `winget`, `brew`, `apt`, `choco`, `freebsd-ports`) — require that provider's `ospm` target; ties list the tied providers and ask for `--provider <name>` or `VAELGET_PROVIDER`.
+
+`vget` installs a selected `ospm` target by delegating to `vpm` (`--scope`, `install|upgrade|uninstall`, `<provider>:<package>[@version]`). Delegation fails closed under `--root` (it would modify the host OS), refuses cross-OS targets unless `--dry-run`, requires `--yes` or `--interactive` approval outside dry-run, and fails with `vpm not found on PATH` when `vpm` is unavailable (`VAELGET_VPM_BIN` overrides discovery, then sibling `vpm`, then `PATH`). `vpm` can likewise manage `vget`/`vpkg` packages through the `vget` provider (aliases `vpkg:`); every delegation hop appends to `VAELGET_DELEGATION_CHAIN`, failing closed on loops or nesting depth above 4.
+
 ### 3. `kind = "external"` (upstream software manifests)
 
 Downloads existing upstream software (`raw`, `tar`, `tar.gz`, `tar.zst`, `tar.xz`, `zip`) over HTTPS, or `file://` when `--allow-file-urls` is set. It verifies **mandatory `sha256`** (and optional `blake3`) **before** extraction, enforces archive safety limits and `[network].allowed_external_hosts`, and executes `[install]` actions.

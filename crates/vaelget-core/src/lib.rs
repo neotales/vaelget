@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod checksum;
+pub mod delegation;
 pub mod env;
 pub mod journal;
 pub mod path_safety;
@@ -20,6 +21,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 pub use checksum::{Checksum, Sha256Hasher, blake3_hex, sha256_hex};
+pub use delegation::{DELEGATION_CHAIN_ENV, MAX_DELEGATION_DEPTH, next_delegation_chain};
 pub use env::{EnvPathRoot, EnvVarOp, is_safe_env_root, validate_env_root_var_name};
 pub use journal::{
     InstallBundleCommit, InstallJournal, InstalledArtifact, InstalledDependency, InstalledPackage,

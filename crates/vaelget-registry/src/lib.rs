@@ -34,8 +34,8 @@ use vaelget_core::{
     validate_relative_path, verify_feed_signatures,
 };
 use vaelget_manifest::{
-    DemandRisk, DependencySpec, ExternalSource, ManifestFormat, OspmTarget, PackageKind,
-    VaelManifest,
+    DemandRisk, DependencySpec, ExternalSource, ManifestFormat, MetaTargetPreference, OspmTarget,
+    PackageKind, VaelManifest,
 };
 use vaelget_vpkg::inspect;
 
@@ -239,6 +239,7 @@ struct SolverState {
 struct GraphSolver<'a> {
     client: &'a RegistryClient,
     target: &'a TargetTriple,
+    preference: &'a MetaTargetPreference,
     installed: &'a BTreeMap<PackageId, String>,
     index_cache: BTreeMap<PackageId, Option<PackageIndex>>,
     root: Option<PackageId>,
@@ -360,10 +361,11 @@ impl GraphSolver<'_> {
                     item.id
                 )));
             }
-            let artifact = match self.client.resolve(
+            let artifact = match self.client.resolve_with_preference(
                 &item.id,
                 Some(&format!("={}", selected.version)),
                 self.target,
+                self.preference,
             ) {
                 Ok(artifact) => artifact,
                 Err(error) => {
@@ -2819,6 +2821,8 @@ enum RegistrySource {
 
 impl RegistryClient {
     /// Resolves a registry package and its transitive dependencies.
+    ///
+    /// Uses [`MetaTargetPreference::NativeFirst`] for metapackage target selection.
     pub fn resolve_dependency_graph(
         &self,
         root_id: &PackageId,
@@ -2826,17 +2830,59 @@ impl RegistryClient {
         target: &TargetTriple,
         installed: &BTreeMap<PackageId, String>,
     ) -> Outcome<DependencyResolution> {
-        self.solve_graph(Some((root_id, version_req)), None, target, installed)
+        self.resolve_dependency_graph_with_preference(
+            root_id,
+            version_req,
+            target,
+            installed,
+            &MetaTargetPreference::NativeFirst,
+        )
+    }
+
+    /// Resolves a registry package and its transitive dependencies using `preference`.
+    pub fn resolve_dependency_graph_with_preference(
+        &self,
+        root_id: &PackageId,
+        version_req: Option<&str>,
+        target: &TargetTriple,
+        installed: &BTreeMap<PackageId, String>,
+        preference: &MetaTargetPreference,
+    ) -> Outcome<DependencyResolution> {
+        self.solve_graph(
+            Some((root_id, version_req)),
+            None,
+            target,
+            installed,
+            preference,
+        )
     }
 
     /// Resolves the dependencies of a local manifest, excluding the local root.
+    ///
+    /// Uses [`MetaTargetPreference::NativeFirst`] for metapackage target selection.
     pub fn resolve_manifest_dependencies(
         &self,
         root_manifest: &VaelManifest,
         target: &TargetTriple,
         installed: &BTreeMap<PackageId, String>,
     ) -> Outcome<DependencyResolution> {
-        self.solve_graph(None, Some(root_manifest), target, installed)
+        self.resolve_manifest_dependencies_with_preference(
+            root_manifest,
+            target,
+            installed,
+            &MetaTargetPreference::NativeFirst,
+        )
+    }
+
+    /// Resolves the dependencies of a local manifest using `preference`.
+    pub fn resolve_manifest_dependencies_with_preference(
+        &self,
+        root_manifest: &VaelManifest,
+        target: &TargetTriple,
+        installed: &BTreeMap<PackageId, String>,
+        preference: &MetaTargetPreference,
+    ) -> Outcome<DependencyResolution> {
+        self.solve_graph(None, Some(root_manifest), target, installed, preference)
     }
 
     fn solve_graph(
@@ -2845,6 +2891,7 @@ impl RegistryClient {
         local: Option<&VaelManifest>,
         target: &TargetTriple,
         installed: &BTreeMap<PackageId, String>,
+        preference: &MetaTargetPreference,
     ) -> Outcome<DependencyResolution> {
         let mut state = SolverState::default();
         let root_version_unspecified = matches!(root, Some((_, None)));
@@ -2873,6 +2920,7 @@ impl RegistryClient {
         let mut solver = GraphSolver {
             client: self,
             target,
+            preference,
             installed,
             index_cache: BTreeMap::new(),
             root: root.map(|(id, _)| id.clone()),
@@ -3640,14 +3688,29 @@ impl RegistryClient {
 
     /// Resolves `id` (optionally constrained by `version_req`) for `target`,
     /// recursively following `meta` packages with cycle protection.
+    ///
+    /// Uses [`MetaTargetPreference::NativeFirst`] for metapackage target selection.
     pub fn resolve(
         &self,
         id: &PackageId,
         version_req: Option<&str>,
         target: &TargetTriple,
     ) -> Outcome<ResolvedArtifact> {
+        self.resolve_with_preference(id, version_req, target, &MetaTargetPreference::NativeFirst)
+    }
+
+    /// Resolves `id` (optionally constrained by `version_req`) for `target`,
+    /// recursively following `meta` packages with `preference` target selection
+    /// and cycle protection.
+    pub fn resolve_with_preference(
+        &self,
+        id: &PackageId,
+        version_req: Option<&str>,
+        target: &TargetTriple,
+        preference: &MetaTargetPreference,
+    ) -> Outcome<ResolvedArtifact> {
         let mut visited = BTreeSet::new();
-        self.resolve_inner(id, version_req, target, &mut visited, 0)
+        self.resolve_inner(id, version_req, target, &mut visited, 0, preference)
     }
 
     fn catalog_entry_latest_optional(&self, id: &PackageId) -> Outcome<Option<String>> {
@@ -3692,6 +3755,7 @@ impl RegistryClient {
         target: &TargetTriple,
         visited: &mut BTreeSet<String>,
         depth: usize,
+        preference: &MetaTargetPreference,
     ) -> Outcome<ResolvedArtifact> {
         if depth >= MAX_META_DEPTH {
             return Err(CoreError::Registry(
@@ -3810,7 +3874,8 @@ impl RegistryClient {
                 })
             }
             PackageKind::Meta => {
-                let meta_target = manifest.resolve_meta_target(target)?;
+                let meta_target =
+                    manifest.resolve_meta_target_with_preference(target, preference)?;
                 if let Some(ref child_id) = meta_target.package {
                     self.resolve_inner(
                         child_id,
@@ -3818,6 +3883,7 @@ impl RegistryClient {
                         target,
                         visited,
                         depth + 1,
+                        preference,
                     )
                 } else if let Some(ref url) = meta_target.url {
                     let sha256 = meta_target.sha256.clone().ok_or_else(|| {

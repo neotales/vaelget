@@ -234,8 +234,12 @@ fn system_runner_handles_large_output_without_pipe_deadlock() {
 fn lists_providers_with_applicability_and_availability() {
     let probe = FakeProbe(&["apt-get", "cargo", "flatpak", "uv"]);
     let providers = list_providers(TargetOs::Linux, &probe);
-    assert_eq!(providers.len(), 25);
-    assert!(providers.iter().all(|p| p.origin == "rs-ospm"));
+    assert_eq!(providers.len(), 26);
+    assert!(
+        providers
+            .iter()
+            .all(|p| p.origin == if p.id == "vget" { "vaelget" } else { "rs-ospm" })
+    );
     let uv = providers.iter().find(|p| p.id == "uv").unwrap();
     assert!(uv.applies_to_host);
     assert!(uv.available);
@@ -504,4 +508,98 @@ fn adapters_forward_action_and_query_flags() {
         calls[1].args,
         vec!["list", "--installed", "--showduplicates", "--", "ripgrep"]
     );
+}
+
+#[test]
+fn vget_provider_normalizes_validates_scopes_and_plans_argv() {
+    use vaelget_ospm::{
+        ALL_PROVIDERS, normalize_provider_name, plan_invocation, plan_invocation_with_ctx,
+        provider_applies, provider_supported_scopes,
+    };
+
+    assert_eq!(ALL_PROVIDERS.len(), 26);
+    assert!(ALL_PROVIDERS.contains(&"vget"));
+    assert_eq!(normalize_provider_name("vpkg"), "vget");
+    for scope in [
+        InstallScope::Project,
+        InstallScope::User,
+        InstallScope::Global,
+    ] {
+        assert!(provider_supported_scopes("vget").contains(&scope));
+        assert!(validate_provider_scope("vget", scope).is_ok());
+        assert!(validate_provider_scope("vpkg", scope).is_ok());
+    }
+    for os in [
+        TargetOs::Linux,
+        TargetOs::Macos,
+        TargetOs::Windows,
+        TargetOs::Any,
+    ] {
+        assert!(provider_applies("vget", os));
+        assert!(provider_applies("vpkg", os));
+    }
+
+    let install = plan_invocation_with_ctx(
+        "vpkg",
+        ProviderOp::Install,
+        Some("acme/tool"),
+        &ProviderContext {
+            scope: Some(InstallScope::User),
+            exact_version: Some("1.2.3".to_owned()),
+        },
+    )
+    .unwrap();
+    assert_eq!(install.program, "vget");
+    assert_eq!(
+        install.args,
+        vec!["--scope", "user", "install", "acme/tool@1.2.3"]
+    );
+
+    let remove = plan_invocation_with_ctx(
+        "vget",
+        ProviderOp::Remove,
+        Some("acme/tool"),
+        &ProviderContext {
+            scope: Some(InstallScope::Global),
+            exact_version: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        remove.args,
+        vec!["--scope", "global", "uninstall", "acme/tool"]
+    );
+
+    let update = plan_invocation_with_ctx(
+        "vget",
+        ProviderOp::Update,
+        Some("acme/tool"),
+        &ProviderContext::default(),
+    )
+    .unwrap();
+    assert_eq!(update.args, vec!["upgrade", "acme/tool"]);
+
+    let update_all = plan_invocation_with_ctx(
+        "vget",
+        ProviderOp::Update,
+        None,
+        &ProviderContext::default(),
+    )
+    .unwrap();
+    assert_eq!(update_all.args, vec!["upgrade", "--all"]);
+
+    let list = plan_invocation("vget", ProviderOp::List, None).unwrap();
+    assert_eq!(list.args, vec!["list"]);
+
+    let search = plan_invocation("vget", ProviderOp::Search, Some("ripgrep")).unwrap();
+    assert_eq!(search.args, vec!["sources", "search", "ripgrep"]);
+    let search_all = plan_invocation("vget", ProviderOp::Search, None).unwrap();
+    assert_eq!(search_all.args, vec!["sources", "search"]);
+
+    assert!(matches!(
+        plan_invocation("vget", ProviderOp::Refresh, None),
+        Err(vaelget_core::CoreError::Unsupported(_))
+    ));
+    assert!(plan_invocation("vget", ProviderOp::Install, Some("")).is_err());
+    assert!(plan_invocation("vget", ProviderOp::Install, Some("--evil")).is_err());
 }

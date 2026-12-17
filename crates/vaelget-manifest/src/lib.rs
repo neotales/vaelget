@@ -30,6 +30,7 @@ pub use machine::{
     SCOPES_GLOBAL_ONLY, SCOPES_PROJECT_USER_GLOBAL, SCOPES_USER_GLOBAL, SCOPES_USER_ONLY,
     ospm_provider_scopes,
 };
+pub use resolve::{MetaTargetPreference, parse_provider_preference};
 pub use schema::{
     ArchiveFormat, BinEntry, BinSpec, CompletionSpec, ConfigFileSpec, DependencySpec,
     DesktopEntrySpec, DirCopySpec, DirSpec, EnvVarSpec, ExternalSource, ExtractArchiveSpec,

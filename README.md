@@ -71,6 +71,8 @@ vget --root /tmp/sandbox install /tmp/hello.vpkg
 
 `vget --root` confines package changes to the selected sandbox. It does not install host OSPM packages or allow privileged script modules. Without `--source`, commands use configured sources in `config.toml` or the built-in official source; disable the built-in default with `--no-default-source` or `VAELGET_DISABLE_DEFAULT_FEED=1` (`--registry`, `--no-default-feed`, and `--feed-pubkey` remain aliases).
 
+Metapackages with both native (`package`/`url`) and `ospm` targets resolve **native first** by default; override with `--provider` on `vget install`/`plan`/`sources resolve` or `VAELGET_PROVIDER` (`auto`, `vpkg`/`native`, `ospm`, or a provider such as `winget`, `brew`, `apt`). Installing an `ospm` target delegates to `vpm` and fails closed under `--root`, reports `vpm not found on PATH` when `vpm` is missing, and requires `--yes` or `--interactive` approval. `vpm` can also delegate `vget`/`vpkg` packages to `vget` (`vpm install vget:<pkg>`); both directions propagate `VAELGET_DELEGATION_CHAIN` and fail closed on loops or nesting depth above 4.
+
 Manage installed packages and update pins:
 
 ```sh

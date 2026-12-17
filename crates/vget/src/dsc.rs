@@ -26,15 +26,16 @@ use vaelget_manifest::{
     ManifestFormat, VaelManifest, diff_demands,
 };
 use vaelget_ospm::{ProcessRunner, ProviderContext, ProviderOp, SystemRunner};
-use vaelget_registry::RegistryClient;
+use vaelget_registry::{RegistryClient, ResolvedArtifact};
 use vaelget_script::{ScriptOptions, eval_machine_section_file, is_config_script_path};
 use vaelget_state::{DscRunRecord, DscStepRecord, StateStore};
 
 use crate::{
     Cli, Commands, active_config, approve_demand_changes, check_upgrade_dependents,
-    evaluate_and_confirm_demands, install_dependencies, installed_manifest, open_command_store,
-    open_resolved_feed, prepare_input, prepare_registry_artifact, resolve_active_feed,
-    resolve_state_db_path, staging_dir, uninstall_options,
+    delegate_to_vpm, effective_meta_preference, evaluate_and_confirm_demands, install_dependencies,
+    installed_manifest, open_command_store, open_resolved_feed, plan_vpm_delegation, prepare_input,
+    prepare_registry_artifact, resolve_active_feed, resolve_state_db_path, staging_dir,
+    uninstall_options,
 };
 
 /// Display a saved convergence run without creating a state database.
@@ -455,6 +456,7 @@ impl CliDscExecutor<'_> {
             .target_version
             .as_deref()
             .ok_or_else(|| CoreError::Installer(format!("no planned version for {id}")))?;
+        let meta_pref = effective_meta_preference(None)?;
         let verify = self.verify_sig || !self.pub_keys.is_empty() || cfg.trust.require_signatures;
         let mut installed = installed_versions(store, scope)?;
         let already_installed = if spec.side_by_side {
@@ -482,6 +484,7 @@ impl CliDscExecutor<'_> {
                 verify,
                 &self.pub_keys,
                 &self.cli.source_pubkeys,
+                &meta_pref,
             )?;
             let manifest = input.manifest()?;
             check_identity(&manifest, id, version)?;
@@ -490,15 +493,30 @@ impl CliDscExecutor<'_> {
         } else {
             let feed = self.registry_feed(registry, cfg)?;
             let client = open_resolved_feed(&feed, &self.cli.source_pubkeys, cfg)?;
-            let graph = client.resolve_dependency_graph(
+            let graph = client.resolve_dependency_graph_with_preference(
                 id,
                 Some(&format!("={version}")),
                 self.target,
                 &installed,
+                &meta_pref,
             )?;
             for node in graph.install_order {
                 if node.already_installed_version.is_some() {
                     continue;
+                }
+                if let ResolvedArtifact::Ospm { ospm, .. } = &node.artifact {
+                    if !node.is_root {
+                        return Err(CoreError::Registry(format!(
+                            "dependency {} resolves to OS package manager {}:{}; OSPM delegation is only supported for root metapackages",
+                            node.id, ospm.provider, ospm.package
+                        )));
+                    }
+                    return self.execute_ospm_with(
+                        step,
+                        ospm.provider.as_str(),
+                        &ospm.package,
+                        ospm.version.as_deref(),
+                    );
                 }
                 let staging =
                     staging_dir(scope, project, self.cli.root.as_deref(), self.target.os)?;
@@ -680,6 +698,16 @@ impl CliDscExecutor<'_> {
         provider: &str,
         package: &str,
     ) -> Outcome<DscStepResult> {
+        self.execute_ospm_with(step, provider, package, step.target_version.as_deref())
+    }
+
+    fn execute_ospm_with(
+        &self,
+        step: &DscPlannedStep,
+        provider: &str,
+        package: &str,
+        exact_version: Option<&str>,
+    ) -> Outcome<DscStepResult> {
         if self.cli.root.is_some() {
             return Err(CoreError::Installer(format!(
                 "cannot execute OS package manager {provider} with --root: it would modify the host OS"
@@ -698,20 +726,11 @@ impl CliDscExecutor<'_> {
             DscStepAction::Remove => ProviderOp::Remove,
             _ => return Ok(DscStepResult::default()),
         };
-        let invocation = vaelget_ospm::plan_invocation_with_ctx(
-            provider,
-            op,
-            Some(package),
-            &ProviderContext {
-                scope: Some(step.scope),
-                exact_version: step.target_version.clone(),
-            },
-        )?;
         if !self.cli.yes
             && !confirm(
                 self.cli.json,
                 &format!(
-                    "Allow {provider} to {op:?} {package:?} in {} scope?",
+                    "Allow {provider} to {op:?} {package} in {} scope?",
                     step.scope
                 ),
             )?
@@ -720,17 +739,25 @@ impl CliDscExecutor<'_> {
                 "OS package manager {provider} requires explicit approval; pass --yes or confirm interactively"
             )));
         }
-        let output = SystemRunner::default()
-            .capture(&invocation)
-            .map_err(|err| CoreError::Installer(format!("{provider}: {err}")))?;
-        if !matches!(output.code, 0 | 3010) {
+        let plan = plan_vpm_delegation(
+            &step.id,
+            provider,
+            package,
+            exact_version,
+            op,
+            step.scope,
+            false,
+            true,
+        )?;
+        let result = delegate_to_vpm(plan)?;
+        if !matches!(result.code, 0 | 3010) {
             return Err(CoreError::Installer(format!(
-                "{provider} exited with status {}: {}",
-                output.code,
-                output.stderr.trim()
+                "vpm delegation exited with status {}: {}",
+                result.code,
+                crate::sanitize_multiline_terminal_text(result.stderr.trim())
             )));
         }
-        let reboot_required = output.code == 3010;
+        let reboot_required = result.code == 3010;
         Ok(DscStepResult {
             detail: Some(format!("{provider}: {op:?} {package}")),
             reboot_required,
@@ -965,6 +992,7 @@ impl DscStepExecutor for CliDscExecutor<'_> {
         let satisfied = current_version.as_ref().is_some_and(matches);
         let desired = if let Some(path) = path {
             // A local input can be inspected without staging or downloading anything.
+            let meta_pref = effective_meta_preference(None)?;
             let input = prepare_input(
                 &self.profile_dir.join(path).to_string_lossy(),
                 target,
@@ -975,6 +1003,7 @@ impl DscStepExecutor for CliDscExecutor<'_> {
                 false,
                 &[],
                 &self.cli.source_pubkeys,
+                &meta_pref,
             )?;
             let manifest = input.manifest()?;
             let version = &manifest.package.version;
@@ -1023,11 +1052,13 @@ impl DscStepExecutor for CliDscExecutor<'_> {
                 if spec.side_by_side {
                     installed.remove(id);
                 }
-                let graph = client.resolve_dependency_graph(
+                let meta_pref = effective_meta_preference(None)?;
+                let graph = client.resolve_dependency_graph_with_preference(
                     id,
                     spec.version.as_deref(),
                     target,
                     &installed,
+                    &meta_pref,
                 )?;
                 Some(
                     graph

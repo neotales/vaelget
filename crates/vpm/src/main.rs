@@ -5,13 +5,14 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::sync::Arc;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use vaelget_config::{Format, parse_bundle, parse_neoenv_tools};
 use vaelget_core::{
-    CoreError, InstallScope, Outcome, PackageIdentity, PackageTarget, ProviderId, TargetOs,
+    CoreError, DELEGATION_CHAIN_ENV, InstallScope, Outcome, PackageIdentity, PackageTarget,
+    ProviderId, TargetOs, next_delegation_chain,
 };
 use vaelget_ospm::{
     PathExecutableProbe, ProviderContext, ProviderOp, SystemRunner, execute_operation_with_ctx,
@@ -26,7 +27,7 @@ use vaelget_state::{Source, StateStore};
     about = "Universal OS package manager CLI (rs-ospm + Neoget foundations)"
 )]
 struct Cli {
-    /// Select a provider driver (`apt`, `pacman`, `dnf`, `yum`, `aur`, `flatpak`, `winget`, `chocolatey`, `scoop`, `brew`, `macports`, `ports`, `cargo`, `go`, `dotnet`, `pnpm`, `uv`, `gem`, `rv`, `mint`, `composer`, `jbang`, `mix`, `cabal`, `luarocks`), never a directory.
+    /// Select a provider driver (`apt`, `pacman`, `dnf`, `yum`, `aur`, `flatpak`, `winget`, `chocolatey`, `scoop`, `brew`, `macports`, `ports`, `cargo`, `go`, `dotnet`, `pnpm`, `uv`, `gem`, `rv`, `mint`, `composer`, `jbang`, `mix`, `cabal`, `luarocks`, `vget`), never a directory.
     #[arg(short = 'D', long = "driver", global = true)]
     driver: Option<String>,
 
@@ -49,6 +50,10 @@ struct Cli {
     /// Emit machine-readable JSON output.
     #[arg(long, global = true)]
     json: bool,
+
+    /// Accept approvals without prompting (forwarded to `vget` when delegating).
+    #[arg(short = 'y', long, global = true)]
+    yes: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -487,17 +492,50 @@ fn run(cli: Cli) -> Outcome<()> {
                     scope,
                     exact_version: intent.exact_version().map(str::to_owned),
                 };
+                let driver = normalize_provider_name(intent.provider().as_str());
                 let inv = plan_invocation_with_ctx(
-                    intent.provider().as_str(),
+                    driver,
                     ProviderOp::Install,
                     Some(intent.name()),
                     &ctx,
                 )?;
+                if driver == "vget" {
+                    let (forwarded, next_chain) = prepare_vget_delegation(
+                        ProviderOp::Install,
+                        Some(intent.name()),
+                        &inv.args,
+                        cli.root.as_deref(),
+                        cli.yes,
+                        cli.json,
+                    )?;
+                    if cli.dry_run {
+                        println!("[dry-run] vget {}", forwarded.join(" "));
+                    } else {
+                        let vget_bin = resolve_vget_executable()?;
+                        let output = Command::new(&vget_bin)
+                            .args(&forwarded)
+                            .env(DELEGATION_CHAIN_ENV, &next_chain)
+                            .output()
+                            .map_err(map_vget_spawn_error)?;
+                        if !output.status.success() {
+                            return Err(CoreError::provider_failure(
+                                "PROVIDER_EXIT",
+                                format!(
+                                    "vget exited with status {}: {}",
+                                    output.status.code().unwrap_or(1),
+                                    String::from_utf8_lossy(&output.stderr).trim()
+                                ),
+                            ));
+                        }
+                        print!("{}", String::from_utf8_lossy(&output.stdout));
+                    }
+                    continue;
+                }
                 if cli.dry_run {
                     println!("[dry-run] {} {}", inv.program, inv.args.join(" "));
                 } else {
                     let out = execute_operation_with_ctx(
-                        intent.provider().as_str(),
+                        driver,
                         ProviderOp::Install,
                         Some(intent.name()),
                         &ctx,
@@ -525,6 +563,8 @@ fn run(cli: Cli) -> Outcome<()> {
             scope,
             cli.dry_run,
             cli.json,
+            cli.root.as_deref(),
+            cli.yes,
             runner,
         ),
         Commands::Install { target } => run_provider_target(
@@ -534,6 +574,8 @@ fn run(cli: Cli) -> Outcome<()> {
             scope,
             cli.dry_run,
             cli.json,
+            cli.root.as_deref(),
+            cli.yes,
             runner,
         ),
         Commands::Uninstall { target } => run_provider_target(
@@ -543,6 +585,8 @@ fn run(cli: Cli) -> Outcome<()> {
             scope,
             cli.dry_run,
             cli.json,
+            cli.root.as_deref(),
+            cli.yes,
             runner,
         ),
         Commands::Upgrade { target } => run_provider_target(
@@ -552,6 +596,8 @@ fn run(cli: Cli) -> Outcome<()> {
             scope,
             cli.dry_run,
             cli.json,
+            cli.root.as_deref(),
+            cli.yes,
             runner,
         ),
         Commands::List { query } => run_provider_target(
@@ -561,6 +607,8 @@ fn run(cli: Cli) -> Outcome<()> {
             scope,
             cli.dry_run,
             cli.json,
+            cli.root.as_deref(),
+            cli.yes,
             runner,
         ),
         Commands::Refresh => run_provider_target(
@@ -570,6 +618,8 @@ fn run(cli: Cli) -> Outcome<()> {
             scope,
             cli.dry_run,
             cli.json,
+            cli.root.as_deref(),
+            cli.yes,
             runner,
         ),
         Commands::Completion { shell } => {
@@ -579,6 +629,7 @@ fn run(cli: Cli) -> Outcome<()> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_provider_target(
     cli_driver: Option<&str>,
     raw_target: Option<&str>,
@@ -586,6 +637,8 @@ fn run_provider_target(
     scope: Option<InstallScope>,
     dry_run: bool,
     json: bool,
+    root: Option<&Path>,
+    yes: bool,
     runner: Arc<SystemRunner>,
 ) -> Outcome<()> {
     let (driver, pkg_name, exact_ver) = match raw_target {
@@ -611,6 +664,67 @@ fn run_provider_target(
         exact_version: exact_ver,
     };
     let inv = plan_invocation_with_ctx(&driver, op, pkg_name.as_deref(), &ctx)?;
+    if driver == "vget" {
+        let (forwarded, next_chain) =
+            prepare_vget_delegation(op, pkg_name.as_deref(), &inv.args, root, yes, json)?;
+        if dry_run {
+            let planned = vaelget_ospm::Invocation {
+                program: "vget".to_owned(),
+                args: forwarded,
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&planned)
+                        .map_err(|e| CoreError::provider_failure("JSON", e.to_string()))?
+                );
+            } else {
+                println!("[dry-run] {} {}", planned.program, planned.args.join(" "));
+            }
+            return Ok(());
+        }
+        let vget_bin = resolve_vget_executable()?;
+        if json {
+            let output = Command::new(&vget_bin)
+                .args(&forwarded)
+                .env(DELEGATION_CHAIN_ENV, &next_chain)
+                .output()
+                .map_err(map_vget_spawn_error)?;
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            if !output.status.success() {
+                return Err(CoreError::provider_failure(
+                    "PROVIDER_EXIT",
+                    format!(
+                        "vget exited with status {}: {}",
+                        output.status.code().unwrap_or(1),
+                        stderr.trim()
+                    ),
+                ));
+            }
+            println!(
+                "{}",
+                serde_json::json!({
+                    "provider": driver,
+                    "code": output.status.code().unwrap_or(0),
+                    "stdout": String::from_utf8_lossy(&output.stdout),
+                    "stderr": stderr,
+                })
+            );
+        } else {
+            let status = Command::new(&vget_bin)
+                .args(&forwarded)
+                .env(DELEGATION_CHAIN_ENV, &next_chain)
+                .status()
+                .map_err(map_vget_spawn_error)?;
+            if !status.success() {
+                return Err(CoreError::provider_failure(
+                    "PROVIDER_EXIT",
+                    format!("vget exited with status {}", status.code().unwrap_or(1)),
+                ));
+            }
+        }
+        return Ok(());
+    }
     if dry_run {
         if json {
             println!(
@@ -699,6 +813,106 @@ fn resolve_db_path(explicit_root: Option<&Path>) -> Outcome<PathBuf> {
             )
         })?;
     Ok(data_dir.join("vaelget").join("vpm-state.sqlite"))
+}
+
+fn op_name(op: ProviderOp) -> &'static str {
+    match op {
+        ProviderOp::Install => "install",
+        ProviderOp::Remove => "remove",
+        ProviderOp::Update => "update",
+        ProviderOp::List => "list",
+        ProviderOp::Search => "search",
+        ProviderOp::Refresh => "refresh",
+    }
+}
+
+fn prepare_vget_delegation(
+    op: ProviderOp,
+    pkg_name: Option<&str>,
+    inv_args: &[String],
+    root: Option<&Path>,
+    yes: bool,
+    json: bool,
+) -> Outcome<(Vec<String>, String)> {
+    let hop = format!("vpm:vget:{}:{}", op_name(op), pkg_name.unwrap_or("*"));
+    let next_chain =
+        next_delegation_chain(std::env::var(DELEGATION_CHAIN_ENV).ok().as_deref(), &hop)?;
+    let mut args = Vec::new();
+    if let Some(root) = root {
+        args.push("--root".to_owned());
+        args.push(root.to_string_lossy().into_owned());
+    }
+    if yes {
+        args.push("-y".to_owned());
+    }
+    if json {
+        args.push("--json".to_owned());
+    }
+    args.extend(inv_args.iter().cloned());
+    Ok((args, next_chain))
+}
+
+fn missing_vget_error() -> CoreError {
+    CoreError::provider_failure(
+        "VGET_NOT_FOUND",
+        "vget not found on PATH: `vget` is required to manage vget/vpkg packages (install vget alongside vpm or ensure vget is on PATH)",
+    )
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .map(|meta| meta.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn resolve_vget_executable() -> Outcome<PathBuf> {
+    if let Some(raw) = std::env::var_os("VAELGET_VGET_BIN") {
+        let Some(raw) = raw.to_str() else {
+            return Err(CoreError::InvalidIdentity("invalid VAELGET_VGET_BIN"));
+        };
+        if raw.trim().is_empty() || raw.chars().any(char::is_control) {
+            return Err(CoreError::InvalidIdentity("invalid VAELGET_VGET_BIN"));
+        }
+        let path = PathBuf::from(raw);
+        if !is_executable_file(&path) {
+            return Err(missing_vget_error());
+        }
+        return Ok(path);
+    }
+    if let Ok(current) = std::env::current_exe()
+        && let Some(parent) = current.parent()
+    {
+        for name in ["vget", "vget.exe"] {
+            let candidate = parent.join(name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Ok(PathBuf::from("vget"))
+}
+
+fn map_vget_spawn_error(error: std::io::Error) -> CoreError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        missing_vget_error()
+    } else {
+        CoreError::provider_failure_with_source(
+            "VGET_EXEC",
+            format!("failed to execute vget: {}", error.kind()),
+            error,
+        )
+    }
 }
 
 fn completion_text(shell: ShellArg) -> &'static str {

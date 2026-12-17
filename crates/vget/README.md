@@ -27,6 +27,8 @@ vget pack ./hello --output /tmp/hello.vpkg
 vget --root /tmp/sandbox install /tmp/hello.vpkg
 ```
 
+Metapackage OSPM targets (`kind = "meta"` with `[targets.ospm]`) delegate to `vpm` (`--scope`, `install|upgrade|uninstall`, `<provider>:<package>[@version]`). Resolution defaults to `NativeFirst` (prefer `package`/`url`, fall back to `ospm`); override with `--provider` on `install`/`plan`/`sources resolve` or `VAELGET_PROVIDER` (`auto`, `vpkg`/`native`, `ospm`, or a provider such as `winget`, `brew`, `apt`). Delegation refuses `--root`, refuses cross-OS targets without `--dry-run`, requires `--yes`/`--interactive` approval, and reports `vpm not found on PATH` when `vpm` is missing (`VAELGET_VPM_BIN`, sibling `vpm`, then `PATH`). Delegation hops propagate through `VAELGET_DELEGATION_CHAIN` and fail closed on cycles or nesting depth above 4.
+
 The crate is a binary package, not a library API. It enables `vaelget-registry`'s `network` feature for HTTPS registry access.
 
 ## Workspace
