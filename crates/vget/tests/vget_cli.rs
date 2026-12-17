@@ -7350,6 +7350,264 @@ fn pack_payload_package(dir: &std::path::Path, id: &str, version: &str) -> PathB
     package
 }
 
+fn apply_nushell_activation_diff(
+    env: &mut std::collections::BTreeMap<String, String>,
+    payload: &str,
+) {
+    let delta: serde_json::Value =
+        serde_json::from_str(payload).expect("nushell delta must be valid JSON");
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    if let Some(set) = delta["set"].as_object() {
+        for (key, value) in set {
+            if key.eq_ignore_ascii_case("PATH") {
+                let joined = value
+                    .as_array()
+                    .expect("PATH must be a JSON array")
+                    .iter()
+                    .map(|part| part.as_str().expect("PATH entries must be strings"))
+                    .collect::<Vec<_>>()
+                    .join(&sep.to_string());
+                env.insert("PATH".to_owned(), joined);
+            } else {
+                env.insert(
+                    key.clone(),
+                    value
+                        .as_str()
+                        .expect("set values must be strings")
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    for key in delta["unset"].as_array().expect("unset must be an array") {
+        env.remove(key.as_str().expect("unset entries must be strings"));
+    }
+}
+
+#[test]
+fn shell_activate_nushell_json_emits_structured_enter_switch_leave_deltas() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let project_a = tmp.path().join("project-a");
+    let project_b = tmp.path().join("project-b");
+    let outside = tmp.path().join("outside");
+    let home = tmp.path().join("home");
+    for dir in [&project_a, &project_b, &outside, &home] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::create_dir_all(project_a.join(".vael")).unwrap();
+    fs::create_dir_all(project_b.join(".vael")).unwrap();
+
+    let install = |version: &str| {
+        format!(
+            "[[install.env]]\nkey = \"PROJECT_MARKER\"\nvalue = \"{version}\"\n[[install.env]]\nkey = \"OVERRIDE_TEST\"\nvalue = \"pkg-{version}\"\n"
+        )
+    };
+    let pkg_a = scope_fixture(
+        &tmp.path().join("pkg-a"),
+        "1.0.0",
+        &install("1.0.0"),
+        "env = true",
+    );
+    let pkg_b = scope_fixture(
+        &tmp.path().join("pkg-b"),
+        "2.0.0",
+        &install("2.0.0"),
+        "env = true",
+    );
+    scope_run(&project_a, &root, &["install", pkg_a.to_str().unwrap()]);
+    scope_run(&project_b, &root, &["install", pkg_b.to_str().unwrap()]);
+
+    let path_sep = if cfg!(windows) { ';' } else { ':' };
+    let host_path = format!("/usr/local/bin{path_sep}/usr/bin");
+    let mut host_env = std::collections::BTreeMap::new();
+    host_env.insert("PATH".to_owned(), host_path.clone());
+    host_env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+    host_env.insert("OVERRIDE_TEST".to_owned(), "host".to_owned());
+    let mut env = host_env.clone();
+
+    let delta_json = |cwd: &std::path::Path,
+                      env: &std::collections::BTreeMap<String, String>|
+     -> serde_json::Value {
+        let out = run_vget_shell(
+            &root,
+            cwd,
+            env,
+            &["--json", "shell", "activate", "nushell", "--hook"],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let enter = delta_json(&project_a, &env);
+    let path_a = root
+        .join("vael/installs/vpkg/acme/scope-fixture/1.0.0/bin")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(enter["set"]["PATH"][0], path_a.as_str());
+    assert_eq!(enter["set"]["PROJECT_MARKER"], "1.0.0");
+    assert_eq!(enter["set"]["OVERRIDE_TEST"], "pkg-1.0.0");
+    assert!(enter["unset"].as_array().unwrap().is_empty());
+    apply_nushell_activation_diff(&mut env, &enter.to_string());
+    assert!(env["PATH"].starts_with(&format!("{path_a}{path_sep}")));
+    assert_eq!(env.get("PROJECT_MARKER").map(String::as_str), Some("1.0.0"));
+
+    let again = delta_json(&project_a, &env);
+    assert!(again["set"].as_object().unwrap().is_empty(), "{again}");
+    assert!(again["unset"].as_array().unwrap().is_empty(), "{again}");
+
+    let switch = delta_json(&project_b, &env);
+    let path_b = root
+        .join("vael/installs/vpkg/acme/scope-fixture/2.0.0/bin")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(switch["set"]["PATH"][0], path_b.as_str());
+    apply_nushell_activation_diff(&mut env, &switch.to_string());
+    assert!(env["PATH"].starts_with(&format!("{path_b}{path_sep}")));
+    assert_eq!(env.get("PROJECT_MARKER").map(String::as_str), Some("2.0.0"));
+
+    let leave = delta_json(&outside, &env);
+    let unset: Vec<&str> = leave["unset"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    assert!(unset.contains(&"PROJECT_MARKER"), "{leave}");
+    assert!(unset.contains(&"__VGET_PREV_TOOL_PATHS"), "{leave}");
+    assert_eq!(
+        leave["set"]["PATH"],
+        serde_json::json!(["/usr/local/bin", "/usr/bin"])
+    );
+    apply_nushell_activation_diff(&mut env, &leave.to_string());
+    assert_eq!(env, host_env);
+}
+
+#[test]
+fn shell_hook_nushell_and_powershell_idempotence_guards() {
+    let nu = Command::new(vget_bin())
+        .args(["shell", "hook", "nushell"])
+        .output()
+        .unwrap();
+    assert!(
+        nu.status.success(),
+        "{}",
+        String::from_utf8_lossy(&nu.stderr)
+    );
+    let nu = String::from_utf8_lossy(&nu.stdout);
+    for needle in [
+        "def --env _vget_hook []",
+        "load-env $delta.set",
+        "hide-env -i $k",
+        "__VGET_HOOK_REGISTERED",
+        "vget shell activate nushell --hook --json",
+    ] {
+        assert!(nu.contains(needle), "missing {needle:?}: {nu}");
+    }
+    assert!(nu.ends_with("_vget_hook\n"), "{nu}");
+
+    let ps = Command::new(vget_bin())
+        .args(["shell", "hook", "powershell"])
+        .output()
+        .unwrap();
+    assert!(
+        ps.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ps.stderr)
+    );
+    let ps = String::from_utf8_lossy(&ps.stdout);
+    assert!(
+        ps.contains(
+            "if (-not (Get-Variable -Scope Global -Name _vget_original_prompt -ErrorAction SilentlyContinue))"
+        ),
+        "{ps}"
+    );
+    assert!(
+        ps.contains("$global:_vget_original_prompt = $function:prompt"),
+        "{ps}"
+    );
+}
+
+#[test]
+fn vaelenv_apply_without_scope_resumes_from_project_store() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let project = tmp.path().join("project");
+    fs::create_dir_all(project.join("files")).unwrap();
+    fs::write(project.join("files/payload"), "reboot-payload").unwrap();
+    fs::write(
+        project.join("vpkg.toml"),
+        "schema_version = 1\n[package]\nid = \"acme/reboot-vaelenv\"\nname = \"Reboot vaelenv\"\nversion = \"1.0.0\"\nkind = \"package\"\n[install]\nreboot_required = true\nreboot_reason = \"driver update\"\n[[install.files]]\nsrc = \"payload\"\nroot = \"data\"\ndest = \"payload\"\n",
+    )
+    .unwrap();
+    let package = project.join("reboot.vpkg");
+    let packed = Command::new(vget_bin())
+        .args(["pack"])
+        .arg(&project)
+        .arg("-o")
+        .arg(&package)
+        .output()
+        .unwrap();
+    assert!(
+        packed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&packed.stderr)
+    );
+    fs::write(
+        project.join("vaelenv.yaml"),
+        "packages:\n  - id: \"acme/reboot-vaelenv\"\n    path: ./reboot.vpkg\n",
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(vget_bin())
+            .arg("--root")
+            .arg(&root)
+            .env("VAELGET_DISABLE_DEFAULT_FEED", "1")
+            .args(args)
+            .current_dir(&project)
+            .output()
+            .unwrap()
+    };
+
+    let applied = dsc_json(run(&["--json", "-y", "apply"]), 3);
+    assert_eq!(applied["status"], "reboot_required");
+    assert_eq!(applied["remaining_steps"], 0);
+    let id = applied["run_id"].as_str().unwrap();
+    assert!(!root.join("user/state.sqlite").exists());
+    assert!(root.join("vael/projects").is_dir());
+    let resume_command = applied["resume_command"].as_str().unwrap();
+    assert!(
+        resume_command.contains("--scope project"),
+        "{resume_command}"
+    );
+    assert!(resume_command.contains("--project"), "{resume_command}");
+    assert!(
+        resume_command.contains(&project.to_string_lossy().to_string()),
+        "{resume_command}"
+    );
+
+    // Manual resume from the project directory with no --scope and no profile.
+    let resumed = dsc_json(
+        run(&[
+            "--json",
+            "apply",
+            "--resume",
+            id,
+            "--ignore-reboot-barrier",
+            "-y",
+        ]),
+        0,
+    );
+    assert_eq!(resumed["status"], "converged");
+    let installed = root.join("vael/installs/vpkg/acme/reboot-vaelenv/1.0.0/data/payload");
+    assert!(installed.is_file(), "missing {}", installed.display());
+}
+
 #[test]
 fn vaelenv_files_apply_and_validate_packages_only_in_project_scope() {
     let tmp = tempdir().unwrap();

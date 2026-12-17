@@ -1444,6 +1444,33 @@ pub(crate) fn handle_apply(
             );
         }
     }
+    // A resume without a profile path cannot infer project scope from the
+    // profile argument, so discover the nearest vaelenv file and probe its
+    // project store for the checkpoint before locking or loading anything.
+    if resume.is_some() && resolved_path.is_none() && !explicit_scope {
+        let start = match cli.project.as_deref() {
+            Some(path) => std::path::absolute(path)?,
+            None => std::env::current_dir()?,
+        };
+        if let Some(found) = vaelget_config::discover_vaelenv_file(&start) {
+            let candidate_project = found
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+                .to_path_buf();
+            let candidate_store =
+                open_command_store(cli, InstallScope::Project, Some(&candidate_project))?;
+            if load_resume_run(
+                &candidate_store,
+                resume.as_ref().and_then(|id| id.as_deref()),
+            )
+            .is_ok()
+            {
+                effective_scope = InstallScope::Project;
+                effective_project = Some(candidate_project);
+            }
+        }
+    }
     // Hold the lock across planning, package effects, and checkpoint updates so
     // an unattended continuation cannot race a manual resume of the same run.
     let _checkpoint_lock = if *diff || cli.dry_run {
@@ -1501,15 +1528,6 @@ pub(crate) fn handle_apply(
         }
     };
     let is_vaelenv = vaelget_config::is_vaelenv_filename(&path);
-    if is_vaelenv && !explicit_scope {
-        effective_scope = InstallScope::Project;
-        effective_project = Some(
-            path.parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."))
-                .to_path_buf(),
-        );
-    }
     // Recover the checkpointed section on manual resume unless an explicit
     // matching --section override is supplied.
     let mut effective_section: Option<String> = if let Some(run) = &saved {
@@ -1582,7 +1600,9 @@ pub(crate) fn handle_apply(
     let profile_path = path
         .to_str()
         .ok_or_else(|| CoreError::Installer("profile path is not valid UTF-8".into()))?;
-    let resume_project = if plan.steps().iter().any(|step| {
+    let resume_project = if effective_scope == InstallScope::Project {
+        effective_project.clone()
+    } else if plan.steps().iter().any(|step| {
         step.scope == InstallScope::Project && step.action != DscStepAction::SkipOsMismatch
     }) {
         executor.project_for_scope(InstallScope::Project)?
@@ -1681,9 +1701,18 @@ fn resume_command(
         profile_path.to_string_lossy().into_owned(),
         "--resume".into(),
         run_id.into(),
-        "--scope".into(),
-        scope.to_string(),
     ];
+    let project_in_scope = scope == InstallScope::Project && project.is_some();
+    if let (InstallScope::Project, Some(dir)) = (scope, project) {
+        command.extend([
+            "--scope".into(),
+            "project".into(),
+            "--project".into(),
+            std::path::absolute(dir)?.to_string_lossy().into_owned(),
+        ]);
+    } else {
+        command.extend(["--scope".into(), scope.to_string()]);
+    }
     let Commands::Apply {
         vars,
         deny_scripts,
@@ -1717,7 +1746,7 @@ fn resume_command(
     }
     for (flag, path) in [
         ("--root", cli.root.as_deref()),
-        ("--project", project),
+        ("--project", if project_in_scope { None } else { project }),
         ("--config", cli.config.as_deref()),
         ("--pub-key", pub_key.as_deref()),
     ] {

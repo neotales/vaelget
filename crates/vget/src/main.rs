@@ -4223,7 +4223,11 @@ fn handle_shell_activate(
         &vaelget_env::HookStateVars::vget(),
         deactivate,
     )?;
-    print!("{}", diff.render(shell));
+    if shell == vaelget_env::ShellKind::Nushell && cli.json {
+        print!("{}", diff.to_nushell_json(target.os)?);
+    } else {
+        print!("{}", diff.render(shell));
+    }
     Ok(())
 }
 

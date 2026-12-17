@@ -4,7 +4,7 @@
 //! leaving a project, and renders them for Bash, Zsh, Fish, PowerShell, and
 //! Nushell. The module has no archive, network, database, or script-engine
 //! dependencies so both `vget` and embedders such as Vaelhearth can share it.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -191,6 +191,38 @@ impl ShellEnvDiff {
         Ok(())
     }
 
+    /// Renders the diff as a structured JSON delta for Nushell hooks.
+    ///
+    /// The output is always valid JSON of the form
+    /// `{"set": {...}, "unset": [...]}`. `PATH` (matched case-insensitively)
+    /// is encoded as an array of path strings with empty segments preserved so
+    /// Nushell's `load-env` assigns a native list to `$env.PATH`; all other
+    /// set variables are JSON strings, and unset names are JSON strings.
+    pub fn to_nushell_json(&self, target_os: TargetOs) -> Outcome<String> {
+        let sep = target_path_separator(target_os);
+        let mut set = serde_json::Map::new();
+        let mut unset = Vec::new();
+        for op in &self.ops {
+            match op {
+                ShellEnvOp::Set { key, value } => {
+                    if key.eq_ignore_ascii_case("PATH") {
+                        let parts: Vec<serde_json::Value> = value
+                            .split(sep)
+                            .map(|part| serde_json::Value::String(part.to_owned()))
+                            .collect();
+                        set.insert("PATH".to_owned(), serde_json::Value::Array(parts));
+                    } else {
+                        set.insert(key.clone(), serde_json::Value::String(value.clone()));
+                    }
+                }
+                ShellEnvOp::Unset { key } => unset.push(serde_json::Value::String(key.clone())),
+            }
+        }
+        let payload = serde_json::json!({ "set": set, "unset": unset });
+        serde_json::to_string(&payload)
+            .map_err(|err| CoreError::Installer(format!("failed to encode shell delta: {err}")))
+    }
+
     /// Renders the diff as shell statements for `shell`.
     pub fn render(&self, shell: ShellKind) -> String {
         let mut out = String::new();
@@ -313,6 +345,14 @@ fn split_target_paths(raw: &str, target_os: TargetOs) -> impl Iterator<Item = &s
     raw.split(sep)
 }
 
+fn path_entry_matches(entry: &str, previous: &str, target_os: TargetOs) -> bool {
+    if target_os == TargetOs::Windows {
+        entry.eq_ignore_ascii_case(previous)
+    } else {
+        entry == previous
+    }
+}
+
 fn env_value<'a>(
     env: &'a BTreeMap<String, String>,
     key: &str,
@@ -385,6 +425,82 @@ fn parse_prev_managed_env(
 /// environment, and then `resolved` is applied on top unless `deactivate` is
 /// `true` or `resolved` is `None`. Calling this twice in the same directory
 /// yields an empty [`ShellEnvDiff`].
+///
+/// `PATH` restoration is exact: every segment, including empty entries and
+/// pre-existing duplicates, is preserved, and only one occurrence of each
+/// previously inserted tool path is removed.
+///
+/// # Examples
+///
+/// ```
+/// use std::collections::BTreeMap;
+/// use std::path::PathBuf;
+/// use vaelget_core::TargetOs;
+/// use vaelget_env::{
+///     HookStateVars, ResolvedEnv, ShellEnvDiff, ShellEnvOp, ShellKind,
+///     compute_shell_activation_diff,
+/// };
+///
+/// let state = HookStateVars::vget();
+/// let host = BTreeMap::from([("PATH".to_owned(), "/usr/bin".to_owned())]);
+/// let mut shell = host.clone();
+/// let apply = |env: &mut BTreeMap<String, String>, diff: &ShellEnvDiff| {
+///     for op in diff.ops() {
+///         match op {
+///             ShellEnvOp::Set { key, value } => {
+///                 env.insert(key.clone(), value.clone());
+///             }
+///             ShellEnvOp::Unset { key } => {
+///                 env.remove(key);
+///             }
+///         }
+///     }
+/// };
+/// let project = ResolvedEnv {
+///     path_entries: vec![PathBuf::from("/opt/tool/bin")],
+///     ..Default::default()
+/// };
+///
+/// // Enter the project and render the Bash statements.
+/// let enter = compute_shell_activation_diff(
+///     &shell,
+///     Some(&project),
+///     TargetOs::Linux,
+///     &state,
+///     false,
+/// )
+/// .unwrap();
+/// assert!(
+///     enter
+///         .render(ShellKind::Bash)
+///         .contains("export PATH='/opt/tool/bin:/usr/bin'")
+/// );
+/// apply(&mut shell, &enter);
+/// assert_eq!(shell["PATH"], "/opt/tool/bin:/usr/bin");
+///
+/// // Re-entering in the same directory is idempotent.
+/// let again = compute_shell_activation_diff(
+///     &shell,
+///     Some(&project),
+///     TargetOs::Linux,
+///     &state,
+///     false,
+/// )
+/// .unwrap();
+/// assert!(again.is_empty());
+///
+/// // Leaving restores the exact host environment.
+/// let leave = compute_shell_activation_diff(
+///     &shell,
+///     None,
+///     TargetOs::Linux,
+///     &state,
+///     false,
+/// )
+/// .unwrap();
+/// apply(&mut shell, &leave);
+/// assert_eq!(shell, host);
+/// ```
 pub fn compute_shell_activation_diff(
     current_env: &BTreeMap<String, String>,
     resolved: Option<&ResolvedEnv>,
@@ -399,7 +515,7 @@ pub fn compute_shell_activation_diff(
     let prev_paths_raw = env_value(current_env, &state_vars.prev_tool_paths, target_os)
         .cloned()
         .unwrap_or_default();
-    let prev_path_entries: BTreeSet<String> = split_target_paths(&prev_paths_raw, target_os)
+    let prev_path_entries: Vec<String> = split_target_paths(&prev_paths_raw, target_os)
         .filter(|entry| !entry.is_empty())
         .map(str::to_owned)
         .collect();
@@ -409,16 +525,33 @@ pub fn compute_shell_activation_diff(
         state_vars,
     );
 
-    // Reconstruct the host environment: drop previously added tool paths and
-    // restore previously overridden environment variables.
+    // Reconstruct the host environment: remove exactly one occurrence of each
+    // previously added tool path while preserving every other segment
+    // (including empty entries and pre-existing duplicates), then restore
+    // previously overridden environment variables.
     let mut cleaned_env = current_env.clone();
-    let cleaned_path = current_path.as_deref().map(|raw| {
-        split_target_paths(raw, target_os)
-            .filter(|entry| !entry.is_empty() && !prev_path_entries.contains(*entry))
-            .collect::<Vec<_>>()
-            .join(&sep.to_string())
-    });
-    let cleaned_path = cleaned_path.filter(|path| !path.is_empty());
+    let cleaned_path_parts: Vec<String> = match current_path.as_deref() {
+        Some(raw) => {
+            let mut parts: Vec<String> = split_target_paths(raw, target_os)
+                .map(str::to_owned)
+                .collect();
+            for previous in &prev_path_entries {
+                if let Some(index) = parts
+                    .iter()
+                    .position(|part| path_entry_matches(part, previous, target_os))
+                {
+                    parts.remove(index);
+                }
+            }
+            parts
+        }
+        None => Vec::new(),
+    };
+    let cleaned_path = if current_path.is_some() && !cleaned_path_parts.is_empty() {
+        Some(cleaned_path_parts.join(&sep.to_string()))
+    } else {
+        None
+    };
     match &cleaned_path {
         Some(path) => {
             cleaned_env.insert(path_key.clone(), path.clone());
@@ -466,15 +599,6 @@ pub fn compute_shell_activation_diff(
         }
     }
 
-    let cleaned_path_parts: Vec<String> = cleaned_path
-        .as_deref()
-        .map(|raw| {
-            split_target_paths(raw, target_os)
-                .filter(|entry| !entry.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
     let mut next_path_parts: Vec<String> =
         Vec::with_capacity(next_added.len() + cleaned_path_parts.len());
     next_path_parts.extend(next_added.iter().cloned());
@@ -612,23 +736,33 @@ pub fn render_shell_hook(
     if let Some(shims) = shims.as_deref() {
         match shell {
             ShellKind::Bash | ShellKind::Zsh | ShellKind::Sh => {
-                let _ = writeln!(out, "export PATH={}:\"$PATH\"", posix_quote(shims));
-            }
-            ShellKind::Fish => {
-                let _ = writeln!(out, "set -gx PATH {} $PATH", fish_quote(shims));
-            }
-            ShellKind::PowerShell => {
+                let shims_var = format!("_{fn_prefix}_shims");
+                let _ = writeln!(out, "{shims_var}={}", posix_quote(shims));
                 let _ = writeln!(
                     out,
-                    "$env:PATH = {} + [IO.Path]::PathSeparator + $env:PATH",
-                    powershell_quote(shims)
+                    "case \":${{PATH:-}}:\" in *\":${{{shims_var}}}:\"*) ;; *) export PATH=\"${{{shims_var}}}${{PATH:+:$PATH}}\" ;; esac"
+                );
+                let _ = writeln!(out, "unset {shims_var}");
+            }
+            ShellKind::Fish => {
+                let quoted = fish_quote(shims);
+                let _ = writeln!(
+                    out,
+                    "if not contains -- {quoted} $PATH; set -gx PATH {quoted} $PATH; end"
+                );
+            }
+            ShellKind::PowerShell => {
+                let quoted = powershell_quote(shims);
+                let _ = writeln!(
+                    out,
+                    "$__shims = {quoted}; if (-not (($env:PATH -split [IO.Path]::PathSeparator) -contains $__shims)) {{ $env:PATH = if ($env:PATH) {{ $__shims + [IO.Path]::PathSeparator + $env:PATH }} else {{ $__shims }} }}"
                 );
             }
             ShellKind::Nushell => {
+                let quoted = json_nu_string(shims);
                 let _ = writeln!(
                     out,
-                    "$env.PATH = ($env.PATH | prepend {})",
-                    json_nu_string(shims)
+                    "let __shims = {quoted}; if not ($__shims in $env.PATH) {{ $env.PATH = ($env.PATH | prepend $__shims) }}"
                 );
             }
         }
@@ -660,14 +794,23 @@ pub fn render_shell_hook(
         ShellKind::PowerShell => {
             let _ = writeln!(
                 out,
-                "function global:{hook_fn} {{\n    $out = & {bin_name} shell activate powershell --hook 2>$null | Out-String\n    if ($out.Trim()) {{ Invoke-Expression $out }}\n}}\nif (-not $global:{fn_prefix}_last_pwd) {{ $global:{fn_prefix}_last_pwd = $null }}\n$global:{fn_prefix}_original_prompt = $function:prompt\nfunction global:prompt {{\n    if ($global:{fn_prefix}_last_pwd -ne $PWD.Path) {{\n        $global:{fn_prefix}_last_pwd = $PWD.Path\n        {hook_fn}\n    }}\n    if ($global:{fn_prefix}_original_prompt) {{ & $global:{fn_prefix}_original_prompt }} else {{ \"PS $PWD> \" }}\n}}\n{hook_fn}"
+                "function global:{hook_fn} {{\n    $out = & {bin_name} shell activate powershell --hook 2>$null | Out-String\n    if ($out.Trim()) {{ Invoke-Expression $out }}\n}}\nif (-not (Get-Variable -Scope Global -Name {fn_prefix}_original_prompt -ErrorAction SilentlyContinue)) {{\n    $global:{fn_prefix}_original_prompt = $function:prompt\n}}\nif (-not $global:{fn_prefix}_last_pwd) {{ $global:{fn_prefix}_last_pwd = $null }}\nfunction global:prompt {{\n    if ($global:{fn_prefix}_last_pwd -ne $PWD.Path) {{\n        $global:{fn_prefix}_last_pwd = $PWD.Path\n        {hook_fn}\n    }}\n    if ($global:{fn_prefix}_original_prompt) {{ & $global:{fn_prefix}_original_prompt }} else {{ \"PS $PWD> \" }}\n}}\n{hook_fn}"
             );
         }
         ShellKind::Nushell => {
+            let sentinel = format!(
+                "__{}_HOOK_REGISTERED",
+                fn_prefix.trim_start_matches('_').to_ascii_uppercase()
+            );
             let _ = writeln!(
                 out,
-                "$env.config = ($env.config | upsert hooks.env_change.PWD ($env.config.hooks.env_change.PWD? | default [] | append {{|before, after|\n    let out = ({bin_name} shell activate nushell --hook | complete)\n    if $out.exit_code == 0 and ($out.stdout | str trim | is-not-empty) {{ $out.stdout }}\n}}))"
+                "def --env {hook_fn} [] {{\n    let out = (^{bin_name} shell activate nushell --hook --json | complete)\n    if $out.exit_code == 0 {{\n        let delta = ($out.stdout | from json)\n        if ($delta.set | is-not-empty) {{ load-env $delta.set }}\n        for k in $delta.unset {{ hide-env -i $k }}\n    }}\n}}"
             );
+            let _ = writeln!(
+                out,
+                "if not (\"{sentinel}\" in $env) {{\n    $env.config = ($env.config | upsert hooks.env_change.PWD ($env.config.hooks.env_change.PWD? | default [] | append {{|before, after|\n        {hook_fn}\n    }}))\n    $env.{sentinel} = true\n}}"
+            );
+            let _ = writeln!(out, "{hook_fn}");
         }
         ShellKind::Sh => unreachable!("sh rejected above"),
     }
@@ -999,6 +1142,219 @@ mod tests {
         assert!(
             rendered.contains("$env:Path = 'C:\\tools\\bin;C:\\Windows'"),
             "{rendered}"
+        );
+    }
+
+    #[test]
+    fn path_restoration_preserves_empty_and_duplicate_segments() {
+        let state = HookStateVars::vget();
+        let resolved = resolved_project(&["/x"], &[]);
+
+        // Empty segments are preserved through enter and leave.
+        let host = BTreeMap::from([("PATH".to_owned(), "/usr/bin::/bin:".to_owned())]);
+        let mut shell = host.clone();
+        let enter =
+            compute_shell_activation_diff(&shell, Some(&resolved), TargetOs::Linux, &state, false)
+                .unwrap();
+        apply_diff(&mut shell, &enter);
+        assert_eq!(
+            shell.get("PATH").map(String::as_str),
+            Some("/x:/usr/bin::/bin:")
+        );
+        let leave =
+            compute_shell_activation_diff(&shell, None, TargetOs::Linux, &state, false).unwrap();
+        apply_diff(&mut shell, &leave);
+        assert_eq!(shell, host);
+
+        // Pre-existing duplicate occurrences of the inserted path are preserved.
+        let host_dup = BTreeMap::from([("PATH".to_owned(), "/x:/usr/bin:/x".to_owned())]);
+        let mut shell_dup = host_dup.clone();
+        let enter = compute_shell_activation_diff(
+            &shell_dup,
+            Some(&resolved),
+            TargetOs::Linux,
+            &state,
+            false,
+        )
+        .unwrap();
+        apply_diff(&mut shell_dup, &enter);
+        assert_eq!(
+            shell_dup.get("PATH").map(String::as_str),
+            Some("/x:/x:/usr/bin:/x")
+        );
+        let leave = compute_shell_activation_diff(&shell_dup, None, TargetOs::Linux, &state, false)
+            .unwrap();
+        apply_diff(&mut shell_dup, &leave);
+        assert_eq!(shell_dup, host_dup);
+
+        // Removing a tracked path that is not present leaves PATH untouched.
+        let mut absent = BTreeMap::from([
+            ("PATH".to_owned(), "/usr/bin::/bin:".to_owned()),
+            (state.prev_tool_paths.clone(), "/x".to_owned()),
+        ]);
+        let diff =
+            compute_shell_activation_diff(&absent, None, TargetOs::Linux, &state, true).unwrap();
+        assert!(diff.ops().iter().all(|op| match op {
+            ShellEnvOp::Set { key, .. } | ShellEnvOp::Unset { key } => {
+                !key.eq_ignore_ascii_case("PATH")
+            }
+        }));
+        apply_diff(&mut absent, &diff);
+        assert_eq!(
+            absent.get("PATH").map(String::as_str),
+            Some("/usr/bin::/bin:")
+        );
+        assert!(!absent.contains_key(&state.prev_tool_paths));
+
+        // An unset host PATH is restored by unsetting PATH on leave.
+        let mut unset_host = BTreeMap::new();
+        let enter = compute_shell_activation_diff(
+            &unset_host,
+            Some(&resolved),
+            TargetOs::Linux,
+            &state,
+            false,
+        )
+        .unwrap();
+        apply_diff(&mut unset_host, &enter);
+        assert_eq!(unset_host.get("PATH").map(String::as_str), Some("/x"));
+        let leave =
+            compute_shell_activation_diff(&unset_host, None, TargetOs::Linux, &state, false)
+                .unwrap();
+        apply_diff(&mut unset_host, &leave);
+        assert!(!unset_host.contains_key("PATH"));
+    }
+
+    #[test]
+    fn renders_nushell_structured_json_delta() {
+        let mut diff = ShellEnvDiff::new();
+        diff.set("PATH", "/x:/usr/bin::/bin").unwrap();
+        diff.set("MARKER", "value").unwrap();
+        diff.unset("OLD_VAR").unwrap();
+        let rendered = diff.to_nushell_json(TargetOs::Linux).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(
+            parsed["set"]["PATH"],
+            serde_json::json!(["/x", "/usr/bin", "", "/bin"])
+        );
+        assert_eq!(parsed["set"]["MARKER"], "value");
+        assert_eq!(parsed["unset"], serde_json::json!(["OLD_VAR"]));
+
+        let empty: serde_json::Value = serde_json::from_str(
+            &ShellEnvDiff::new()
+                .to_nushell_json(TargetOs::Linux)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(empty["set"], serde_json::json!({}));
+        assert_eq!(empty["unset"], serde_json::json!([]));
+
+        let mut windows = ShellEnvDiff::new();
+        windows.set("Path", "C:\\A;;C:\\B").unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&windows.to_nushell_json(TargetOs::Windows).unwrap()).unwrap();
+        assert_eq!(
+            parsed["set"]["PATH"],
+            serde_json::json!(["C:\\A", "", "C:\\B"])
+        );
+    }
+
+    #[test]
+    fn hooks_are_idempotent_and_deduplicate_shims() {
+        let shims = Path::new("/opt/vael/shims");
+        for shell in [ShellKind::Bash, ShellKind::Zsh] {
+            let hook = render_shell_hook("vget", "_vget", shell, Some(shims)).unwrap();
+            assert!(
+                hook.contains("__vget_shims='/opt/vael/shims'"),
+                "{shell:?}: {hook}"
+            );
+            assert!(
+                hook.contains(
+                    "case \":${PATH:-}:\" in *\":${__vget_shims}:\"*) ;; *) export PATH=\"${__vget_shims}${PATH:+:$PATH}\" ;; esac"
+                ),
+                "{shell:?}: {hook}"
+            );
+            assert!(hook.contains("unset __vget_shims"), "{shell:?}: {hook}");
+        }
+
+        let fish = render_shell_hook("vget", "_vget", ShellKind::Fish, Some(shims)).unwrap();
+        assert!(
+            fish.contains(
+                "if not contains -- '/opt/vael/shims' $PATH; set -gx PATH '/opt/vael/shims' $PATH; end"
+            ),
+            "{fish}"
+        );
+
+        let powershell =
+            render_shell_hook("vget", "_vget", ShellKind::PowerShell, Some(shims)).unwrap();
+        assert!(
+            powershell.contains(
+                "if (-not (Get-Variable -Scope Global -Name _vget_original_prompt -ErrorAction SilentlyContinue)) {\n    $global:_vget_original_prompt = $function:prompt\n}"
+            ),
+            "{powershell}"
+        );
+        assert!(
+            powershell.contains(
+                "$__shims = '/opt/vael/shims'; if (-not (($env:PATH -split [IO.Path]::PathSeparator) -contains $__shims))"
+            ),
+            "{powershell}"
+        );
+
+        let nushell = render_shell_hook("vget", "_vget", ShellKind::Nushell, Some(shims)).unwrap();
+        assert!(
+            nushell.contains(
+                "let __shims = \"/opt/vael/shims\"; if not ($__shims in $env.PATH) { $env.PATH = ($env.PATH | prepend $__shims) }"
+            ),
+            "{nushell}"
+        );
+        assert!(nushell.contains("def --env _vget_hook []"), "{nushell}");
+        assert!(nushell.contains("load-env $delta.set"), "{nushell}");
+        assert!(
+            nushell.contains("for k in $delta.unset { hide-env -i $k }"),
+            "{nushell}"
+        );
+        assert!(nushell.contains("__VGET_HOOK_REGISTERED"), "{nushell}");
+        assert!(nushell.ends_with("_vget_hook\n"), "{nushell}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_hook_shims_apply_once_across_repeated_sourcing() {
+        use std::process::Command;
+
+        let Ok(probe) = Command::new("bash").arg("-c").arg("exit 0").output() else {
+            return;
+        };
+        if !probe.status.success() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let shims = dir.path().join("shims dir");
+        std::fs::create_dir_all(&shims).unwrap();
+        let hook = render_shell_hook("true", "_vget", ShellKind::Bash, Some(&shims)).unwrap();
+        let hook_path = dir.path().join("hook.sh");
+        std::fs::write(&hook_path, &hook).unwrap();
+        let script = format!(
+            "export PATH='/usr/bin:/bin'\n. '{hook}'\n. '{hook}'\nprintf '%s\\n' \"$PATH\"\nprintf '%s\\n' \"$PROMPT_COMMAND\"\n",
+            hook = hook_path.display()
+        );
+        let output = Command::new("bash").arg("-c").arg(script).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut lines = stdout.lines();
+        assert_eq!(
+            lines.next().unwrap(),
+            format!("{}:/usr/bin:/bin", shims.display())
+        );
+        let prompt_command = lines.next().unwrap();
+        assert_eq!(
+            prompt_command.matches("_vget_hook").count(),
+            1,
+            "{prompt_command}"
         );
     }
 }
