@@ -46,12 +46,16 @@ vget apply packages.yaml --diff
 vget apply packages.yaml
 ```
 
-To extract the `packages` section from a Vaelhearth environment file, pass `--project` and `--section`:
+`vget apply` and `vget validate` recognize `vaelenv.vts`, `.vaelenv.vts`, `vaelenv.ts`, `.vaelenv.ts`, `vaelenv.toml`, `.vaelenv.toml`, `vaelenv.yaml`, `.vaelenv.yaml`, `vaelenv.yml`, and `.vaelenv.yml`. For those files, `vget` defaults to the `packages` section only and (when `--scope` is omitted) project scope rooted at the profile directory. Omitting the profile auto-discovers the nearest `vaelenv.*` file from `--project` or the current directory:
 
 ```sh
-vget --project . apply vaelenv.yaml --section packages --diff
-vget --project . apply vaelenv.yaml --section packages
+vget apply vaelenv.yaml --diff      # packages section only, project scope
+vget apply --diff                   # auto-discover vaelenv.* in the current tree
+vget validate vaelenv.ts            # validates only the packages section
+vget apply vaelenv.yaml --section packages --project .   # explicit overrides still work
 ```
+
+Vaelhearth-style `vaelenv.ts` files may `import { defineConfig } from "vael:hearth"`; `vget` evaluates a pure pass-through shim and reads only `packages`, ignoring sibling `env`, `tasks`, and `vault` sections. Explicit `--section` and `--scope` flags always override the defaults.
 
 Activate project-scoped tools in the current shell or for one command:
 
@@ -59,6 +63,16 @@ Activate project-scoped tools in the current shell or for one command:
 eval "$(vget --project . env)"
 vget --project . exec ripgrep --version
 ```
+
+For automatic directory switching, install a hook and evaluate the emitted activation diff (it is idempotent and restores the exact host `PATH` and environment when leaving):
+
+```sh
+eval "$(vget shell hook bash)"       # also zsh, fish, powershell, nushell
+vget shell activate bash             # emit enter/switch/leave diff for the current project
+vget shell deactivate bash           # emit restoration diff
+```
+
+`vget shell hook <shell> --shims` also prepends the managed shims directory. The same diff-only engine is reusable from Rust as `vaelget-env::shell` (`compute_shell_activation_diff`, `render_shell_hook`).
 
 Create a package, validate it, pack it, then install it in an isolated root:
 
@@ -73,7 +87,9 @@ vget --root /tmp/sandbox install /tmp/hello.vpkg
 
 Metapackages with both native (`package`/`url`) and `ospm` targets resolve **native first** by default; override with `--provider` on `vget install`/`plan`/`sources resolve` or `VAELGET_PROVIDER` (`auto`, `vpkg`/`native`, `ospm`, or a provider such as `winget`, `brew`, `apt`). Installing an `ospm` target delegates to `vpm` and fails closed under `--root`, reports `vpm not found on PATH` when `vpm` is missing, and requires `--yes` or `--interactive` approval. `vpm` can also delegate `vget`/`vpkg` packages to `vget` (`vpm install vget:<pkg>`); both directions propagate `VAELGET_DELEGATION_CHAIN` and fail closed on loops or nesting depth above 4.
 
-`vpm` picks a per-OS default driver when neither `-D/--driver` nor a `<driver>:` prefix is given: `winget` on Windows, `brew` or `macports` on macOS, and the detected native manager (`apt`, `dnf`, `pacman`, `yum`, `brew`, or `flatpak`) on Linux. Override it with `VPM_DRIVER`, `[vpm].default_driver` in `config.toml`, or the explicit CLI flags (in that precedence order). `winget` installs, upgrades, and searches pass `--source winget` by default rather than `msstore`; set `VPM_WINGET_STORE` or `[vpm].winget_store` in `config.toml` to choose another store, or `*`/`all` to omit the source filter.
+`vpm` picks a per-OS default driver when neither `-D/--driver` nor a `<driver>:` prefix is given: `winget` on Windows, `brew` on macOS, and the detected native manager (`apt`, `dnf`, `pacman`, `yum`, `brew`, or `flatpak`) on Linux. Override it with `VPM_DRIVER`, `[vpm].default_driver` in `config.toml`, or the explicit CLI flags (in that precedence order); macOS users who prefer MacPorts can set `VPM_DRIVER=macports`, `[vpm].default_driver = "macports"`, or `-D macports`. `winget` installs, upgrades, and searches pass `--source winget` by default rather than `msstore`; set `VPM_WINGET_STORE` or `[vpm].winget_store` in `config.toml` to choose another store, or `*`/`all` to omit the source filter.
+
+Run `vpm doctor` (alias `vpm dr`) to diagnose host OS/architecture, `config.toml` and state DB health, the resolved default driver and its provenance (`cli`, `env:VPM_DRIVER`, `config`, `os-default`), executable availability with OS-specific remediation hints, the effective `winget` store, `vget` integration, and available/missing host providers. It never mutates state, supports `--json`, and prints the report even when returning a non-zero exit for critical issues.
 
 Manage installed packages and update pins:
 

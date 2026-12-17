@@ -159,8 +159,47 @@ enum ShellArg {
     Bash,
     Zsh,
     Fish,
+    #[value(alias = "pwsh")]
     Powershell,
     Nushell,
+}
+
+#[derive(Subcommand)]
+enum ShellCmd {
+    /// Emit a shell directory-change hook.
+    Hook {
+        /// Target shell (`bash`, `zsh`, `fish`, `powershell`, `nushell`).
+        shell: String,
+        /// Prepend the managed shims directory to `PATH` in the hook.
+        #[arg(long)]
+        shims: bool,
+    },
+    /// Emit the environment activation diff for a project.
+    Activate {
+        /// Target shell.
+        shell: String,
+        /// Project directory (defaults to `--project`, discovered `vaelenv.*`, or project root).
+        path: Option<PathBuf>,
+        /// Emit deactivation statements instead of activation statements.
+        #[arg(long)]
+        deactivate: bool,
+        /// Optimize output for directory-hook invocation.
+        #[arg(long)]
+        hook: bool,
+    },
+    /// Emit the environment deactivation statements for a project.
+    Deactivate {
+        /// Target shell.
+        shell: String,
+        /// Project directory.
+        path: Option<PathBuf>,
+    },
+    /// Print shell completion script.
+    #[command(hide = true, alias = "completions")]
+    Completion {
+        /// Target shell.
+        shell: ShellArg,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -563,7 +602,13 @@ enum Commands {
         #[command(subcommand)]
         action: SourcesCmd,
     },
+    /// Emit shell environment activation scripts and directory hooks.
+    Shell {
+        #[command(subcommand)]
+        action: ShellCmd,
+    },
     /// Print shell completion script.
+    #[command(hide = true)]
     Completion {
         /// Target shell.
         shell: ShellArg,
@@ -4047,11 +4092,140 @@ fn run_inner(
                 Ok(())
             }
         },
+        Commands::Shell { action } => handle_shell(&cli, &target, action),
         Commands::Completion { shell } => {
             println!("{}", completion_text(*shell));
             Ok(())
         }
     }
+}
+
+fn resolve_shell_project_root(
+    cli_project: Option<&Path>,
+    path: Option<&Path>,
+    cwd: &Path,
+) -> Outcome<PathBuf> {
+    if let Some(explicit) = path.or(cli_project) {
+        let abs = std::path::absolute(explicit)?;
+        if abs.is_file() {
+            return Ok(abs
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+                .to_path_buf());
+        }
+        return Ok(abs);
+    }
+    if let Some(env_file) = vaelget_config::discover_vaelenv_file(cwd)
+        && let Some(parent) = env_file.parent()
+    {
+        return Ok(parent.to_path_buf());
+    }
+    vaelget_config::discover_project_root(cwd, None)
+}
+
+fn handle_shell(cli: &Cli, target: &TargetTriple, action: &ShellCmd) -> Outcome<()> {
+    match action {
+        ShellCmd::Completion { shell } => {
+            println!("{}", completion_text(*shell));
+            Ok(())
+        }
+        ShellCmd::Hook { shell, shims } => {
+            let shell = vaelget_env::ShellKind::parse(shell)?;
+            let shims_dir = if *shims {
+                let bases = PlatformEnvBases::from_env();
+                let scope: InstallScope = cli.scope.map(Into::into).unwrap_or_else(|| {
+                    if cli.project.is_some() {
+                        InstallScope::Project
+                    } else {
+                        InstallScope::User
+                    }
+                });
+                let project = match cli.project.as_deref() {
+                    Some(path) => Some(vaelget_config::discover_project_root(
+                        &std::env::current_dir()?,
+                        Some(path),
+                    )?),
+                    None => None,
+                };
+                Some(PlatformRoots::shims_dir_with_project(
+                    scope,
+                    target.os,
+                    &bases,
+                    cli.root.as_deref(),
+                    project.as_deref(),
+                )?)
+            } else {
+                None
+            };
+            print!(
+                "{}",
+                vaelget_env::render_shell_hook("vget", "_vget", shell, shims_dir.as_deref())?
+            );
+            Ok(())
+        }
+        ShellCmd::Activate {
+            shell,
+            path,
+            deactivate,
+            hook: _,
+        } => handle_shell_activate(cli, target, shell, path.as_deref(), *deactivate),
+        ShellCmd::Deactivate { shell, path } => {
+            handle_shell_activate(cli, target, shell, path.as_deref(), true)
+        }
+    }
+}
+
+fn handle_shell_activate(
+    cli: &Cli,
+    target: &TargetTriple,
+    shell_raw: &str,
+    path: Option<&Path>,
+    deactivate: bool,
+) -> Outcome<()> {
+    let shell = vaelget_env::ShellKind::parse(shell_raw)?;
+    let current_env: BTreeMap<String, String> = std::env::vars().collect();
+    let resolved = if deactivate {
+        None
+    } else {
+        let cwd = std::env::current_dir()?;
+        let project_root = resolve_shell_project_root(cli.project.as_deref(), path, &cwd)?;
+        let bases = PlatformEnvBases::from_env();
+        let db_path = PlatformRoots::vaelget_state_db_path_with_project(
+            InstallScope::Project,
+            target.os,
+            &bases,
+            cli.root.as_deref(),
+            Some(&project_root),
+        )?;
+        let anchor = match cli.root.as_deref() {
+            Some(root) => root.to_path_buf(),
+            None => PlatformRoots::vael_data_home(target.os, &bases, None)?,
+        };
+        vaelget_env::verify_no_symlinks_from_anchor(&anchor, &db_path)?;
+        if db_path.is_file() {
+            let store = StateStore::open_read_only(&db_path)?;
+            Some(vaelget_env::resolve_project_env_with_env(
+                &store,
+                target.os,
+                &bases,
+                cli.root.as_deref(),
+                Some(&project_root),
+                &current_env,
+            )?)
+        } else {
+            None
+        }
+    };
+    let diff = vaelget_env::compute_shell_activation_diff(
+        &current_env,
+        resolved.as_ref(),
+        target.os,
+        &vaelget_env::HookStateVars::vget(),
+        deactivate,
+    )?;
+    print!("{}", diff.render(shell));
+    Ok(())
 }
 
 fn quote_shell(shell: ShellArg, value: &str) -> String {
@@ -6580,6 +6754,10 @@ fn handle_validate(
     scope: InstallScope,
     section: Option<&str>,
 ) -> Outcome<()> {
+    let default_vaelenv_section = (section.is_none()
+        && vaelget_config::is_vaelenv_filename(target_path))
+    .then_some("packages");
+    let section = section.or(default_vaelenv_section);
     if let Some(sec) = section {
         let mut parse_options = MachineParseOptions::default().with_default_scope(scope);
         parse_options = parse_options.with_section(sec.to_owned());
@@ -7743,16 +7921,16 @@ pub(crate) fn uninstall_options(
 fn completion_text(shell: ShellArg) -> &'static str {
     match shell {
         ShellArg::Bash => {
-            "complete -W \"init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install apply use versions uninstall autoremove outdated upgrade update list ls pin unpin verify which exec x env sources source config completion\" vget"
+            "complete -W \"init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install apply use versions uninstall autoremove outdated upgrade update list ls pin unpin verify which exec x env shell sources source config\" vget"
         }
         ShellArg::Zsh => {
-            "#compdef vget\n_arguments '1:command:(init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install apply use versions uninstall autoremove outdated upgrade update list ls pin unpin verify which exec x env sources source config completion)'"
+            "#compdef vget\n_arguments '1:command:(init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install apply use versions uninstall autoremove outdated upgrade update list ls pin unpin verify which exec x env shell sources source config)'"
         }
         ShellArg::Fish => {
-            "complete -c vget -f -a 'init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install apply use versions uninstall autoremove outdated upgrade update list ls pin unpin verify which exec x env sources source config completion'"
+            "complete -c vget -f -a 'init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install apply use versions uninstall autoremove outdated upgrade update list ls pin unpin verify which exec x env shell sources source config'"
         }
         ShellArg::Powershell => {
-            "Register-ArgumentCompleter -Native -CommandName vget -ScriptBlock { param($w) 'init','render','types','keygen','sign','verify-sig','pack','pack-bin','install-bin','demands','inspect','validate','plan','install','apply','use','versions','uninstall','autoremove','outdated','upgrade','update','list','ls','pin','unpin','verify','which','exec','x','env','sources','source','config','completion' }"
+            "Register-ArgumentCompleter -Native -CommandName vget -ScriptBlock { param($w) 'init','render','types','keygen','sign','verify-sig','pack','pack-bin','install-bin','demands','inspect','validate','plan','install','apply','use','versions','uninstall','autoremove','outdated','upgrade','update','list','ls','pin','unpin','verify','which','exec','x','env','shell','sources','source','config' }"
         }
         ShellArg::Nushell => "export extern \"vget\" [ command: string ]",
     }

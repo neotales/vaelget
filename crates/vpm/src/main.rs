@@ -9,18 +9,19 @@ use std::process::{Command, ExitCode};
 use std::sync::Arc;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use serde::Serialize;
 use vaelget_config::{
     Format, PlatformEnvBases, PlatformRoots, VaelgetConfig, load_vaelget_config, parse_bundle,
-    parse_neoenv_tools,
+    parse_neoenv_tools, parse_vaelget_config,
 };
 use vaelget_core::{
     CoreError, DELEGATION_CHAIN_ENV, InstallScope, Outcome, PackageIdentity, PackageTarget,
-    ProviderId, TargetOs, next_delegation_chain,
+    ProviderId, TargetArch, TargetOs, next_delegation_chain,
 };
 use vaelget_ospm::{
-    PathExecutableProbe, ProviderContext, ProviderOp, SystemRunner, default_provider_for_os,
-    execute_operation_with_ctx, list_providers, normalize_provider_name, plan_invocation_with_ctx,
-    validate_winget_store,
+    ExecutableProbe, PathExecutableProbe, ProviderContext, ProviderOp, SystemRunner,
+    default_provider_for_os, execute_operation_with_ctx, list_providers, normalize_provider_name,
+    plan_invocation_with_ctx, validate_winget_store,
 };
 use vaelget_state::{Source, StateStore};
 
@@ -31,7 +32,7 @@ use vaelget_state::{Source, StateStore};
     about = "Universal OS package manager CLI (rs-ospm + Neoget foundations)"
 )]
 struct Cli {
-    /// Select a provider driver (`apt`, `pacman`, `dnf`, `yum`, `aur`, `flatpak`, `winget`, `chocolatey`, `scoop`, `brew`, `macports`, `ports`, `cargo`, `go`, `dotnet`, `pnpm`, `uv`, `gem`, `rv`, `mint`, `composer`, `jbang`, `mix`, `cabal`, `luarocks`, `vget`), never a directory. Optional: falls back to `VPM_DRIVER`, `[vpm].default_driver` in `config.toml`, then the per-OS default (`winget` on Windows, `brew`/`macports` on macOS, detected native manager on Linux).
+    /// Select a provider driver (`apt`, `pacman`, `dnf`, `yum`, `aur`, `flatpak`, `winget`, `chocolatey`, `scoop`, `brew`, `macports`, `ports`, `cargo`, `go`, `dotnet`, `pnpm`, `uv`, `gem`, `rv`, `mint`, `composer`, `jbang`, `mix`, `cabal`, `luarocks`, `vget`), never a directory. Optional: falls back to `VPM_DRIVER`, `[vpm].default_driver` in `config.toml`, then the per-OS default (`winget` on Windows, `brew` on macOS, detected native manager on Linux).
     #[arg(short = 'D', long = "driver", global = true)]
     driver: Option<String>,
 
@@ -86,8 +87,19 @@ enum ShellArg {
     Bash,
     Zsh,
     Fish,
+    #[value(alias = "pwsh")]
     Powershell,
     Nushell,
+}
+
+#[derive(Subcommand)]
+enum ShellCmd {
+    /// Print shell completion script.
+    #[command(hide = true, alias = "completions")]
+    Completion {
+        /// Target shell.
+        shell: ShellArg,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -171,7 +183,17 @@ enum Commands {
         #[command(subcommand)]
         action: ConfigCmd,
     },
+    /// Diagnose OS package-manager setup, default driver, winget store, and vget integration.
+    #[command(visible_alias = "dr")]
+    Doctor,
+    /// Hidden shell completion namespace.
+    #[command(hide = true)]
+    Shell {
+        #[command(subcommand)]
+        action: ShellCmd,
+    },
     /// Print shell completion script.
+    #[command(hide = true)]
     Completion {
         /// Target shell.
         shell: ShellArg,
@@ -309,7 +331,7 @@ fn sanitize_multiline_terminal_text(input: &str) -> String {
 fn main() -> ExitCode {
     let cli = parse_cli();
     match run(cli) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("error: {}", sanitize_terminal_text(&err.to_string()));
             ExitCode::FAILURE
@@ -317,7 +339,15 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Outcome<()> {
+fn run(cli: Cli) -> Outcome<ExitCode> {
+    if matches!(&cli.command, Commands::Doctor) {
+        return run_doctor(&cli);
+    }
+    run_command(cli)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_command(cli: Cli) -> Outcome<()> {
     if let Some(ref drv) = cli.driver {
         // `-D` selects a provider ID and never a filesystem path or flag.
         validate_driver_id(drv)?;
@@ -703,6 +733,13 @@ fn run(cli: Cli) -> Outcome<()> {
             winget_store.as_deref(),
             runner,
         ),
+        Commands::Doctor => unreachable!("doctor is handled in run"),
+        Commands::Shell { action } => match action {
+            ShellCmd::Completion { shell } => {
+                println!("{}", completion_text(*shell));
+                Ok(())
+            }
+        },
         Commands::Completion { shell } => {
             println!("{}", completion_text(*shell));
             Ok(())
@@ -844,6 +881,530 @@ fn run_provider_target(
         }
     }
     Ok(())
+}
+
+#[derive(Serialize)]
+struct DoctorReport {
+    os: String,
+    arch: String,
+    healthy: bool,
+    issues: Vec<String>,
+    config: DoctorConfig,
+    state_db: DoctorStateDb,
+    driver: DoctorDriver,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    winget: Option<DoctorWinget>,
+    vget: DoctorVget,
+    providers: DoctorProviders,
+}
+
+#[derive(Serialize)]
+struct DoctorConfig {
+    path: String,
+    exists: bool,
+    valid: bool,
+    error: Option<String>,
+    default_driver: Option<String>,
+    winget_store: Option<String>,
+}
+
+#[derive(Serialize)]
+struct DoctorStateDb {
+    path: String,
+    exists: bool,
+    readable: bool,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct DoctorDriver {
+    resolved: Option<String>,
+    source: String,
+    executable: Option<String>,
+    available: bool,
+    hint: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct DoctorWinget {
+    store: String,
+    source: String,
+}
+
+#[derive(Serialize)]
+struct DoctorVget {
+    resolved: String,
+    source: String,
+    available: bool,
+}
+
+#[derive(Serialize)]
+struct DoctorProviders {
+    os: DoctorProviderSplit,
+    language_tools: DoctorProviderSplit,
+}
+
+#[derive(Serialize, Default)]
+struct DoctorProviderSplit {
+    available: Vec<DoctorProviderEntry>,
+    missing: Vec<DoctorProviderEntry>,
+}
+
+#[derive(Serialize)]
+struct DoctorProviderEntry {
+    id: String,
+    executable: String,
+}
+
+fn doctor_driver_hint(host: TargetOs, driver: Option<&str>) -> String {
+    match host {
+        TargetOs::Windows => {
+            "install App Installer (winget), or set VPM_DRIVER=scoop or VPM_DRIVER=choco".to_owned()
+        }
+        TargetOs::Macos => {
+            "install Homebrew from https://brew.sh, or set VPM_DRIVER=macports".to_owned()
+        }
+        TargetOs::Linux => match driver {
+            Some(driver) => format!(
+                "install the distribution package manager for '{driver}' or set VPM_DRIVER to an available provider"
+            ),
+            None => "install your distribution package manager or set VPM_DRIVER".to_owned(),
+        },
+        TargetOs::Any => "set VPM_DRIVER to an available provider".to_owned(),
+    }
+}
+
+fn is_os_provider(id: &str) -> bool {
+    matches!(
+        id,
+        "apt"
+            | "pacman"
+            | "dnf"
+            | "yum"
+            | "aur"
+            | "flatpak"
+            | "winget"
+            | "chocolatey"
+            | "scoop"
+            | "brew"
+            | "macports"
+            | "ports"
+    )
+}
+
+fn run_doctor(cli: &Cli) -> Outcome<ExitCode> {
+    let host = TargetOs::current();
+    let arch = TargetArch::current();
+    let bases = PlatformEnvBases::from_env();
+    let probe = PathExecutableProbe;
+    let scope = cli.scope.map(Into::into).unwrap_or(InstallScope::User);
+    let mut issues: Vec<String> = Vec::new();
+
+    let config_path_result =
+        PlatformRoots::vaelget_config_path(scope, host, &bases, cli.root.as_deref());
+    let mut cfg = VaelgetConfig::default();
+    let (config_path, config_exists, config_valid, config_error) = match config_path_result {
+        Ok(path) => {
+            let exists = path.is_file();
+            let mut valid = true;
+            let mut error = None;
+            if exists {
+                match fs::read_to_string(&path)
+                    .map_err(CoreError::from)
+                    .and_then(|raw| parse_vaelget_config(&raw))
+                {
+                    Ok(parsed) => cfg = parsed,
+                    Err(err) => {
+                        valid = false;
+                        let message = sanitize_terminal_text(&err.to_string());
+                        issues.push(format!("invalid config.toml: {message}"));
+                        error = Some(message);
+                    }
+                }
+            }
+            (path.to_string_lossy().into_owned(), exists, valid, error)
+        }
+        Err(err) => {
+            let message = sanitize_terminal_text(&err.to_string());
+            issues.push(format!("cannot resolve config path: {message}"));
+            (String::new(), false, false, Some(message))
+        }
+    };
+
+    let (db_path, db_exists, db_readable, db_error) = match resolve_db_path(cli.root.as_deref()) {
+        Ok(path) => {
+            let exists = path.is_file();
+            let mut readable = false;
+            let mut error = None;
+            if exists {
+                match StateStore::open_read_only(&path) {
+                    Ok(_) => readable = true,
+                    Err(err) => {
+                        let message = sanitize_terminal_text(&err.to_string());
+                        issues.push(format!("state database unreadable: {message}"));
+                        error = Some(message);
+                    }
+                }
+            }
+            (path.to_string_lossy().into_owned(), exists, readable, error)
+        }
+        Err(err) => {
+            let message = sanitize_terminal_text(&err.to_string());
+            issues.push(format!("cannot resolve state database path: {message}"));
+            (String::new(), false, false, Some(message))
+        }
+    };
+
+    let mut driver_resolved: Option<String> = None;
+    let mut driver_source = "none".to_owned();
+    let mut driver_error: Option<String> = None;
+    if let Some(ref raw) = cli.driver {
+        driver_source = "cli".to_owned();
+        match validate_driver_id(raw).and_then(|()| normalize_driver(raw)) {
+            Ok(driver) => driver_resolved = Some(driver),
+            Err(err) => {
+                let message = sanitize_terminal_text(&err.to_string());
+                issues.push(format!("invalid -D/--driver: {message}"));
+                driver_error = Some(message);
+            }
+        }
+    } else {
+        match env_driver() {
+            Ok(Some(driver)) => {
+                driver_source = "env:VPM_DRIVER".to_owned();
+                driver_resolved = Some(driver);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                driver_source = "env:VPM_DRIVER".to_owned();
+                let message = sanitize_terminal_text(&err.to_string());
+                issues.push(format!("invalid VPM_DRIVER: {message}"));
+                driver_error = Some(message);
+            }
+        }
+        if driver_resolved.is_none() && driver_error.is_none() {
+            if let Some(ref configured) = cfg.vpm.default_driver {
+                driver_source = "config".to_owned();
+                match normalize_driver(configured) {
+                    Ok(driver) => driver_resolved = Some(driver),
+                    Err(err) => {
+                        let message = sanitize_terminal_text(&err.to_string());
+                        issues.push(format!("invalid [vpm].default_driver: {message}"));
+                        driver_error = Some(message);
+                    }
+                }
+            } else if let Some(driver) = default_provider_for_os(host, &probe) {
+                driver_source = "os-default".to_owned();
+                driver_resolved = Some(driver.to_owned());
+            } else {
+                issues.push("no default OS package-manager driver resolved".to_owned());
+            }
+        }
+    }
+
+    let provider_list = list_providers(host, &probe);
+    let mut driver_executable: Option<String> = None;
+    let mut driver_available = false;
+    let mut driver_hint: Option<String> = None;
+    if let Some(ref driver) = driver_resolved {
+        let executable = provider_list
+            .iter()
+            .find(|p| p.id == *driver)
+            .map(|p| p.executable.clone())
+            .unwrap_or_else(|| driver.clone());
+        driver_available = probe.available(&executable);
+        if !driver_available {
+            issues.push(format!(
+                "default driver '{driver}' executable '{executable}' is not available on PATH"
+            ));
+            driver_hint = Some(doctor_driver_hint(host, Some(driver)));
+        }
+        driver_executable = Some(executable);
+    } else {
+        driver_hint = Some(doctor_driver_hint(host, None));
+    }
+
+    let winget = if host == TargetOs::Windows || driver_resolved.as_deref() == Some("winget") {
+        let mut store = "winget".to_owned();
+        let mut source = "default".to_owned();
+        match std::env::var("VPM_WINGET_STORE") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                source = "env:VPM_WINGET_STORE".to_owned();
+                match validate_winget_store(&raw) {
+                    Ok(Some(store_name)) => store = store_name,
+                    Ok(None) => store = "*".to_owned(),
+                    Err(err) => {
+                        issues.push(format!(
+                            "invalid VPM_WINGET_STORE: {}",
+                            sanitize_terminal_text(&err.to_string())
+                        ));
+                        store = raw.trim().to_owned();
+                    }
+                }
+            }
+            Ok(_) | Err(std::env::VarError::NotPresent) => {
+                if let Some(ref configured) = cfg.vpm.winget_store {
+                    source = "config".to_owned();
+                    match validate_winget_store(configured) {
+                        Ok(Some(store_name)) => store = store_name,
+                        Ok(None) => store = "*".to_owned(),
+                        Err(err) => {
+                            issues.push(format!(
+                                "invalid [vpm].winget_store: {}",
+                                sanitize_terminal_text(&err.to_string())
+                            ));
+                            store = configured.clone();
+                        }
+                    }
+                }
+            }
+            Err(std::env::VarError::NotUnicode(_)) => {
+                source = "env:VPM_WINGET_STORE".to_owned();
+                issues.push("invalid VPM_WINGET_STORE".to_owned());
+            }
+        }
+        Some(DoctorWinget { store, source })
+    } else {
+        None
+    };
+
+    let vget = if let Some(raw) = std::env::var_os("VAELGET_VGET_BIN") {
+        let raw = raw.to_string_lossy().into_owned();
+        let valid = !raw.trim().is_empty() && !raw.chars().any(char::is_control);
+        let available = valid && is_executable_file(&PathBuf::from(&raw));
+        DoctorVget {
+            resolved: raw,
+            source: "env:VAELGET_VGET_BIN".to_owned(),
+            available,
+        }
+    } else {
+        let sibling = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+            .and_then(|parent| {
+                let candidates: &[&str] = if cfg!(windows) {
+                    &["vget.exe", "vget.cmd", "vget"]
+                } else {
+                    &["vget"]
+                };
+                candidates
+                    .iter()
+                    .map(|name| parent.join(name))
+                    .find(|candidate| is_executable_file(candidate))
+            });
+        if let Some(path) = sibling {
+            DoctorVget {
+                resolved: path.to_string_lossy().into_owned(),
+                source: "sibling".to_owned(),
+                available: true,
+            }
+        } else {
+            DoctorVget {
+                resolved: "vget".to_owned(),
+                source: "path".to_owned(),
+                available: probe.available("vget"),
+            }
+        }
+    };
+
+    let mut providers = DoctorProviders {
+        os: DoctorProviderSplit::default(),
+        language_tools: DoctorProviderSplit::default(),
+    };
+    for provider in provider_list.into_iter().filter(|p| p.applies_to_host) {
+        let entry = DoctorProviderEntry {
+            id: provider.id.clone(),
+            executable: provider.executable.clone(),
+        };
+        if is_os_provider(&provider.id) {
+            if provider.available {
+                providers.os.available.push(entry);
+            } else {
+                providers.os.missing.push(entry);
+            }
+        } else if provider.available {
+            providers.language_tools.available.push(entry);
+        } else {
+            providers.language_tools.missing.push(entry);
+        }
+    }
+
+    let healthy = issues.is_empty();
+    let report = DoctorReport {
+        os: host.as_str().to_owned(),
+        arch: arch.as_str().to_owned(),
+        healthy,
+        issues,
+        config: DoctorConfig {
+            path: config_path,
+            exists: config_exists,
+            valid: config_valid,
+            error: config_error,
+            default_driver: cfg.vpm.default_driver.clone(),
+            winget_store: cfg.vpm.winget_store.clone(),
+        },
+        state_db: DoctorStateDb {
+            path: db_path,
+            exists: db_exists,
+            readable: db_readable,
+            error: db_error,
+        },
+        driver: DoctorDriver {
+            resolved: driver_resolved,
+            source: driver_source,
+            executable: driver_executable,
+            available: driver_available,
+            hint: driver_hint,
+            error: driver_error,
+        },
+        winget,
+        vget,
+        providers,
+    };
+
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report)
+                .map_err(|e| CoreError::provider_failure("JSON", e.to_string()))?
+        );
+    } else {
+        print_doctor_human(&report);
+    }
+    Ok(if report.healthy {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+fn print_doctor_human(report: &DoctorReport) {
+    let safe = sanitize_terminal_text;
+    println!("host: {} {}", safe(&report.os), safe(&report.arch));
+    println!(
+        "config: {} ({}{}){}",
+        safe(&report.config.path),
+        if report.config.exists {
+            "exists"
+        } else {
+            "absent"
+        },
+        if report.config.exists {
+            if report.config.valid {
+                ", valid"
+            } else {
+                ", invalid"
+            }
+        } else {
+            ""
+        },
+        report
+            .config
+            .error
+            .as_deref()
+            .map(|e| format!(": {e}"))
+            .unwrap_or_default()
+    );
+    println!(
+        "state db: {} ({}{}){}",
+        safe(&report.state_db.path),
+        if report.state_db.exists {
+            "exists"
+        } else {
+            "absent"
+        },
+        if report.state_db.exists {
+            if report.state_db.readable {
+                ", readable"
+            } else {
+                ", unreadable"
+            }
+        } else {
+            ""
+        },
+        report
+            .state_db
+            .error
+            .as_deref()
+            .map(|e| format!(": {e}"))
+            .unwrap_or_default()
+    );
+    println!(
+        "driver: {} (source: {}), executable: {}, available: {}{}",
+        report
+            .driver
+            .resolved
+            .as_deref()
+            .map(safe)
+            .unwrap_or_else(|| "none".to_owned()),
+        safe(&report.driver.source),
+        report
+            .driver
+            .executable
+            .as_deref()
+            .map(safe)
+            .unwrap_or_else(|| "none".to_owned()),
+        report.driver.available,
+        report
+            .driver
+            .hint
+            .as_deref()
+            .map(|hint| format!("; hint: {}", safe(hint)))
+            .unwrap_or_default()
+    );
+    if let Some(ref winget) = report.winget {
+        println!(
+            "winget store: {} (source: {})",
+            safe(&winget.store),
+            safe(&winget.source)
+        );
+    }
+    println!(
+        "vget: {} (source: {}), available: {}",
+        safe(&report.vget.resolved),
+        safe(&report.vget.source),
+        report.vget.available
+    );
+    for (label, split) in [
+        ("OS providers", &report.providers.os),
+        ("language-tool providers", &report.providers.language_tools),
+    ] {
+        println!(
+            "{label} available: {}",
+            if split.available.is_empty() {
+                "none".to_owned()
+            } else {
+                split
+                    .available
+                    .iter()
+                    .map(|entry| format!("{}({})", safe(&entry.id), safe(&entry.executable)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        );
+        println!(
+            "{label} missing: {}",
+            if split.missing.is_empty() {
+                "none".to_owned()
+            } else {
+                split
+                    .missing
+                    .iter()
+                    .map(|entry| format!("{}({})", safe(&entry.id), safe(&entry.executable)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        );
+    }
+    if report.healthy {
+        println!("status: healthy");
+    } else {
+        println!("status: unhealthy");
+        for issue in &report.issues {
+            println!("issue: {}", safe(issue));
+        }
+    }
 }
 
 fn load_vpm_config(scope: Option<InstallScope>, root: Option<&Path>) -> Outcome<VaelgetConfig> {
@@ -1087,16 +1648,16 @@ fn map_vget_spawn_error(error: std::io::Error) -> CoreError {
 fn completion_text(shell: ShellArg) -> &'static str {
     match shell {
         ShellArg::Bash => {
-            "complete -W \"providers search show install uninstall upgrade list refresh plan apply sources pins config completion\" vpm"
+            "complete -W \"providers doctor dr search show install uninstall upgrade list refresh plan apply sources pins config completion\" vpm"
         }
         ShellArg::Zsh => {
-            "#compdef vpm\n_arguments '1:command:(providers search show install uninstall upgrade list refresh plan apply sources pins config completion)'"
+            "#compdef vpm\n_arguments '1:command:(providers doctor dr search show install uninstall upgrade list refresh plan apply sources pins config completion)'"
         }
         ShellArg::Fish => {
-            "complete -c vpm -f -a 'providers search show install uninstall upgrade list refresh plan apply sources pins config completion'"
+            "complete -c vpm -f -a 'providers doctor dr search show install uninstall upgrade list refresh plan apply sources pins config completion'"
         }
         ShellArg::Powershell => {
-            "Register-ArgumentCompleter -Native -CommandName vpm -ScriptBlock { param($w) 'providers','search','show','install','uninstall','upgrade','list','refresh','plan','apply','sources','pins','config','completion' }"
+            "Register-ArgumentCompleter -Native -CommandName vpm -ScriptBlock { param($w) 'providers','doctor','dr','search','show','install','uninstall','upgrade','list','refresh','plan','apply','sources','pins','config','completion' }"
         }
         ShellArg::Nushell => "export extern \"vpm\" [ command: string ]",
     }

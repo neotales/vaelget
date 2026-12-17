@@ -27,6 +27,10 @@ vget pack ./hello --output /tmp/hello.vpkg
 vget --root /tmp/sandbox install /tmp/hello.vpkg
 ```
 
+`vget apply` and `vget validate` auto-handle `vaelenv.vts`, `.vaelenv.vts`, `vaelenv.ts`, `.vaelenv.ts`, `vaelenv.toml`, `.vaelenv.toml`, `vaelenv.yaml`, `.vaelenv.yaml`, `vaelenv.yml`, and `.vaelenv.yml`: they default to the `packages` section, `vget apply` defaults to project scope rooted at the profile directory when `--scope` is omitted, and omitting the profile auto-discovers the nearest `vaelenv.*` file. Script profiles may import declarative helpers from `vael:hearth`; they are pure pass-throughs so only `packages` is extracted.
+
+For directory-switching shell integration, `vget shell hook <shell>` prints hooks for bash, zsh, fish, powershell, and nushell (`--shims` prepends the managed shims directory). `vget shell activate <shell>` (with `--hook` for hook invocations), `vget shell deactivate <shell>`, and the legacy `vget env` emit validated activation/restoration scripts. Completions are available via `vget shell completion <shell>` / `vget shell completions <shell>` (hidden from help) and the legacy `vget completion <shell>`.
+
 Metapackage OSPM targets (`kind = "meta"` with `[targets.ospm]`) delegate to `vpm` (`--scope`, `install|upgrade|uninstall`, `<provider>:<package>[@version]`). Resolution defaults to `NativeFirst` (prefer `package`/`url`, fall back to `ospm`); override with `--provider` on `install`/`plan`/`sources resolve` or `VAELGET_PROVIDER` (`auto`, `vpkg`/`native`, `ospm`, or a provider such as `winget`, `brew`, `apt`). Delegation refuses `--root`, refuses cross-OS targets without `--dry-run`, requires `--yes`/`--interactive` approval, and reports `vpm not found on PATH` when `vpm` is missing (`VAELGET_VPM_BIN`, sibling `vpm`, then `PATH`). Delegation hops propagate through `VAELGET_DELEGATION_CHAIN` and fail closed on cycles or nesting depth above 4.
 
 The crate is a binary package, not a library API. It enables `vaelget-registry`'s `network` feature for HTTPS registry access.

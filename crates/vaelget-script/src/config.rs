@@ -22,6 +22,33 @@ use crate::{BoundedWriter, ScriptOptions, read_buffer, rewrite_vael_import_speci
 
 const CONFIG_SDK_JS: &str = include_str!("config_sdk.js");
 
+/// Pure, zero-privilege pass-through shim for Vaelhearth's `"vael:hearth"` module.
+///
+/// Returns each declarative helper's input unchanged so real `vaelenv.ts` files
+/// (`import { defineConfig } from "vael:hearth"`) evaluate inside `vaelget-script`
+/// and host sections such as `env` and `tasks` remain inert.
+const HEARTH_SDK_JS: &str = r#"
+const identity = (value) => value;
+export const defineConfig = identity;
+export const defineProject = identity;
+export const definePackages = identity;
+export const defineTask = identity;
+export const defineJob = identity;
+export const defineContext = identity;
+export const defineEnv = identity;
+export const defineVault = identity;
+export default Object.freeze({
+  defineConfig,
+  defineProject,
+  definePackages,
+  defineTask,
+  defineJob,
+  defineContext,
+  defineEnv,
+  defineVault,
+});
+"#;
+
 /// Ambient TypeScript declarations (`vaelget.d.ts`) for `vpkg.ts`/`vpkg.vts` and `scripts/install.ts`.
 pub const CONFIG_TYPES_DTS: &str = include_str!("vaelget.d.ts");
 
@@ -483,6 +510,7 @@ where
 
     let sdk_config = HostModule::new("vaelget:config").with_esm_wrapper(CONFIG_SDK_JS);
     let sdk_vpkg = HostModule::new("vaelget:vpkg").with_esm_wrapper(CONFIG_SDK_JS);
+    let sdk_hearth = HostModule::new("vael:hearth").with_esm_wrapper(HEARTH_SDK_JS);
 
     let stdout_buf = BoundedWriter::into_arc();
     let stderr_buf = BoundedWriter::into_arc();
@@ -523,6 +551,7 @@ where
         .with_host_module(internal_module)
         .with_host_module(sdk_config)
         .with_host_module(sdk_vpkg)
+        .with_host_module(sdk_hearth)
         .with_virtual_fs(vfs);
 
     let mut runtime = Runtime::with_options(runtime_opts)

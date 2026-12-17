@@ -1199,3 +1199,70 @@ winget_store = "msstore"
         );
     }
 }
+
+#[test]
+fn vaelenv_discovery_and_project_root_precedence() {
+    use vaelget_config::{VAELENV_FILENAMES, discover_vaelenv_file, is_vaelenv_filename};
+
+    assert!(VAELENV_FILENAMES.contains(&"vaelenv.vts"));
+    assert!(VAELENV_FILENAMES.contains(&".vaelenv.vts"));
+    assert!(VAELENV_FILENAMES.contains(&"vaelenv.toml"));
+    assert!(VAELENV_FILENAMES.contains(&".vaelenv.yaml"));
+    assert!(VAELENV_FILENAMES.contains(&"vaelenv.yml"));
+    assert!(is_vaelenv_filename(Path::new("/tmp/project/vaelenv.ts")));
+    assert!(!is_vaelenv_filename(Path::new("/tmp/project/other.yaml")));
+
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("repo");
+    let nested = project.join("a/b/c");
+    std::fs::create_dir_all(&nested).unwrap();
+    assert_eq!(discover_vaelenv_file(&nested), None);
+
+    // Precedence within the same directory: vts before ts before toml before yaml/yml.
+    std::fs::write(project.join("vaelenv.yml"), "").unwrap();
+    assert_eq!(
+        discover_vaelenv_file(&nested),
+        Some(project.join("vaelenv.yml"))
+    );
+    assert_eq!(
+        vaelget_config::discover_project_root(&nested, None).unwrap(),
+        project
+    );
+    std::fs::write(project.join(".vaelenv.vts"), "").unwrap();
+    assert_eq!(
+        discover_vaelenv_file(&nested),
+        Some(project.join(".vaelenv.vts"))
+    );
+    std::fs::write(project.join("vaelenv.vts"), "").unwrap();
+    assert_eq!(
+        discover_vaelenv_file(&nested),
+        Some(project.join("vaelenv.vts"))
+    );
+
+    // Newer dotfile markers are recognized by project discovery.
+    let other = temp.path().join("other");
+    let other_nested = other.join("deep");
+    std::fs::create_dir_all(&other_nested).unwrap();
+    std::fs::write(other.join(".vaelenv.toml"), "").unwrap();
+    assert_eq!(
+        vaelget_config::discover_project_root(&other_nested, None).unwrap(),
+        other
+    );
+
+    #[cfg(unix)]
+    {
+        let link = temp.path().join("symlink-dir");
+        std::os::unix::fs::symlink(&project, &link).unwrap();
+        let linked = link.join("a/b/c");
+        // Symlinked ancestors may resolve through metadata, but a symlinked file is rejected.
+        let symlinked_file = temp.path().join("symlinked-project");
+        std::fs::create_dir_all(&symlinked_file).unwrap();
+        std::os::unix::fs::symlink(
+            project.join("vaelenv.vts"),
+            symlinked_file.join("vaelenv.vts"),
+        )
+        .unwrap();
+        assert_eq!(discover_vaelenv_file(&symlinked_file), None);
+        let _ = linked;
+    }
+}

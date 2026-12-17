@@ -1416,17 +1416,49 @@ pub(crate) fn handle_apply(
     else {
         unreachable!("expected apply command");
     };
+    let explicit_scope = cli.scope.is_some();
+    let mut effective_scope = scope;
+    let mut effective_project: Option<PathBuf> = project.map(Path::to_path_buf);
+    let mut resolved_path: Option<PathBuf> = profile.clone();
+    if resolved_path.is_none() && resume.is_none() {
+        let start = match cli.project.as_deref() {
+            Some(path) => std::path::absolute(path)?,
+            None => std::env::current_dir()?,
+        };
+        let found = vaelget_config::discover_vaelenv_file(&start).ok_or_else(|| {
+            CoreError::Installer(
+                "provide a machine profile path (no vaelenv.vts/.ts/.toml/.yaml/.yml found)".into(),
+            )
+        })?;
+        resolved_path = Some(found);
+    }
+    if let Some(ref candidate) = resolved_path {
+        let abs = std::path::absolute(candidate)?;
+        if vaelget_config::is_vaelenv_filename(&abs) && !explicit_scope {
+            effective_scope = InstallScope::Project;
+            effective_project = Some(
+                abs.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."))
+                    .to_path_buf(),
+            );
+        }
+    }
     // Hold the lock across planning, package effects, and checkpoint updates so
     // an unattended continuation cannot race a manual resume of the same run.
     let _checkpoint_lock = if *diff || cli.dry_run {
         None
     } else {
-        Some(lock_checkpoints(cli, scope, project)?)
+        Some(lock_checkpoints(
+            cli,
+            effective_scope,
+            effective_project.as_deref(),
+        )?)
     };
     let saved = resume
         .as_ref()
         .map(|id| {
-            let store = open_command_store(cli, scope, project)?;
+            let store = open_command_store(cli, effective_scope, effective_project.as_deref())?;
             load_resume_run(&store, id.as_deref())
         })
         .transpose()?;
@@ -1448,7 +1480,7 @@ pub(crate) fn handle_apply(
             sandboxed: cli.root.is_some(),
             sandbox_dir: cli.root.as_ref().map(|root| root.join("dsc-resume")),
         },
-        checkpoint_scope: scope,
+        checkpoint_scope: effective_scope,
         json: cli.json,
     };
     if !(*diff || cli.dry_run)
@@ -1457,9 +1489,30 @@ pub(crate) fn handle_apply(
     {
         verify_dsc_reboot_barrier(run.boot_id.as_deref(), *ignore_reboot_barrier, &driver)?;
     }
+    let path = match resolved_path {
+        Some(path) => std::path::absolute(path)?,
+        None => {
+            let saved_path = saved
+                .as_ref()
+                .and_then(|run| run.profile_path.as_deref())
+                .map(PathBuf::from)
+                .ok_or_else(|| CoreError::Installer("provide a machine profile path".into()))?;
+            std::path::absolute(saved_path)?
+        }
+    };
+    let is_vaelenv = vaelget_config::is_vaelenv_filename(&path);
+    if is_vaelenv && !explicit_scope {
+        effective_scope = InstallScope::Project;
+        effective_project = Some(
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+                .to_path_buf(),
+        );
+    }
     // Recover the checkpointed section on manual resume unless an explicit
     // matching --section override is supplied.
-    let effective_section: Option<String> = if let Some(run) = &saved {
+    let mut effective_section: Option<String> = if let Some(run) = &saved {
         match section.as_deref() {
             Some(explicit) => {
                 if run.profile_section.as_deref() != Some(explicit) {
@@ -1474,12 +1527,10 @@ pub(crate) fn handle_apply(
     } else {
         section.clone()
     };
-    let path = profile
-        .clone()
-        .or_else(|| saved.as_ref()?.profile_path.as_deref().map(PathBuf::from))
-        .ok_or_else(|| CoreError::Installer("provide a machine profile path".into()))?;
-    let path = std::path::absolute(path)?;
-    let profile = load_profile(&path, vars, scope, effective_section.as_deref())?;
+    if effective_section.is_none() && is_vaelenv {
+        effective_section = Some("packages".to_owned());
+    }
+    let profile = load_profile(&path, vars, effective_scope, effective_section.as_deref())?;
     if let Some(run) = &saved {
         let serialized =
             serde_json::to_vec(&profile).map_err(|err| CoreError::Installer(err.to_string()))?;
@@ -1494,7 +1545,7 @@ pub(crate) fn handle_apply(
         profile: &profile,
         profile_dir: path.parent().unwrap_or(Path::new(".")),
         target,
-        project,
+        project: effective_project.as_deref(),
         deny_scripts: *deny_scripts,
         accept_script_modules,
         verify_sig: *verify_sig,
@@ -1536,11 +1587,11 @@ pub(crate) fn handle_apply(
     }) {
         executor.project_for_scope(InstallScope::Project)?
     } else {
-        project.map(Path::to_path_buf)
+        effective_project.clone()
     };
     let resume_command = resume_command(
         cli,
-        scope,
+        effective_scope,
         resume_project.as_deref(),
         &run_id,
         &path,
@@ -1556,7 +1607,7 @@ pub(crate) fn handle_apply(
         ignore_reboot_barrier: *ignore_reboot_barrier,
         schedule_resume_on_boot: *resume_on_boot,
     };
-    let mut store = writable_store(cli, scope, project)?;
+    let mut store = writable_store(cli, effective_scope, effective_project.as_deref())?;
     let outcome = execute_machine_profile(
         &profile,
         &plan,

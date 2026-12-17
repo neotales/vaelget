@@ -117,6 +117,44 @@ pub fn resolve_bin_root(
     }))
 }
 
+/// Precedence-ordered `vaelenv.*` host environment filenames.
+pub const VAELENV_FILENAMES: &[&str] = &[
+    "vaelenv.vts",
+    ".vaelenv.vts",
+    "vaelenv.ts",
+    ".vaelenv.ts",
+    "vaelenv.toml",
+    ".vaelenv.toml",
+    "vaelenv.yaml",
+    ".vaelenv.yaml",
+    "vaelenv.yml",
+    ".vaelenv.yml",
+];
+
+/// Returns `true` when `path`'s basename is one of [`VAELENV_FILENAMES`].
+pub fn is_vaelenv_filename(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| VAELENV_FILENAMES.contains(&name))
+}
+
+/// Walks `start` and its ancestors, returning the first existing regular file
+/// matching [`VAELENV_FILENAMES`] in precedence order.
+pub fn discover_vaelenv_file(start: &Path) -> Option<PathBuf> {
+    for dir in start.ancestors() {
+        for name in VAELENV_FILENAMES {
+            let candidate = dir.join(name);
+            if let Ok(meta) = std::fs::symlink_metadata(&candidate)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+            {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 /// Finds a project root without consulting process-global state.
 pub fn discover_project_root(cwd: &Path, explicit: Option<&Path>) -> Outcome<PathBuf> {
     if !cwd.is_absolute() {
@@ -137,10 +175,16 @@ pub fn discover_project_root(cwd: &Path, explicit: Option<&Path>) -> Outcome<Pat
     for dir in cwd.ancestors() {
         if [
             ".vael",
+            "vaelenv.vts",
+            ".vaelenv.vts",
             "vaelenv.ts",
             ".vaelenv.ts",
-            "vaelenv.yaml",
             "vaelenv.toml",
+            ".vaelenv.toml",
+            "vaelenv.yaml",
+            ".vaelenv.yaml",
+            "vaelenv.yml",
+            ".vaelenv.yml",
             "vget.toml",
             ".git",
         ]

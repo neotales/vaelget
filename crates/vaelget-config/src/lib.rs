@@ -25,8 +25,8 @@ pub use policy::{
 };
 pub use roots::{
     BinDirectories, BinRootOverrides, BinRootPlatform, PlatformEnvBases, PlatformRoots,
-    ResolvedBinRoot, XdgPaths, discover_project_root, parse_xdg_user_dirs_desktop,
-    resolve_bin_root,
+    ResolvedBinRoot, VAELENV_FILENAMES, XdgPaths, discover_project_root, discover_vaelenv_file,
+    is_vaelenv_filename, parse_xdg_user_dirs_desktop, resolve_bin_root,
 };
 
 /// Creates a stable key for project-scoped state without exposing the project path.

@@ -7032,3 +7032,440 @@ ensure = "present"
     );
     assert!(!log.exists());
 }
+
+#[test]
+fn shell_help_and_completions_hide_completion_and_support_aliases() {
+    let help = Command::new(vget_bin()).args(["--help"]).output().unwrap();
+    assert!(help.status.success());
+    let help_out = String::from_utf8_lossy(&help.stdout);
+    assert!(help_out.contains("shell"), "{help_out}");
+    assert!(!help_out.contains("completion"), "{help_out}");
+
+    let shell_help = Command::new(vget_bin())
+        .args(["shell", "--help"])
+        .output()
+        .unwrap();
+    assert!(shell_help.status.success());
+    let shell_help_out = String::from_utf8_lossy(&shell_help.stdout);
+    for command in ["hook", "activate", "deactivate"] {
+        assert!(shell_help_out.contains(command), "{shell_help_out}");
+    }
+    assert!(!shell_help_out.contains("completion"), "{shell_help_out}");
+
+    for (args, needle) in [
+        (vec!["shell", "completion", "bash"], "complete -W"),
+        (vec!["shell", "completions", "zsh"], "#compdef vget"),
+        (vec!["shell", "completions", "fish"], "complete -c vget"),
+        (
+            vec!["shell", "completions", "pwsh"],
+            "Register-ArgumentCompleter",
+        ),
+        (vec!["completion", "bash"], "complete -W"),
+    ] {
+        let out = Command::new(vget_bin()).args(&args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains(needle), "{args:?}: {stdout}");
+        assert!(stdout.contains("shell"), "{args:?}: {stdout}");
+        assert!(!stdout.contains("completion"), "{args:?}: {stdout}");
+    }
+}
+
+#[test]
+fn shell_hook_renders_all_shells_and_shims_option() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("sandbox");
+    let project = tmp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+
+    for (shell, needle) in [
+        ("bash", "PROMPT_COMMAND"),
+        ("zsh", "add-zsh-hook chpwd"),
+        ("fish", "--on-variable PWD"),
+        ("powershell", "function global:prompt"),
+        ("nushell", "hooks.env_change.PWD"),
+    ] {
+        let out = Command::new(vget_bin())
+            .arg("--root")
+            .arg(&root)
+            .args(["shell", "hook", shell])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{shell}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains(needle), "{shell}: {text}");
+        assert!(
+            text.contains(&format!("vget shell activate {shell} --hook")),
+            "{shell}: {text}"
+        );
+    }
+
+    let sh = Command::new(vget_bin())
+        .args(["shell", "hook", "sh"])
+        .output()
+        .unwrap();
+    assert!(!sh.status.success());
+
+    let with_shims = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .arg("--project")
+        .arg(&project)
+        .args(["shell", "hook", "bash", "--shims"])
+        .output()
+        .unwrap();
+    assert!(
+        with_shims.status.success(),
+        "{}",
+        String::from_utf8_lossy(&with_shims.stderr)
+    );
+    let shims_out = String::from_utf8_lossy(&with_shims.stdout);
+    let expected_shims = root.join("vael").join("shims");
+    assert!(
+        shims_out.contains(&expected_shims.to_string_lossy().to_string()),
+        "{shims_out}"
+    );
+}
+
+fn apply_bash_activation_diff(env: &mut std::collections::BTreeMap<String, String>, script: &str) {
+    for line in script.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("export ") {
+            let (key, raw) = rest.split_once('=').expect("export assignment");
+            let inner = raw
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .unwrap_or_else(|| panic!("expected single-quoted value in {line:?}"));
+            let value = inner.replace("'\\''", "'");
+            env.insert(key.to_owned(), value);
+        } else if let Some(key) = line.strip_prefix("unset ") {
+            env.remove(key.trim());
+        } else {
+            panic!("unexpected activation line: {line:?}");
+        }
+    }
+}
+
+fn run_vget_shell(
+    root: &std::path::Path,
+    cwd: &std::path::Path,
+    env: &std::collections::BTreeMap<String, String>,
+    args: &[&str],
+) -> std::process::Output {
+    let mut cmd = Command::new(vget_bin());
+    cmd.arg("--root").arg(root);
+    cmd.args(args);
+    cmd.current_dir(cwd);
+    cmd.env_clear();
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    cmd.output().unwrap()
+}
+
+#[test]
+fn shell_activate_deactivate_and_hook_restore_exact_host_state() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let project_a = tmp.path().join("project-a");
+    let project_b = tmp.path().join("project-b");
+    let outside = tmp.path().join("outside");
+    let home = tmp.path().join("home");
+    for dir in [&project_a, &project_b, &outside, &home] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::create_dir_all(project_a.join(".vael")).unwrap();
+    fs::create_dir_all(project_b.join(".vael")).unwrap();
+
+    let install_variant = |version: &str| {
+        format!(
+            "[[install.env]]\nkey = \"PROJECT_MARKER\"\nvalue = \"{version}\"\n[[install.env]]\nkey = \"OVERRIDE_TEST\"\nvalue = \"pkg-{version}\"\n"
+        )
+    };
+    let pkg_a = scope_fixture(
+        &tmp.path().join("pkg-a"),
+        "1.0.0",
+        &install_variant("1.0.0"),
+        "env = true",
+    );
+    let pkg_b = scope_fixture(
+        &tmp.path().join("pkg-b"),
+        "2.0.0",
+        &install_variant("2.0.0"),
+        "env = true",
+    );
+    scope_run(&project_a, &root, &["install", pkg_a.to_str().unwrap()]);
+    scope_run(&project_b, &root, &["install", pkg_b.to_str().unwrap()]);
+
+    let host_path = "/usr/local/bin:/usr/bin";
+    let mut host_env = std::collections::BTreeMap::new();
+    host_env.insert("PATH".to_owned(), host_path.to_owned());
+    host_env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+    host_env.insert("OVERRIDE_TEST".to_owned(), "host".to_owned());
+    let mut env = host_env.clone();
+
+    // Enter project A from its directory through the hook path.
+    let out = run_vget_shell(
+        &root,
+        &project_a,
+        &env,
+        &["shell", "activate", "bash", "--hook"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    apply_bash_activation_diff(&mut env, &String::from_utf8_lossy(&out.stdout));
+    let path_a = root
+        .join("vael/installs/vpkg/acme/scope-fixture/1.0.0/bin")
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        env["PATH"].starts_with(&format!("{path_a}:")),
+        "{}",
+        env["PATH"]
+    );
+    assert!(env["PATH"].ends_with(host_path));
+    assert_eq!(env.get("PROJECT_MARKER").map(String::as_str), Some("1.0.0"));
+    assert_eq!(
+        env.get("OVERRIDE_TEST").map(String::as_str),
+        Some("pkg-1.0.0")
+    );
+    assert!(env.contains_key("__VGET_PREV_TOOL_PATHS"));
+    assert!(env.contains_key("__VGET_PREV_MANAGED_ENV"));
+
+    // Re-entering the same project emits an empty diff.
+    let again = run_vget_shell(
+        &root,
+        &project_a,
+        &env,
+        &["shell", "activate", "bash", "--hook"],
+    );
+    assert!(again.status.success());
+    assert!(
+        String::from_utf8_lossy(&again.stdout).trim().is_empty(),
+        "{}",
+        String::from_utf8_lossy(&again.stdout)
+    );
+
+    // Switch to project B.
+    let switch = run_vget_shell(
+        &root,
+        &project_b,
+        &env,
+        &["shell", "activate", "bash", "--hook"],
+    );
+    assert!(
+        switch.status.success(),
+        "{}",
+        String::from_utf8_lossy(&switch.stderr)
+    );
+    apply_bash_activation_diff(&mut env, &String::from_utf8_lossy(&switch.stdout));
+    let path_b = root
+        .join("vael/installs/vpkg/acme/scope-fixture/2.0.0/bin")
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        env["PATH"].starts_with(&format!("{path_b}:")),
+        "{}",
+        env["PATH"]
+    );
+    assert!(!env["PATH"].contains(&path_a), "{}", env["PATH"]);
+    assert_eq!(env.get("PROJECT_MARKER").map(String::as_str), Some("2.0.0"));
+    assert_eq!(
+        env.get("OVERRIDE_TEST").map(String::as_str),
+        Some("pkg-2.0.0")
+    );
+
+    // Leave to a directory outside any project: exact host PATH/env restored.
+    let leave = run_vget_shell(
+        &root,
+        &outside,
+        &env,
+        &["shell", "activate", "bash", "--hook"],
+    );
+    assert!(
+        leave.status.success(),
+        "{}",
+        String::from_utf8_lossy(&leave.stderr)
+    );
+    apply_bash_activation_diff(&mut env, &String::from_utf8_lossy(&leave.stdout));
+    assert_eq!(env, host_env);
+
+    // Convenience `deactivate` subcommand also restores exactly.
+    let enter = run_vget_shell(
+        &root,
+        &project_a,
+        &env,
+        &["shell", "activate", "bash", "--hook"],
+    );
+    assert!(enter.status.success());
+    apply_bash_activation_diff(&mut env, &String::from_utf8_lossy(&enter.stdout));
+    let deactivate = run_vget_shell(&root, &project_a, &env, &["shell", "deactivate", "bash"]);
+    assert!(
+        deactivate.status.success(),
+        "{}",
+        String::from_utf8_lossy(&deactivate.stderr)
+    );
+    apply_bash_activation_diff(&mut env, &String::from_utf8_lossy(&deactivate.stdout));
+    assert_eq!(env, host_env);
+}
+
+fn pack_payload_package(dir: &std::path::Path, id: &str, version: &str) -> PathBuf {
+    fs::create_dir_all(dir.join("files")).unwrap();
+    fs::write(dir.join("files/payload"), version).unwrap();
+    let manifest = dir.join("vpkg.toml");
+    fs::write(
+        &manifest,
+        format!(
+            "schema_version = 1\n[package]\nid = \"{id}\"\nname = \"Hello\"\nversion = \"{version}\"\nkind = \"package\"\n[demands]\nenv = true\n[[install.files]]\nsrc = \"payload\"\nroot = \"data\"\ndest = \"payload\"\n[[install.env]]\nkey = \"FROM_PACKAGE\"\nvalue = \"{version}\"\n"
+        ),
+    )
+    .unwrap();
+    let package = dir.join("package.vpkg");
+    let out = Command::new(vget_bin())
+        .args(["pack"])
+        .arg(dir)
+        .arg("-o")
+        .arg(&package)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    package
+}
+
+#[test]
+fn vaelenv_files_apply_and_validate_packages_only_in_project_scope() {
+    let tmp = tempdir().unwrap();
+
+    for filename in ["vaelenv.yaml", "vaelenv.toml", "vaelenv.ts"] {
+        for mode in ["explicit", "zero-arg"] {
+            let label = format!("{}-{}", filename.replace('.', "-"), mode);
+            let project = tmp.path().join(format!("project-{label}"));
+            let root = tmp.path().join(format!("root-{label}"));
+            let neutral = tmp.path().join("neutral");
+            let pkg_id = format!("acme/hello-{label}");
+            fs::create_dir_all(&project).unwrap();
+            fs::create_dir_all(&neutral).unwrap();
+            let package =
+                pack_payload_package(&tmp.path().join(format!("pkg-{label}")), &pkg_id, "1.0.0");
+            fs::copy(&package, project.join("hello.vpkg")).unwrap();
+            let profile_path = project.join(filename);
+            let body = match filename {
+                "vaelenv.yaml" => format!(
+                    "env:\n  SHOULD_NOT_APPLY: \"1\"\ntasks:\n  bootstrap: \"true\"\npackages:\n  - id: {pkg_id}\n    path: ./hello.vpkg\n"
+                ),
+                "vaelenv.toml" => format!(
+                    "packages = [{{ id = \"{pkg_id}\", path = \"./hello.vpkg\" }}]\n[env]\nSHOULD_NOT_APPLY = \"1\"\n[tasks]\nbootstrap = \"true\"\n"
+                ),
+                "vaelenv.ts" => format!(
+                    "import {{ defineConfig }} from \"vael:hearth\";\nexport default defineConfig({{\n  env: {{ SHOULD_NOT_APPLY: \"1\" }},\n  tasks: {{ bootstrap: \"true\" }},\n  packages: [{{ id: \"{pkg_id}\", path: \"./hello.vpkg\" }}],\n}});\n"
+                ),
+                _ => unreachable!(),
+            };
+            fs::write(&profile_path, body).unwrap();
+
+            // `validate` defaults vaelenv files to the `packages` section.
+            let validated = Command::new(vget_bin())
+                .arg("validate")
+                .arg(&profile_path)
+                .env("VAELGET_DISABLE_DEFAULT_FEED", "1")
+                .output()
+                .unwrap();
+            assert!(
+                validated.status.success(),
+                "{filename} validate: {}",
+                String::from_utf8_lossy(&validated.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&validated.stdout).contains("valid machine profile"),
+                "{filename} validate: {}",
+                String::from_utf8_lossy(&validated.stdout)
+            );
+
+            let mut cmd = Command::new(vget_bin());
+            cmd.arg("--root").arg(&root).args(["--json", "-y", "apply"]);
+            if mode == "explicit" {
+                cmd.arg(&profile_path);
+                cmd.current_dir(&neutral);
+            } else {
+                cmd.current_dir(&project);
+            }
+            let out = cmd
+                .env("VAELGET_DISABLE_DEFAULT_FEED", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{label}: {}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(result["status"], "converged", "{label}: {result}");
+            let installed = root
+                .join("vael/installs/vpkg")
+                .join(&pkg_id)
+                .join("1.0.0/data/payload");
+            assert!(
+                installed.is_file(),
+                "{label}: missing {}",
+                installed.display()
+            );
+            assert!(
+                !root.join("user/state.sqlite").exists(),
+                "{label}: vaelenv apply must default to project scope"
+            );
+
+            let env_out = Command::new(vget_bin())
+                .arg("--root")
+                .arg(&root)
+                .arg("--project")
+                .arg(&project)
+                .args(["--json", "env"])
+                .env("VAELGET_DISABLE_DEFAULT_FEED", "1")
+                .output()
+                .unwrap();
+            assert!(
+                env_out.status.success(),
+                "{label} env: {}",
+                String::from_utf8_lossy(&env_out.stderr)
+            );
+            let env_json: serde_json::Value = serde_json::from_slice(&env_out.stdout).unwrap();
+            assert_eq!(
+                env_json["env"]["FROM_PACKAGE"], "1.0.0",
+                "{label}: {env_json}"
+            );
+            assert!(
+                env_json["env"].get("SHOULD_NOT_APPLY").is_none(),
+                "{label}: sibling env section leaked: {env_json}"
+            );
+            let paths = env_json["path_entries"].as_array().unwrap();
+            assert!(
+                paths.iter().any(|entry| {
+                    entry
+                        .as_str()
+                        .unwrap()
+                        .replace('\\', "/")
+                        .ends_with(&format!("{pkg_id}/1.0.0/bin"))
+                }),
+                "{label}: {env_json}"
+            );
+        }
+    }
+}

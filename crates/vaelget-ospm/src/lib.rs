@@ -107,21 +107,16 @@ pub fn validate_winget_store(store: &str) -> Outcome<Option<String>> {
 
 /// Returns the default package-manager provider ID for `host`, using `probe`
 /// to detect installed executables where multiple managers are possible.
+///
+/// macOS defaults unconditionally to `brew`; users who prefer MacPorts can set
+/// `VPM_DRIVER=macports`, `[vpm].default_driver = "macports"`, or `-D macports`.
 pub fn default_provider_for_os(
     host: TargetOs,
     probe: &dyn ExecutableProbe,
 ) -> Option<&'static str> {
     match host {
         TargetOs::Windows => Some("winget"),
-        TargetOs::Macos => {
-            if probe.available("brew") {
-                Some("brew")
-            } else if probe.available("port") {
-                Some("macports")
-            } else {
-                Some("brew")
-            }
-        }
+        TargetOs::Macos => Some("brew"),
         TargetOs::Linux => [
             ("apt", "apt-get"),
             ("dnf", "dnf"),

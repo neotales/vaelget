@@ -726,3 +726,188 @@ winget_store = "msstore"
         "{bad_config_stderr}"
     );
 }
+
+fn write_fake_executable(dir: &std::path::Path, name: &str) -> PathBuf {
+    fs::create_dir_all(dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+    #[cfg(windows)]
+    {
+        let path = dir.join(format!("{name}.cmd"));
+        fs::write(&path, "@echo off\r\nexit /b 0\r\n").unwrap();
+        path
+    }
+}
+
+#[test]
+fn vpm_doctor_and_dr_report_healthy_and_failures() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let fake_bin = tmp.path().join("fake-bin");
+    write_fake_executable(&fake_bin, "brew");
+
+    let doctor = |extra_env: &[(&str, &str)], path_env: &std::path::Path, args: &[&str]| {
+        let mut cmd = Command::new(vpm_bin());
+        cmd.arg("--root").arg(&root);
+        cmd.args(args);
+        cmd.env("PATH", path_env);
+        cmd.env_remove("VPM_DRIVER");
+        cmd.env_remove("VPM_WINGET_STORE");
+        cmd.env_remove("VAELGET_VGET_BIN");
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
+        cmd.output().unwrap()
+    };
+
+    // Healthy human report via `doctor` and JSON via alias `dr`.
+    let human = doctor(&[("VPM_DRIVER", "brew")], &fake_bin, &["doctor"]);
+    assert!(
+        human.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&human.stdout),
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let human_out = String::from_utf8_lossy(&human.stdout);
+    assert!(human_out.contains("host: "), "{human_out}");
+    assert!(
+        human_out.contains("driver: brew (source: env:VPM_DRIVER)"),
+        "{human_out}"
+    );
+    assert!(human_out.contains("available: true"), "{human_out}");
+    assert!(human_out.contains("OS providers"), "{human_out}");
+    assert!(human_out.contains("language-tool providers"), "{human_out}");
+    assert!(human_out.contains("status: healthy"), "{human_out}");
+
+    let json = doctor(&[("VPM_DRIVER", "brew")], &fake_bin, &["dr", "--json"]);
+    assert!(json.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(report["healthy"], true);
+    assert_eq!(report["issues"], serde_json::json!([]));
+    assert_eq!(report["driver"]["resolved"], "brew");
+    assert_eq!(report["driver"]["source"], "env:VPM_DRIVER");
+    assert_eq!(report["driver"]["executable"], "brew");
+    assert_eq!(report["driver"]["available"], true);
+    assert!(report["providers"]["os"]["available"].is_array());
+    assert!(report["providers"]["language_tools"]["missing"].is_array());
+    assert_eq!(report["config"]["exists"], false);
+    assert_eq!(report["state_db"]["exists"], false);
+
+    // Missing default driver on PATH: non-zero exit, JSON still printed.
+    let missing = doctor(
+        &[("VPM_DRIVER", "brew")],
+        &tmp.path().join("empty-bin"),
+        &["doctor", "--json"],
+    );
+    assert!(!missing.status.success());
+    let missing_report: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert_eq!(missing_report["healthy"], false);
+    assert_eq!(missing_report["driver"]["resolved"], "brew");
+    assert_eq!(missing_report["driver"]["available"], false);
+    assert!(
+        missing_report["driver"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("VPM_DRIVER")
+    );
+    assert!(
+        missing_report["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap().contains("not available on PATH"))
+    );
+
+    // Human failure still prints the report before returning non-zero.
+    let missing_human = doctor(
+        &[("VPM_DRIVER", "brew")],
+        &tmp.path().join("empty-bin"),
+        &["doctor"],
+    );
+    assert!(!missing_human.status.success());
+    assert!(String::from_utf8_lossy(&missing_human.stdout).contains("status: unhealthy"));
+
+    // Invalid config.toml is reported and returns non-zero while printing the report.
+    fs::create_dir_all(root.join("user")).unwrap();
+    fs::write(
+        root.join("user/config.toml"),
+        "version = 1\n[vpm]\ndefault_driver = \"--bad\"\n",
+    )
+    .unwrap();
+    let bad_cfg = doctor(&[("VPM_DRIVER", "brew")], &fake_bin, &["doctor", "--json"]);
+    assert!(!bad_cfg.status.success());
+    let bad_cfg_report: serde_json::Value = serde_json::from_slice(&bad_cfg.stdout).unwrap();
+    assert_eq!(bad_cfg_report["config"]["exists"], true);
+    assert_eq!(bad_cfg_report["config"]["valid"], false);
+    assert!(
+        bad_cfg_report["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap().contains("invalid config.toml"))
+    );
+
+    // Winget store resolution reports overrides when winget is selected.
+    fs::remove_file(root.join("user/config.toml")).unwrap();
+    write_fake_executable(&fake_bin, "winget");
+    let winget = doctor(
+        &[("VPM_DRIVER", "winget"), ("VPM_WINGET_STORE", "msstore")],
+        &fake_bin,
+        &["doctor", "--json"],
+    );
+    assert!(
+        winget.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&winget.stdout),
+        String::from_utf8_lossy(&winget.stderr)
+    );
+    let winget_report: serde_json::Value = serde_json::from_slice(&winget.stdout).unwrap();
+    assert_eq!(winget_report["winget"]["store"], "msstore");
+    assert_eq!(winget_report["winget"]["source"], "env:VPM_WINGET_STORE");
+}
+
+#[test]
+fn vpm_completion_commands_are_hidden_but_all_aliases_work() {
+    let help = Command::new(vpm_bin()).args(["--help"]).output().unwrap();
+    assert!(help.status.success());
+    let help_out = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        !help_out.lines().any(|line| {
+            let line = line.trim_start();
+            line.starts_with("completion") || line.starts_with("shell")
+        }),
+        "{help_out}"
+    );
+    assert!(!help_out.contains("completion"), "{help_out}");
+    assert!(!help_out.contains("shell"), "{help_out}");
+    assert!(help_out.contains("doctor"), "{help_out}");
+
+    for (args, needle) in [
+        (vec!["shell", "completion", "bash"], "complete -W"),
+        (vec!["shell", "completions", "zsh"], "#compdef vpm"),
+        (
+            vec!["shell", "completions", "pwsh"],
+            "Register-ArgumentCompleter",
+        ),
+        (vec!["completion", "bash"], "complete -W"),
+    ] {
+        let out = Command::new(vpm_bin()).args(&args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains(needle), "{args:?}: {stdout}");
+        assert!(
+            stdout.contains("doctor") && stdout.contains("dr"),
+            "{args:?}: {stdout}"
+        );
+    }
+}

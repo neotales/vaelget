@@ -1426,3 +1426,68 @@ export default defineConfig({
     );
     assert_eq!(eval.manifest.install.env[3].op, EnvVarOp::Set);
 }
+
+#[test]
+fn vaelenv_hearth_module_extracts_packages_section_only() {
+    use vaelget_core::InstallScope;
+    use vaelget_manifest::{DesiredPackageSource, MachineParseOptions};
+    use vaelget_script::{ScriptOptions, eval_machine_section_file};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vaelenv.ts");
+    std::fs::write(
+        &path,
+        r#"
+import {
+  defineConfig,
+  defineProject,
+  definePackages,
+  defineTask,
+  defineJob,
+  defineContext,
+  defineEnv,
+  defineVault,
+} from "vael:hearth";
+
+export default defineConfig({
+  project: defineProject({ name: "demo" }),
+  env: defineEnv({ EDITOR: "nvim", SECRET_TOKEN: "should-not-leak" }),
+  tasks: {
+    bootstrap: defineTask({ command: "echo boot" }),
+    nightly: defineJob({ schedule: "0 3 * * *" }),
+  },
+  context: defineContext({ region: "local" }),
+  vault: defineVault({ key: "value" }),
+  packages: definePackages([
+    "acme/ripgrep@14.1.0",
+    "brew:jq",
+    { id: "acme/vpkg-app", path: "./dist/app.vpkg" },
+  ]),
+});
+"#,
+    )
+    .unwrap();
+
+    let profile = eval_machine_section_file(
+        &path,
+        BTreeMap::new(),
+        &MachineParseOptions::default()
+            .with_section("packages")
+            .with_default_scope(InstallScope::Project),
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(profile.packages.len(), 3);
+    assert_eq!(profile.defaults.scope, InstallScope::Project);
+    assert_eq!(profile.packages[0].id.as_str(), "acme/ripgrep");
+    assert_eq!(profile.packages[0].version.as_deref(), Some("14.1.0"));
+    assert!(matches!(
+        &profile.packages[1].source,
+        DesiredPackageSource::Ospm { provider, package }
+            if provider.as_str() == "brew" && package == "jq"
+    ));
+    let json = profile.to_json_string().unwrap();
+    assert!(!json.contains("SECRET_TOKEN"), "{json}");
+    assert!(!json.contains("bootstrap"), "{json}");
+    assert!(!json.contains("nightly"), "{json}");
+}

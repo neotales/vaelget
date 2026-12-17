@@ -59,6 +59,21 @@ vget validate vael.toml --section vaelget
 vget render workspace.vts --section deploy.packages --format toml
 ```
 
+`vget` recognizes host environment filenames `vaelenv.vts`, `.vaelenv.vts`, `vaelenv.ts`, `.vaelenv.ts`, `vaelenv.toml`, `.vaelenv.toml`, `vaelenv.yaml`, `.vaelenv.yaml`, `vaelenv.yml`, and `.vaelenv.yml` (precedence order). For these files:
+
+- `vget apply` and `vget validate` default `--section` to `packages` when omitted, so sibling `env`, `tasks`, `context`, and `vault` sections are never read as desired package state.
+- `vget apply` defaults the effective scope to `project` rooted at the profile directory when `--scope` is omitted.
+- Omitting the profile argument on `vget apply` auto-discovers the nearest `vaelenv.*` file from `--project` or the current directory.
+- Vaelhearth-style `vaelenv.ts` files importing `defineConfig`, `defineProject`, `definePackages`, `defineTask`, `defineJob`, `defineContext`, `defineEnv`, or `defineVault` from `"vael:hearth"` evaluate through a pure pass-through shim, and only the `packages` section is extracted.
+
+Explicit `--section` and `--scope` options override these defaults.
+
+```sh
+vget apply vaelenv.yaml --diff      # packages only, project scope
+vget apply --diff                   # auto-discovered vaelenv.*
+vget validate vaelenv.ts            # packages section only
+```
+
 Supported data formats are TOML, YAML, and JSON. Scripted host files can use pure `.vts`, `.ts`, `.mts`, `.vjs`, `.js`, or `.mjs` source. Scripts can export a default object, `definePackages(...)`, or `defineMachineConfig(...)`. They can also export named `packages`, `vaelget`, or `tools` values. Script configs can import sibling `.vts` and `.vjs` helpers.
 
 Without `--section`, parsing checks a `vaelget` table first. It then checks a standalone envelope containing `machine`, `defaults`, `registries`, or `schema_version`, followed by embedded `packages`, then `tools`. The last form supports Vaelhearth and Vaelflow configs.
@@ -95,7 +110,9 @@ vget --project . exec ripgrep --version
 vget --project . env --json
 ```
 
-Vaelhearth and other Rust embedders can call `vaelget_installer::resolve_project_env`, `vaelget_installer::resolve_project_env_with_env`, or `vaelget_installer::resolve_scope_env` along with `ResolvedEnv::apply_to_env` to compute a diff-only shell delta on `cd` and restore prior values when exiting the directory.
+For directory-switching hooks, `vget shell hook <shell>` emits a hook for bash (`PROMPT_COMMAND`), zsh (`add-zsh-hook chpwd`), fish (`--on-variable PWD`), powershell (wrapped `prompt`), or nushell (`hooks.env_change.PWD`), optionally prepending the managed shims directory with `--shims`. `vget shell activate <shell>` (with `--hook` for hook invocations) and `vget shell deactivate <shell>` emit minimal diff-only scripts; re-entering the same project emits nothing, switching projects restores removed variables, and leaving restores the exact host `PATH` and environment. Completions live under the hidden `vget shell completion <shell>` / `vget shell completions <shell>` subcommands (and legacy `vget completion <shell>`).
+
+Vaelhearth and other Rust embedders can call `vaelget_installer::resolve_project_env`, `vaelget_installer::resolve_project_env_with_env`, or `vaelget_installer::resolve_scope_env` along with `ResolvedEnv::apply_to_env`, or use the shared reusable engine in `vaelget-env::shell` (`ShellKind`, `HookStateVars`, `ShellEnvDiff`, `compute_shell_activation_diff`, `render_shell_hook`). The engine fails closed on invalid environment keys, control characters, blocked sensitive/injection keys, and poisoned tracking variables such as `__VGET_PREV_MANAGED_ENV` (or custom prefixes), and computes a diff-only delta on directory changes that restores prior values when exiting the directory.
 
 ## Apply and inspect a profile
 

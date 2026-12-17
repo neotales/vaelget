@@ -20,7 +20,7 @@ When `-D/--driver` and a `<driver>:` target prefix are both absent, `vpm` resolv
 
 1. `VPM_DRIVER` (validated provider ID, normalized through provider aliases).
 2. `[vpm].default_driver` in `config.toml`.
-3. Per-OS default: `winget` on Windows, `brew` (or `macports` when only `port` is installed) on macOS, and the first available of `apt` (`apt-get`), `dnf`, `pacman`, `yum`, `brew`, or `flatpak` on Linux.
+3. Per-OS default: `winget` on Windows, `brew` on macOS (users who prefer MacPorts can set `VPM_DRIVER=macports`, `[vpm].default_driver = "macports"`, or `-D macports`), and the first available of `apt` (`apt-get`), `dnf`, `pacman`, `yum`, `brew`, or `flatpak` on Linux.
 
 Explicit CLI selection always overrides environment and configuration. `vpm` loads `config.toml` from the resolved scope/platform path (or under `--root`), for example:
 
@@ -32,6 +32,10 @@ winget_store = "msstore" # default is "winget"; "*" or "all" omits --source
 ```
 
 For `winget`, `install`, `upgrade`, and `search` pass `--source <store>` where `<store>` defaults to `winget` (not `msstore`). Override with `VPM_WINGET_STORE` (highest precedence), `[vpm].winget_store`, or leave unset for `winget`. `uninstall`, `list`, and `source update` do not filter by source so packages from any source remain manageable. Invalid store values (leading `-`, whitespace, control characters, or characters outside `[A-Za-z0-9._-*]`) and invalid drivers fail closed.
+
+## Doctor (`vpm doctor` / `vpm dr`)
+
+`vpm doctor` performs read-only diagnostics and never mutates system state: it reports host OS/architecture, the resolved `config.toml` path and validity, the state DB path and readability, the resolved default driver with its source (`cli`, `env:VPM_DRIVER`, `config`, `os-default`, or `none`), executable availability and an OS-specific remediation hint when missing, the effective `winget` store (on Windows or when `winget` is selected), `vget` binary resolution (`VAELGET_VGET_BIN`, sibling, or `PATH`), and host-applicable OS and language-tool providers split into available and missing groups. Output is terminal-sanitized; `--json` emits a machine-readable report. The report is printed for both healthy (exit 0) and unhealthy (non-zero, for example missing driver or invalid `config.toml`) runs. Shell completion lists include `doctor` and `dr`; completions remain available via hidden `vpm shell completion[s] <shell>` and legacy `vpm completion <shell>`.
 
 The crate is a binary package. Its OSPM integration uses `neotales-ospm` and `neotales-ospm-core` 0.1.0, with `ureq` 3.6 and `rustls` using the `ring` provider.
 

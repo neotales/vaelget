@@ -34,6 +34,8 @@ pub mod env;
 pub mod fs;
 /// Project environment path resolution in the shared Vaelget store.
 pub mod paths;
+/// Reusable shell activation diff computation and hook rendering.
+pub mod shell;
 
 pub use env::{
     MAX_MANAGED_ENV_FILE_BYTES, ManagedEnvRecord, ResolvedEnv, ResolvedEnvOp, join_target_os_path,
@@ -49,3 +51,7 @@ pub use fs::{
 #[cfg(unix)]
 pub use fs::{normalize_unix_system_root, open_directory_nofollow};
 pub use paths::{ProjectEnvPaths, resolve_project_env_paths};
+pub use shell::{
+    HookStateVars, ShellEnvDiff, ShellEnvOp, ShellKind, compute_shell_activation_diff,
+    is_allowed_hook_env_key, render_shell_hook,
+};

@@ -623,7 +623,7 @@ fn default_provider_for_os_selects_per_platform_manager() {
     );
     assert_eq!(
         default_provider_for_os(TargetOs::Macos, &FakeProbe(&["port"])),
-        Some("macports")
+        Some("brew")
     );
     assert_eq!(
         default_provider_for_os(TargetOs::Macos, &FakeProbe(&[])),
