@@ -880,9 +880,11 @@ mod tests {
 
     #[test]
     fn renders_all_shells_with_quotes_and_path_lists() {
+        let sep = host_path_separator();
         let mut diff = ShellEnvDiff::new();
         diff.set("SPECIAL", "it's a \"test\" \\ value").unwrap();
-        diff.set("PATH", "/opt/bin dir:/opt/it's/bin").unwrap();
+        diff.set("PATH", format!("/opt/bin dir{sep}/opt/it's/bin"))
+            .unwrap();
         diff.unset("OLD_VAR").unwrap();
 
         let bash = diff.render(ShellKind::Bash);
@@ -891,7 +893,9 @@ mod tests {
             "{bash}"
         );
         assert!(
-            bash.contains("export PATH='/opt/bin dir:/opt/it'\\''s/bin'\n"),
+            bash.contains(&format!(
+                "export PATH='/opt/bin dir{sep}/opt/it'\\''s/bin'\n"
+            )),
             "{bash}"
         );
         assert!(bash.contains("unset OLD_VAR\n"));

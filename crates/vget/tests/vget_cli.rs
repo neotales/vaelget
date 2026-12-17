@@ -7207,9 +7207,10 @@ fn shell_activate_deactivate_and_hook_restore_exact_host_state() {
     scope_run(&project_a, &root, &["install", pkg_a.to_str().unwrap()]);
     scope_run(&project_b, &root, &["install", pkg_b.to_str().unwrap()]);
 
-    let host_path = "/usr/local/bin:/usr/bin";
+    let path_sep = if cfg!(windows) { ';' } else { ':' };
+    let host_path = format!("/usr/local/bin{path_sep}/usr/bin");
     let mut host_env = std::collections::BTreeMap::new();
-    host_env.insert("PATH".to_owned(), host_path.to_owned());
+    host_env.insert("PATH".to_owned(), host_path.clone());
     host_env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
     host_env.insert("OVERRIDE_TEST".to_owned(), "host".to_owned());
     let mut env = host_env.clone();
@@ -7232,11 +7233,11 @@ fn shell_activate_deactivate_and_hook_restore_exact_host_state() {
         .to_string_lossy()
         .into_owned();
     assert!(
-        env["PATH"].starts_with(&format!("{path_a}:")),
+        env["PATH"].starts_with(&format!("{path_a}{path_sep}")),
         "{}",
         env["PATH"]
     );
-    assert!(env["PATH"].ends_with(host_path));
+    assert!(env["PATH"].ends_with(&host_path));
     assert_eq!(env.get("PROJECT_MARKER").map(String::as_str), Some("1.0.0"));
     assert_eq!(
         env.get("OVERRIDE_TEST").map(String::as_str),
@@ -7277,7 +7278,7 @@ fn shell_activate_deactivate_and_hook_restore_exact_host_state() {
         .to_string_lossy()
         .into_owned();
     assert!(
-        env["PATH"].starts_with(&format!("{path_b}:")),
+        env["PATH"].starts_with(&format!("{path_b}{path_sep}")),
         "{}",
         env["PATH"]
     );
