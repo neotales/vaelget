@@ -7167,6 +7167,10 @@ fn run_vget_shell(
     cmd.args(args);
     cmd.current_dir(cwd);
     cmd.env_clear();
+    #[cfg(windows)]
+    if let Some(sr) = std::env::var_os("SYSTEMROOT") {
+        cmd.env("SYSTEMROOT", sr);
+    }
     for (key, value) in env {
         cmd.env(key, value);
     }
@@ -7229,7 +7233,13 @@ fn shell_activate_deactivate_and_hook_restore_exact_host_state() {
     );
     apply_bash_activation_diff(&mut env, &String::from_utf8_lossy(&out.stdout));
     let path_a = root
-        .join("vael/installs/vpkg/acme/scope-fixture/1.0.0/bin")
+        .join("vael")
+        .join("installs")
+        .join("vpkg")
+        .join("acme")
+        .join("scope-fixture")
+        .join("1.0.0")
+        .join("bin")
         .to_string_lossy()
         .into_owned();
     assert!(
@@ -7274,7 +7284,13 @@ fn shell_activate_deactivate_and_hook_restore_exact_host_state() {
     );
     apply_bash_activation_diff(&mut env, &String::from_utf8_lossy(&switch.stdout));
     let path_b = root
-        .join("vael/installs/vpkg/acme/scope-fixture/2.0.0/bin")
+        .join("vael")
+        .join("installs")
+        .join("vpkg")
+        .join("acme")
+        .join("scope-fixture")
+        .join("2.0.0")
+        .join("bin")
         .to_string_lossy()
         .into_owned();
     assert!(
@@ -7445,7 +7461,13 @@ fn shell_activate_nushell_json_emits_structured_enter_switch_leave_deltas() {
 
     let enter = delta_json(&project_a, &env);
     let path_a = root
-        .join("vael/installs/vpkg/acme/scope-fixture/1.0.0/bin")
+        .join("vael")
+        .join("installs")
+        .join("vpkg")
+        .join("acme")
+        .join("scope-fixture")
+        .join("1.0.0")
+        .join("bin")
         .to_string_lossy()
         .into_owned();
     assert_eq!(enter["set"]["PATH"][0], path_a.as_str());
@@ -7462,7 +7484,13 @@ fn shell_activate_nushell_json_emits_structured_enter_switch_leave_deltas() {
 
     let switch = delta_json(&project_b, &env);
     let path_b = root
-        .join("vael/installs/vpkg/acme/scope-fixture/2.0.0/bin")
+        .join("vael")
+        .join("installs")
+        .join("vpkg")
+        .join("acme")
+        .join("scope-fixture")
+        .join("2.0.0")
+        .join("bin")
         .to_string_lossy()
         .into_owned();
     assert_eq!(switch["set"]["PATH"][0], path_b.as_str());
@@ -7582,12 +7610,22 @@ fn vaelenv_apply_without_scope_resumes_from_project_store() {
     assert!(root.join("vael/projects").is_dir());
     let resume_command = applied["resume_command"].as_str().unwrap();
     assert!(
-        resume_command.contains("--scope project"),
+        resume_command.contains(if cfg!(windows) {
+            "'--scope' 'project'"
+        } else {
+            "--scope project"
+        }),
         "{resume_command}"
     );
     assert!(resume_command.contains("--project"), "{resume_command}");
+    let canonical_project = fs::canonicalize(&project).unwrap_or_else(|_| project.clone());
+    let canonical_str = canonical_project.to_string_lossy();
+    let canonical_stripped = canonical_str
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&canonical_str);
     assert!(
-        resume_command.contains(&project.to_string_lossy().to_string()),
+        resume_command.contains(project.to_string_lossy().as_ref())
+            || resume_command.contains(canonical_stripped),
         "{resume_command}"
     );
 

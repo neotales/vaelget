@@ -278,10 +278,10 @@ fn windows_bin_dir_text(bin_dir: &Path) -> Outcome<String> {
 }
 
 #[cfg(windows)]
-fn decode_windows_path_raw(raw: &winreg::RegValue) -> Outcome<String> {
+fn decode_windows_path_raw(raw: &winreg::RegValue<'_>) -> Outcome<String> {
     use winreg::enums::{REG_EXPAND_SZ, REG_SZ};
 
-    match raw.vtype {
+    match &raw.vtype {
         REG_SZ | REG_EXPAND_SZ => decode_windows_path_bytes(&raw.bytes),
         other => Err(CoreError::Installer(format!(
             "refusing unexpected HKCU\\Environment\\Path registry value type ({other:?})"
