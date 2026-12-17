@@ -6618,31 +6618,66 @@ fn narrow_terminal_help_wraps_and_indents_continuations() {
     }
 }
 
-#[cfg(unix)]
 fn write_fake_vpm(dir: &std::path::Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let script = dir.join("fake-vpm");
-    fs::write(
-        &script,
-        "#!/bin/sh\n\
-         {\n\
-           printf 'CHAIN=%s\\n' \"$VAELGET_DELEGATION_CHAIN\"\n\
-           for a in \"$@\"; do printf 'ARG=%s\\n' \"$a\"; done\n\
-         } >> \"$FAKE_VPM_LOG\"\n\
-         has_json=0\n\
-         for a in \"$@\"; do [ \"$a\" = \"--json\" ] && has_json=1; done\n\
-         if [ \"$has_json\" = \"1\" ]; then\n\
-           printf '{\"provider\":\"fake\",\"code\":0,\"stdout\":\"fake-vpm-ok\\n\",\"stderr\":\"\"}\\n'\n\
-         else\n\
-           printf 'fake-vpm-ok\\n'\n\
-         fi\n",
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-    script
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("fake-vpm.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\n\
+             {\n\
+               printf 'CHAIN=%s\\n' \"$VAELGET_DELEGATION_CHAIN\"\n\
+               for a in \"$@\"; do printf 'ARG=%s\\n' \"$a\"; done\n\
+             } >> \"$FAKE_VPM_LOG\"\n\
+             has_json=0\n\
+             for a in \"$@\"; do [ \"$a\" = \"--json\" ] && has_json=1; done\n\
+             if [ \"$has_json\" = \"1\" ]; then\n\
+               printf '{\"provider\":\"fake\",\"code\":0,\"stdout\":\"fake-vpm-ok\\n\",\"stderr\":\"\"}\\n'\n\
+             else\n\
+               printf 'fake-vpm-ok\\n'\n\
+             fi\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        script
+    }
+    #[cfg(windows)]
+    {
+        let script = dir.join("fake-vpm.cmd");
+        fs::write(
+            &script,
+            r#"@echo off
+setlocal EnableExtensions EnableDelayedExpansion
+>>"%FAKE_VPM_LOG%" echo CHAIN=!VAELGET_DELEGATION_CHAIN!
+call :fake_vpm_log %*
+set "FAKE_VPM_HAS_JSON=0"
+call :fake_vpm_check %*
+if "%FAKE_VPM_HAS_JSON%"=="1" (
+  echo {"provider":"fake","code":0,"stdout":"fake-vpm-ok\n","stderr":""}
+) else (
+  echo fake-vpm-ok
+)
+exit /b 0
+
+:fake_vpm_log
+if "%~1"=="" exit /b 0
+>>"%FAKE_VPM_LOG%" echo ARG=%~1
+shift
+goto fake_vpm_log
+
+:fake_vpm_check
+if "%~1"=="" exit /b 0
+if "%~1"=="--json" set "FAKE_VPM_HAS_JSON=1"
+shift
+goto fake_vpm_check
+"#,
+        )
+        .unwrap();
+        script
+    }
 }
 
-#[cfg(unix)]
 fn vget_without_root(
     tmp: &std::path::Path,
     args: &[&str],
@@ -6662,7 +6697,6 @@ fn vget_without_root(
     cmd.output().unwrap()
 }
 
-#[cfg(unix)]
 fn publish_shared_preference_meta(f: &DependencyFixture) -> PathBuf {
     let meta = f.tmp.path().join("shared-meta.toml");
     fs::write(
@@ -6675,14 +6709,14 @@ version = "1.0.0"
 kind = "meta"
 
 [[targets]]
-os = "linux"
-arch = "x86_64"
+os = "any"
+arch = "any"
 package = "acme/nativepkg"
 version = "^1.0"
 
 [[targets]]
-os = "linux"
-arch = "x86_64"
+os = "any"
+arch = "any"
 [targets.ospm]
 provider = "apt"
 package = "shared-pkg"
@@ -6698,7 +6732,29 @@ package = "shared-pkg"
     meta
 }
 
-#[cfg(unix)]
+fn vget_delegation_with_root(
+    f: &DependencyFixture,
+    args: &[&str],
+    envs: &[(&str, String)],
+) -> std::process::Output {
+    let home = f.tmp.path().join("delegation-home");
+    fs::create_dir_all(&home).unwrap();
+    let mut cmd = Command::new(vget_bin());
+    isolate_host_env(&mut cmd, &home, &home.join("vael-data"));
+    cmd.arg("--root")
+        .arg(&f.root)
+        .arg("--registry")
+        .arg(&f.registry);
+    cmd.env_remove("VAELGET_DELEGATION_CHAIN");
+    cmd.env_remove("VAELGET_PROVIDER");
+    cmd.env_remove("VAELGET_VPM_BIN");
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    cmd.args(args);
+    cmd.output().unwrap()
+}
+
 #[test]
 fn meta_preference_native_default_and_vpm_delegation_work_end_to_end() {
     let f = DependencyFixture::new();
@@ -6825,7 +6881,6 @@ fn meta_preference_native_default_and_vpm_delegation_work_end_to_end() {
     assert!(ospm_resolve.contains("shared-pkg"), "{ospm_resolve}");
 }
 
-#[cfg(unix)]
 #[test]
 fn meta_ospm_delegation_rejects_root_missing_vpm_and_loops() {
     let f = DependencyFixture::new();
@@ -6833,13 +6888,62 @@ fn meta_ospm_delegation_rejects_root_missing_vpm_and_loops() {
     publish_shared_preference_meta(&f);
     let script = write_fake_vpm(f.tmp.path());
     let log = f.tmp.path().join("vpm.log");
+    let delegation_env = [
+        ("VAELGET_VPM_BIN", script.to_string_lossy().into_owned()),
+        ("FAKE_VPM_LOG", log.to_string_lossy().into_owned()),
+    ];
 
     // --root refuses OSPM delegation and never invokes vpm.
-    let rooted = f.run(&["install", "--provider", "apt", "--yes", "acme/shared-meta"]);
+    let rooted = vget_delegation_with_root(
+        &f,
+        &["install", "--provider", "apt", "--yes", "acme/shared-meta"],
+        &delegation_env,
+    );
     assert!(!rooted.status.success());
     let stderr = String::from_utf8_lossy(&rooted.stderr);
     assert!(
         stderr.contains("cannot delegate OS package manager apt:shared-pkg to vpm with --root"),
+        "{stderr}"
+    );
+    assert!(!log.exists());
+
+    // --root plan refuses to emit a host-modifying OSPM delegation and never invokes vpm.
+    let rooted_plan = vget_delegation_with_root(
+        &f,
+        &["plan", "--provider", "apt", "acme/shared-meta"],
+        &delegation_env,
+    );
+    assert!(!rooted_plan.status.success());
+    let stderr = String::from_utf8_lossy(&rooted_plan.stderr);
+    assert!(
+        stderr.contains("cannot delegate OS package manager apt:shared-pkg to vpm with --root"),
+        "{stderr}"
+    );
+    assert!(!log.exists());
+
+    // --root apply on an OSPM profile refuses and never invokes vpm.
+    let ospm_profile = f.tmp.path().join("ospm-root-apply.toml");
+    fs::write(
+        &ospm_profile,
+        r#"
+[machine]
+id = "machine/ospm-root-guard"
+[[packages]]
+id = "acme/shared-pkg"
+source = { type = "ospm", provider = "apt", package = "shared-pkg" }
+ensure = "present"
+"#,
+    )
+    .unwrap();
+    let rooted_apply = vget_delegation_with_root(
+        &f,
+        &["--json", "apply", ospm_profile.to_str().unwrap(), "--yes"],
+        &delegation_env,
+    );
+    assert!(!rooted_apply.status.success());
+    let stderr = String::from_utf8_lossy(&rooted_apply.stderr);
+    assert!(
+        stderr.contains("cannot execute OS package manager apt with --root"),
         "{stderr}"
     );
     assert!(!log.exists());

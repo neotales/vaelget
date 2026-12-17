@@ -259,12 +259,55 @@ fn parse_cli() -> Cli {
     Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit())
 }
 
+fn is_terminal_unsafe(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{2028}'
+                | '\u{2029}'
+        )
+}
+
+/// Escapes terminal control and bidi-override characters in untrusted text.
+fn sanitize_terminal_text(input: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if is_terminal_unsafe(ch) {
+            let code = u32::from(ch);
+            if code <= 0xFF {
+                let _ = write!(out, "\\x{code:02x}");
+            } else {
+                let _ = write!(out, "\\u{{{code:04x}}}");
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Escapes terminal control characters per line while preserving line breaks.
+fn sanitize_multiline_terminal_text(input: &str) -> String {
+    input
+        .split('\n')
+        .map(sanitize_terminal_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn main() -> ExitCode {
     let cli = parse_cli();
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("error: {err}");
+            eprintln!("error: {}", sanitize_terminal_text(&err.to_string()));
             ExitCode::FAILURE
         }
     }
@@ -523,11 +566,18 @@ fn run(cli: Cli) -> Outcome<()> {
                                 format!(
                                     "vget exited with status {}: {}",
                                     output.status.code().unwrap_or(1),
-                                    String::from_utf8_lossy(&output.stderr).trim()
+                                    sanitize_terminal_text(
+                                        String::from_utf8_lossy(&output.stderr).trim()
+                                    )
                                 ),
                             ));
                         }
-                        print!("{}", String::from_utf8_lossy(&output.stdout));
+                        print!(
+                            "{}",
+                            sanitize_multiline_terminal_text(&String::from_utf8_lossy(
+                                &output.stdout
+                            ))
+                        );
                     }
                     continue;
                 }
@@ -697,7 +747,7 @@ fn run_provider_target(
                     format!(
                         "vget exited with status {}: {}",
                         output.status.code().unwrap_or(1),
-                        stderr.trim()
+                        sanitize_terminal_text(stderr.trim())
                     ),
                 ));
             }
@@ -893,9 +943,14 @@ fn resolve_vget_executable() -> Outcome<PathBuf> {
     if let Ok(current) = std::env::current_exe()
         && let Some(parent) = current.parent()
     {
-        for name in ["vget", "vget.exe"] {
+        let candidates: &[&str] = if cfg!(windows) {
+            &["vget.exe", "vget.cmd", "vget"]
+        } else {
+            &["vget"]
+        };
+        for name in candidates {
             let candidate = parent.join(name);
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return Ok(candidate);
             }
         }

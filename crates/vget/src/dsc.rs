@@ -713,6 +713,13 @@ impl CliDscExecutor<'_> {
                 "cannot execute OS package manager {provider} with --root: it would modify the host OS"
             )));
         }
+        if self.target.os != TargetOs::current() {
+            return Err(CoreError::Installer(format!(
+                "refusing cross-OS delegation to OS package manager {provider}:{package} for target {} on host {}",
+                self.target.os,
+                TargetOs::current()
+            )));
+        }
         let project = self.project_for_scope(step.scope)?;
         let cfg = active_config(self.cli, step.scope, project.as_deref())?;
         if cfg.trust.require_signatures || self.verify_sig || !self.pub_keys.is_empty() {
@@ -754,7 +761,7 @@ impl CliDscExecutor<'_> {
             return Err(CoreError::Installer(format!(
                 "vpm delegation exited with status {}: {}",
                 result.code,
-                crate::sanitize_multiline_terminal_text(result.stderr.trim())
+                crate::ui::sanitize_terminal_text(result.stderr.trim())
             )));
         }
         let reboot_required = result.code == 3010;
@@ -802,7 +809,7 @@ fn ospm_installed_version(
         return Err(CoreError::Installer(format!(
             "{provider} could not list installed packages (exit {}): {}",
             output.code,
-            output.stderr.trim()
+            crate::ui::sanitize_terminal_text(output.stderr.trim())
         )));
     }
     if provider == "brew" {

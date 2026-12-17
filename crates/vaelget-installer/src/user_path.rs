@@ -52,6 +52,11 @@ pub fn merge_windows_path_entry_with_env<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
+    if current.chars().any(char::is_control) {
+        return Err(CoreError::Installer(
+            "existing Windows PATH contains control characters".to_owned(),
+        ));
+    }
     let canonical = canonical_bin_dir(bin_dir)?;
     let expanded_canonical =
         normalize_windows_path(&expand_windows_percent_vars(&canonical, &env_lookup));
@@ -277,15 +282,20 @@ fn decode_windows_path_raw(raw: &winreg::RegValue) -> Outcome<String> {
     use winreg::enums::{REG_EXPAND_SZ, REG_SZ};
 
     match raw.vtype {
-        REG_SZ | REG_EXPAND_SZ => Ok(decode_utf16_le(&raw.bytes)),
+        REG_SZ | REG_EXPAND_SZ => decode_windows_path_bytes(&raw.bytes),
         other => Err(CoreError::Installer(format!(
             "refusing unexpected HKCU\\Environment\\Path registry value type ({other:?})"
         ))),
     }
 }
 
-#[cfg(windows)]
-fn decode_utf16_le(bytes: &[u8]) -> String {
+#[cfg(any(windows, test))]
+fn decode_windows_path_bytes(bytes: &[u8]) -> Outcome<String> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err(CoreError::Installer(
+            "refusing malformed HKCU\\Environment\\Path value: odd UTF-16LE byte length".to_owned(),
+        ));
+    }
     let words: Vec<u16> = bytes
         .as_chunks::<2>()
         .0
@@ -293,7 +303,17 @@ fn decode_utf16_le(bytes: &[u8]) -> String {
         .map(|[low, high]| u16::from_le_bytes([*low, *high]))
         .take_while(|&unit| unit != 0)
         .collect();
-    String::from_utf16_lossy(&words)
+    let decoded = String::from_utf16(&words).map_err(|_| {
+        CoreError::Installer(
+            "refusing malformed HKCU\\Environment\\Path value: invalid UTF-16LE".to_owned(),
+        )
+    })?;
+    if decoded.chars().any(char::is_control) {
+        return Err(CoreError::Installer(
+            "refusing HKCU\\Environment\\Path containing control characters".to_owned(),
+        ));
+    }
+    Ok(decoded)
 }
 
 #[cfg(windows)]
@@ -444,6 +464,50 @@ mod tests {
                 "expected rejection for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn merge_rejects_control_characters_in_existing_path() {
+        for bad in [
+            "C:\\Windows\nC:\\Tools",
+            "C:\\Windows\x1b[31m",
+            "C:\\Windows\u{7f}",
+            "C:\\Windows\0C:\\Tools",
+            "C:\\Windows\r\n",
+        ] {
+            let err = merge_windows_path_entry_with_env(bad, BIN, env_var(&[])).unwrap_err();
+            match err {
+                CoreError::Installer(message) => assert_eq!(
+                    message, "existing Windows PATH contains control characters",
+                    "unexpected message for {bad:?}"
+                ),
+                other => panic!("unexpected error for {bad:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn decode_windows_path_bytes_fails_closed_on_malformed_values() {
+        let utf16 = |value: &str| -> Vec<u8> {
+            value
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<u8>>()
+        };
+        assert_eq!(
+            decode_windows_path_bytes(&utf16(r"C:\Tools")).unwrap(),
+            r"C:\Tools"
+        );
+        let mut null_terminated = utf16(r"C:\Tools");
+        null_terminated.extend_from_slice(&[0, 0]);
+        assert_eq!(
+            decode_windows_path_bytes(&null_terminated).unwrap(),
+            r"C:\Tools"
+        );
+        assert!(decode_windows_path_bytes(&[0x41]).is_err());
+        assert!(decode_windows_path_bytes(&[0x00, 0xD8]).is_err());
+        assert!(decode_windows_path_bytes(&utf16("C:\\Tools\n")).is_err());
+        assert!(decode_windows_path_bytes(&utf16("C:\\Tools\x1b")).is_err());
     }
 
     #[test]

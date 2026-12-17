@@ -1005,9 +1005,14 @@ fn resolve_vpm_executable() -> Outcome<Option<PathBuf>> {
     if let Ok(current) = std::env::current_exe()
         && let Some(parent) = current.parent()
     {
-        for name in ["vpm", "vpm.exe"] {
+        let candidates: &[&str] = if cfg!(windows) {
+            &["vpm.exe", "vpm.cmd", "vpm"]
+        } else {
+            &["vpm"]
+        };
+        for name in candidates {
             let candidate = parent.join(name);
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return Ok(Some(candidate));
             }
         }
@@ -1042,7 +1047,7 @@ pub(crate) fn delegate_to_vpm(plan: VpmDelegationPlan) -> Outcome<VpmDelegationR
         return Err(CoreError::Installer(format!(
             "vpm exited with status {}: {}",
             output.status.code().unwrap_or(1),
-            sanitize_multiline_terminal_text(stderr.trim())
+            ui::sanitize_terminal_text(stderr.trim())
         )));
     }
     let mut code = output.status.code().unwrap_or(0);
@@ -1088,6 +1093,12 @@ fn print_vpm_delegation_plan(
     ospm: &OspmTarget,
     op: ProviderOp,
 ) -> Outcome<()> {
+    if cli.root.is_some() {
+        return Err(CoreError::Installer(format!(
+            "cannot delegate OS package manager {}:{} to vpm with --root: it would modify the host OS",
+            ospm.provider, ospm.package
+        )));
+    }
     let plan = plan_vpm_delegation(
         pkg_id,
         ospm.provider.as_str(),
@@ -1213,7 +1224,7 @@ fn complete_ospm_install(
         return Err(CoreError::Installer(format!(
             "vpm delegation exited with status {}: {}",
             result.code,
-            sanitize_multiline_terminal_text(result.stderr.trim())
+            ui::sanitize_terminal_text(result.stderr.trim())
         )));
     }
     if cli.json {
@@ -1318,22 +1329,31 @@ fn report_windows_user_path_notice(capture: Option<WindowsUserPathCapture>, cli:
         return;
     }
     let display = ui::sanitize_terminal_text(&capture.bin_dir.to_string_lossy());
-    if matches!(
-        vaelget_installer::windows_user_path_contains(&capture.bin_dir),
-        Ok(true)
-    ) {
+    let print_added = |cli: &Cli| {
         let level = ui::stdout_color(cli.color);
         println!(
             "{} {display} to user PATH (open a new terminal to pick it up)",
             ui::paint(level, Role::Success, "added", true)
         );
-    } else if let Err(error) = vaelget_installer::ensure_windows_user_path(&capture.bin_dir) {
-        let level = ui::stderr_color(cli.color);
-        let message = ui::sanitize_terminal_text(&error.to_string());
-        eprintln!(
-            "{}: could not add {display} to user PATH: {message}",
-            ui::paint(level, Role::Warning, "warning", true)
-        );
+    };
+    if matches!(
+        vaelget_installer::windows_user_path_contains(&capture.bin_dir),
+        Ok(true)
+    ) {
+        print_added(cli);
+    } else {
+        match vaelget_installer::ensure_windows_user_path(&capture.bin_dir) {
+            Ok(vaelget_installer::WindowsPathStatus::Added) => print_added(cli),
+            Ok(_) => {}
+            Err(error) => {
+                let level = ui::stderr_color(cli.color);
+                let message = ui::sanitize_terminal_text(&error.to_string());
+                eprintln!(
+                    "{}: could not add {display} to user PATH: {message}",
+                    ui::paint(level, Role::Warning, "warning", true)
+                );
+            }
+        }
     }
 }
 

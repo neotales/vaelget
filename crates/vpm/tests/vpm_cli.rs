@@ -236,7 +236,6 @@ fn narrow_terminal_help_wraps_and_indents_continuations() {
     }
 }
 
-#[cfg(unix)]
 fn vget_binary_for_vpm_tests() -> PathBuf {
     use std::process::Command;
     let debug_dir = vpm_bin().parent().unwrap().to_path_buf();
@@ -265,31 +264,66 @@ fn vget_binary_for_vpm_tests() -> PathBuf {
     candidate
 }
 
-#[cfg(unix)]
 fn write_fake_vget(dir: &std::path::Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let script = dir.join("fake-vget");
-    fs::write(
-        &script,
-        "#!/bin/sh\n\
-         {\n\
-           printf 'CHAIN=%s\\n' \"$VAELGET_DELEGATION_CHAIN\"\n\
-           for a in \"$@\"; do printf 'ARG=%s\\n' \"$a\"; done\n\
-         } >> \"$FAKE_VGET_LOG\"\n\
-         has_json=0\n\
-         for a in \"$@\"; do [ \"$a\" = \"--json\" ] && has_json=1; done\n\
-         if [ \"$has_json\" = \"1\" ]; then\n\
-           printf '{\"delegated_to\":\"vmp-fake\",\"code\":0,\"stdout\":\"fake-vget-ok\\n\",\"stderr\":\"\"}\\n'\n\
-         else\n\
-           printf 'fake-vget-ok\\n'\n\
-         fi\n",
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-    script
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("fake-vget.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\n\
+             {\n\
+               printf 'CHAIN=%s\\n' \"$VAELGET_DELEGATION_CHAIN\"\n\
+               for a in \"$@\"; do printf 'ARG=%s\\n' \"$a\"; done\n\
+             } >> \"$FAKE_VGET_LOG\"\n\
+             has_json=0\n\
+             for a in \"$@\"; do [ \"$a\" = \"--json\" ] && has_json=1; done\n\
+             if [ \"$has_json\" = \"1\" ]; then\n\
+               printf '{\"delegated_to\":\"vmp-fake\",\"code\":0,\"stdout\":\"fake-vget-ok\\n\",\"stderr\":\"\"}\\n'\n\
+             else\n\
+               printf 'fake-vget-ok\\n'\n\
+             fi\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        script
+    }
+    #[cfg(windows)]
+    {
+        let script = dir.join("fake-vget.cmd");
+        fs::write(
+            &script,
+            r#"@echo off
+setlocal EnableExtensions EnableDelayedExpansion
+>>"%FAKE_VGET_LOG%" echo CHAIN=!VAELGET_DELEGATION_CHAIN!
+call :fake_vget_log %*
+set "FAKE_VGET_HAS_JSON=0"
+call :fake_vget_check %*
+if "%FAKE_VGET_HAS_JSON%"=="1" (
+  echo {"delegated_to":"vmp-fake","code":0,"stdout":"fake-vget-ok\n","stderr":""}
+) else (
+  echo fake-vget-ok
+)
+exit /b 0
+
+:fake_vget_log
+if "%~1"=="" exit /b 0
+>>"%FAKE_VGET_LOG%" echo ARG=%~1
+shift
+goto fake_vget_log
+
+:fake_vget_check
+if "%~1"=="" exit /b 0
+if "%~1"=="--json" set "FAKE_VGET_HAS_JSON=1"
+shift
+goto fake_vget_check
+"#,
+        )
+        .unwrap();
+        script
+    }
 }
 
-#[cfg(unix)]
 #[test]
 fn vpm_delegates_vget_install_to_built_vget_binary() {
     let tmp = tempdir().unwrap();
@@ -325,16 +359,24 @@ bins = ["tool"]
     fs::create_dir_all(&home).unwrap();
     let sandbox = tmp.path().join("sandbox");
     let result = Command::new(vpm_bin())
+        .current_dir(tmp.path())
         .args(["-y", "--root"])
         .arg(&sandbox)
-        .args(["install", &format!("vget:{}", archive.display())])
+        .args(["install", "vget:tool-1.0.0.vpkg"])
         .env("VAELGET_VGET_BIN", &vget)
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("VAEL_DATA_HOME", home.join("vael-data"))
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .env("APPDATA", home.join("AppData/Roaming"))
         .env("XDG_DATA_HOME", home.join("data"))
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_STATE_HOME", home.join("state"))
         .env("XDG_CACHE_HOME", home.join("cache"))
+        .env("VAELGET_DISABLE_DEFAULT_FEED", "1")
         .env_remove("VAELGET_DELEGATION_CHAIN")
+        .env_remove("VAELGET_PROVIDER")
+        .env_remove("VAELGET_VPM_BIN")
         .output()
         .unwrap();
     assert!(
@@ -349,7 +391,6 @@ bins = ["tool"]
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn vpm_vget_delegation_forwards_args_chain_and_fails_closed() {
     let tmp = tempdir().unwrap();
