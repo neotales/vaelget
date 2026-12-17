@@ -455,8 +455,11 @@ fn resolves_platform_roots_for_all_oses_and_sandbox() {
 #[test]
 fn windows_user_bin_defaults_to_programs_bin_and_honors_xdg_bin_home() {
     let pkg = PackageId::new("neotales/demo").unwrap();
-    let local = PathBuf::from("/win/local");
-    let profile = PathBuf::from("/win/profile");
+    let tmp = tempdir().unwrap();
+    let local = tmp.path().join("win-local");
+    let profile = tmp.path().join("win-profile");
+    let home = tmp.path().join("home-alice");
+    let custom = tmp.path().join("custom-user-bin");
     let bases = PlatformEnvBases {
         local_app_data: Some(local.clone()),
         user_profile: Some(profile.clone()),
@@ -464,10 +467,14 @@ fn windows_user_bin_defaults_to_programs_bin_and_honors_xdg_bin_home() {
     };
     let roots =
         PlatformRoots::resolve(InstallScope::User, TargetOs::Windows, &bases, &pkg, None).unwrap();
-    assert_eq!(roots.get(SafeRoot::Bin), local.join("Programs/bin"));
+    assert_eq!(roots.get(SafeRoot::Bin), local.join("Programs").join("bin"));
     assert_eq!(
         roots.get(SafeRoot::App),
-        local.join("Vaelget/apps/neotales/demo")
+        local
+            .join("Vaelget")
+            .join("apps")
+            .join("neotales")
+            .join("demo")
     );
     assert_eq!(
         PlatformRoots::shims_dir_with_project(
@@ -478,7 +485,7 @@ fn windows_user_bin_defaults_to_programs_bin_and_honors_xdg_bin_home() {
             None
         )
         .unwrap(),
-        local.join("Programs/bin")
+        local.join("Programs").join("bin")
     );
 
     let fallback_bases = PlatformEnvBases {
@@ -495,7 +502,11 @@ fn windows_user_bin_defaults_to_programs_bin_and_honors_xdg_bin_home() {
     .unwrap();
     assert_eq!(
         fallback.get(SafeRoot::Bin),
-        profile.join("AppData/Local/Programs/bin")
+        profile
+            .join("AppData")
+            .join("Local")
+            .join("Programs")
+            .join("bin")
     );
 
     let cwd = std::env::current_dir().unwrap();
@@ -509,11 +520,10 @@ fn windows_user_bin_defaults_to_programs_bin_and_honors_xdg_bin_home() {
         &cwd,
     )
     .unwrap();
-    assert_eq!(resolved.path(), local.join("Programs/bin"));
+    assert_eq!(resolved.path(), local.join("Programs").join("bin"));
 
-    let custom = PathBuf::from("/custom/user-bin");
     let override_bases = PlatformEnvBases {
-        home: Some(PathBuf::from("/home/alice")),
+        home: Some(home.clone()),
         local_app_data: Some(local.clone()),
         user_profile: Some(profile.clone()),
         xdg_bin_home: Some(custom.clone()),
@@ -526,36 +536,21 @@ fn windows_user_bin_defaults_to_programs_bin_and_honors_xdg_bin_home() {
     }
 
     let relative_bases = PlatformEnvBases {
-        home: Some(PathBuf::from("/home/alice")),
+        home: Some(home.clone()),
         local_app_data: Some(local.clone()),
         user_profile: Some(profile),
         xdg_bin_home: Some(PathBuf::from("relative/bin")),
         ..Default::default()
     };
-    assert_eq!(
-        PlatformRoots::resolve(
-            InstallScope::User,
-            TargetOs::Linux,
-            &relative_bases,
-            &pkg,
-            None
-        )
-        .unwrap()
-        .get(SafeRoot::Bin),
-        Path::new("/home/alice/.local/bin")
-    );
-    assert_eq!(
-        PlatformRoots::resolve(
-            InstallScope::User,
-            TargetOs::Macos,
-            &relative_bases,
-            &pkg,
-            None
-        )
-        .unwrap()
-        .get(SafeRoot::Bin),
-        Path::new("/home/alice/.local/bin")
-    );
+    for os in [TargetOs::Linux, TargetOs::Macos] {
+        assert_eq!(
+            PlatformRoots::resolve(InstallScope::User, os, &relative_bases, &pkg, None)
+                .unwrap()
+                .get(SafeRoot::Bin),
+            home.join(".local").join("bin").as_path(),
+            "{os:?}"
+        );
+    }
     assert_eq!(
         PlatformRoots::resolve(
             InstallScope::User,
@@ -566,7 +561,7 @@ fn windows_user_bin_defaults_to_programs_bin_and_honors_xdg_bin_home() {
         )
         .unwrap()
         .get(SafeRoot::Bin),
-        local.join("Programs/bin").as_path()
+        local.join("Programs").join("bin").as_path()
     );
 }
 
