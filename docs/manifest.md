@@ -75,7 +75,7 @@ Downloads existing upstream software (`raw`, `tar`, `tar.gz`, `tar.zst`, `tar.xz
 
 Dependencies are declared as `[[dependencies]]` with package IDs and optional SemVer constraints. Registry installs resolve the transitive DAG before writing files. Upgrades compare the persisted SQLite baseline against the new `DemandsReport` via `DemandsDiff` and require renewed approval if privileged demands increase.
 
-Shared project and multi-version installs live under `$VAEL_DATA_HOME`, `$XDG_DATA_HOME/vael`, or `~/.local/share/vael` (Windows: `%USERPROFILE%\.local\share\vael` with `%LOCALAPPDATA%\vael` fallback) in `installs/vpkg/<scope>/<name>/<version>/`, with project state at `projects/<key>/state.sqlite`. User binaries and active user shims go to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Vaelget\bin`). Project scope writes no project-local binaries, shims, or user shims. Use `vget --project <dir> which`, `exec`, or `env`, or use Vaelhearth.
+Shared project and multi-version installs live under `$VAEL_DATA_HOME`, `$XDG_DATA_HOME/vael`, or `~/.local/share/vael` (Windows: `%USERPROFILE%\.local\share\vael` with `%LOCALAPPDATA%\vael` fallback) in `installs/vpkg/<scope>/<name>/<version>/`, with project state at `projects/<key>/state.sqlite`. User binaries and active user shims go to `$XDG_BIN_HOME` or `~/.local/bin` (Windows: `XDG_BIN_HOME` or `%LOCALAPPDATA%\Programs\bin`, automatically added to the user `PATH`). Project scope writes no project-local binaries, shims, or user shims. Use `vget --project <dir> which`, `exec`, or `env`, or use Vaelhearth.
 
 Privileged operations must be declared upfront in `[demands]`:
 

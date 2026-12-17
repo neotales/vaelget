@@ -808,6 +808,66 @@ fn staging_dir(
         .tempdir_in(root)?)
 }
 
+struct WindowsUserPathCapture {
+    bin_dir: PathBuf,
+    before_absent: bool,
+}
+
+fn prepare_windows_user_path_notice(
+    cli: &Cli,
+    scope: InstallScope,
+    target_os: TargetOs,
+    bases: &PlatformEnvBases,
+    project_root: Option<&Path>,
+) -> Option<WindowsUserPathCapture> {
+    if cli.json
+        || cli.root.is_some()
+        || cli.dry_run
+        || scope != InstallScope::User
+        || target_os != TargetOs::Windows
+        || vaelget_installer::should_skip_modify_path(|key| std::env::var(key).ok())
+    {
+        return None;
+    }
+    let bin_dir =
+        PlatformRoots::shims_dir_with_project(scope, target_os, bases, None, project_root).ok()?;
+    let before_absent = matches!(
+        vaelget_installer::windows_user_path_contains(&bin_dir),
+        Ok(false)
+    );
+    Some(WindowsUserPathCapture {
+        bin_dir,
+        before_absent,
+    })
+}
+
+fn report_windows_user_path_notice(capture: Option<WindowsUserPathCapture>, cli: &Cli) {
+    let Some(capture) = capture else {
+        return;
+    };
+    if !capture.before_absent {
+        return;
+    }
+    let display = ui::sanitize_terminal_text(&capture.bin_dir.to_string_lossy());
+    if matches!(
+        vaelget_installer::windows_user_path_contains(&capture.bin_dir),
+        Ok(true)
+    ) {
+        let level = ui::stdout_color(cli.color);
+        println!(
+            "{} {display} to user PATH (open a new terminal to pick it up)",
+            ui::paint(level, Role::Success, "added", true)
+        );
+    } else if let Err(error) = vaelget_installer::ensure_windows_user_path(&capture.bin_dir) {
+        let level = ui::stderr_color(cli.color);
+        let message = ui::sanitize_terminal_text(&error.to_string());
+        eprintln!(
+            "{}: could not add {display} to user PATH: {message}",
+            ui::paint(level, Role::Warning, "warning", true)
+        );
+    }
+}
+
 fn run(cli: Cli) -> Outcome<ExitCode> {
     let scope: InstallScope = cli.scope.map(Into::into).unwrap_or_else(|| {
         if cli.project.is_some() {
@@ -1194,6 +1254,13 @@ fn run_inner(
                 return Ok(());
             }
             let bases = PlatformEnvBases::from_env();
+            let mut windows_path_capture = prepare_windows_user_path_notice(
+                &cli,
+                scope,
+                target.os,
+                &bases,
+                project_root.as_deref(),
+            );
             let db_path =
                 resolve_state_db_path(scope, &bases, cli.root.as_deref(), project_root.as_deref())?;
             if let Some(parent) = db_path.parent() {
@@ -1217,6 +1284,7 @@ fn run_inner(
                     !*no_activate,
                     cli.force,
                 )?;
+                let wrote_shared_bin = rep.version.active && !rep.version.bins.is_empty();
                 if cli.json {
                     println!(
                         "{}",
@@ -1236,6 +1304,9 @@ fn run_inner(
                         install_dir,
                         rep.version.active
                     );
+                }
+                if wrote_shared_bin {
+                    report_windows_user_path_notice(windows_path_capture.take(), &cli);
                 }
             } else {
                 let rep = if scope == InstallScope::Project {
@@ -1295,6 +1366,12 @@ fn run_inner(
                     )?
                     .1
                 };
+                let wrote_shared_bin = windows_path_capture.as_ref().is_some_and(|capture| {
+                    rep.artifacts.iter().any(|artifact| {
+                        artifact.kind == "bin"
+                            && Path::new(&artifact.path).parent() == Some(capture.bin_dir.as_path())
+                    })
+                });
                 if cli.json {
                     println!(
                         "{}",
@@ -1312,6 +1389,9 @@ fn run_inner(
                         ui::paint(level, Role::Version, &pkg_version, false),
                         rep.artifacts.len()
                     );
+                }
+                if wrote_shared_bin {
+                    report_windows_user_path_notice(windows_path_capture.take(), &cli);
                 }
             }
             Ok(())
@@ -1757,6 +1837,14 @@ fn run_inner(
                         return Ok(());
                     }
 
+                    let mut windows_path_capture = prepare_windows_user_path_notice(
+                        &cli,
+                        scope,
+                        target.os,
+                        &bases,
+                        project_root.as_deref(),
+                    );
+
                     for (dep_staging, dep_compiled, was_explicit) in prepared_dependencies {
                         let version = &dep_compiled.plan.version;
                         let roots = if scope == InstallScope::Project {
@@ -1840,6 +1928,10 @@ fn run_inner(
                                 sbs.version.active
                             );
                         }
+                        let wrote_shared_bin = sbs.version.active && !sbs.version.bins.is_empty();
+                        if wrote_shared_bin {
+                            report_windows_user_path_notice(windows_path_capture.take(), &cli);
+                        }
                     } else {
                         let roots = if scope == InstallScope::Project {
                             PlatformRoots::resolve_versioned_with_project(
@@ -1906,6 +1998,17 @@ fn run_inner(
                                 ui::paint(level, Role::Version, &pkg_version, false),
                                 report.artifacts.len()
                             );
+                        }
+                        let wrote_shared_bin =
+                            windows_path_capture.as_ref().is_some_and(|capture| {
+                                report.artifacts.iter().any(|artifact| {
+                                    artifact.kind == "bin"
+                                        && Path::new(&artifact.path).parent()
+                                            == Some(capture.bin_dir.as_path())
+                                })
+                            });
+                        if wrote_shared_bin {
+                            report_windows_user_path_notice(windows_path_capture.take(), &cli);
                         }
                     }
                     Ok(())
@@ -2013,6 +2116,13 @@ fn run_inner(
             };
             validate_filename(&ver)?;
             let bases = PlatformEnvBases::from_env();
+            let mut windows_path_capture = prepare_windows_user_path_notice(
+                &cli,
+                scope,
+                target.os,
+                &bases,
+                project_root.as_deref(),
+            );
             let db_path =
                 resolve_state_db_path(scope, &bases, cli.root.as_deref(), project_root.as_deref())?;
             let mut store = StateStore::open(&db_path)?;
@@ -2042,6 +2152,9 @@ fn run_inner(
                     active.scope.display_label(),
                     active.bins.join(", ")
                 );
+            }
+            if windows_path_capture.is_some() && !active.bins.is_empty() {
+                report_windows_user_path_notice(windows_path_capture.take(), &cli);
             }
             Ok(())
         }

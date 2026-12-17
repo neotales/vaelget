@@ -97,7 +97,7 @@ pub fn resolve_bin_root(
             }
             (InstallScope::Global, BinRootPlatform::Unix { .. }) => PathBuf::from("/usr/local/bin"),
             (InstallScope::User, BinRootPlatform::Windows { local_app_data, .. }) => {
-                required_base(local_app_data)?.join("Vaelget/bin")
+                required_base(local_app_data)?.join("Programs").join("bin")
             }
             (InstallScope::Global, BinRootPlatform::Windows { program_data, .. }) => {
                 required_base(program_data)?.join("Vaelget/bin")
@@ -158,6 +158,27 @@ fn required_base(base: Option<&Path>) -> Outcome<&Path> {
         .ok_or_else(|| invalid("bin root requires a platform base or explicit override"))
 }
 
+fn windows_local_app_data(bases: &PlatformEnvBases) -> Outcome<PathBuf> {
+    if let Some(local) = bases
+        .local_app_data
+        .as_deref()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        return Ok(local.to_path_buf());
+    }
+    if let Some(base) = bases
+        .user_profile
+        .as_deref()
+        .or(bases.home.as_deref())
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        return Ok(base.join("AppData").join("Local"));
+    }
+    Err(invalid(
+        "bin root requires a platform base or explicit override",
+    ))
+}
+
 /// Injected OS environment directories used to compute safe installation roots.
 #[derive(Clone, Debug, Default)]
 pub struct PlatformEnvBases {
@@ -173,6 +194,8 @@ pub struct PlatformEnvBases {
     pub xdg_cache_home: Option<PathBuf>,
     /// `XDG_STATE_HOME` (Linux).
     pub xdg_state_home: Option<PathBuf>,
+    /// XDG_BIN_HOME (Linux / macOS / Windows shared user bin override).
+    pub xdg_bin_home: Option<PathBuf>,
     /// `XDG_RUNTIME_DIR` (Linux).
     pub xdg_runtime_dir: Option<PathBuf>,
     /// `XDG_DESKTOP_DIR` from env or `user-dirs.dirs` (Linux).
@@ -287,6 +310,7 @@ impl PlatformEnvBases {
         let xdg_config_home = abs_env_path("XDG_CONFIG_HOME");
         let xdg_cache_home = abs_env_path("XDG_CACHE_HOME");
         let xdg_state_home = abs_env_path("XDG_STATE_HOME");
+        let xdg_bin_home = abs_env_path("XDG_BIN_HOME");
         let xdg_runtime_dir = abs_env_path("XDG_RUNTIME_DIR");
         let xdg_desktop_dir = abs_env_path("XDG_DESKTOP_DIR").or_else(|| {
             let h = home.as_deref()?;
@@ -301,6 +325,7 @@ impl PlatformEnvBases {
             xdg_config_home,
             xdg_cache_home,
             xdg_state_home,
+            xdg_bin_home,
             xdg_runtime_dir,
             xdg_desktop_dir,
             xdg_data_dirs: abs_env_path_list("XDG_DATA_DIRS"),
@@ -460,10 +485,13 @@ impl PlatformRoots {
             (_, InstallScope::Project) => unreachable!("handled above"),
             (TargetOs::Linux | TargetOs::Any, InstallScope::User) => {
                 let xdg = bases.xdg_paths()?;
-                roots.insert(
-                    SafeRoot::Bin,
-                    required_base(bases.home.as_deref())?.join(".local/bin"),
-                );
+                let bin = match abs_path_opt(&bases.xdg_bin_home) {
+                    Some(path) => path,
+                    None => required_base(bases.home.as_deref())?
+                        .join(".local")
+                        .join("bin"),
+                };
+                roots.insert(SafeRoot::Bin, bin);
                 roots.insert(
                     SafeRoot::App,
                     pkg.join_relative(&xdg.data_home.join("vaelget/apps")),
@@ -537,7 +565,11 @@ impl PlatformRoots {
             (TargetOs::Macos, InstallScope::User) => {
                 let home = required_base(bases.home.as_deref())?;
                 let app_support = home.join("Library/Application Support");
-                roots.insert(SafeRoot::Bin, home.join(".local/bin"));
+                let bin = match abs_path_opt(&bases.xdg_bin_home) {
+                    Some(path) => path,
+                    None => home.join(".local").join("bin"),
+                };
+                roots.insert(SafeRoot::Bin, bin);
                 roots.insert(
                     SafeRoot::App,
                     pkg.join_relative(&app_support.join("vaelget/apps")),
@@ -621,19 +653,21 @@ impl PlatformRoots {
                 );
             }
             (TargetOs::Windows, InstallScope::User) => {
-                let local = required_base(bases.local_app_data.as_deref())?;
-                let roaming = bases.app_data.as_deref().unwrap_or(local);
+                let local = windows_local_app_data(bases)?;
+                let roaming = bases.app_data.as_deref().unwrap_or(&local);
                 let desktop = bases
                     .user_profile
                     .as_ref()
                     .map(|u| u.join("Desktop"))
                     .unwrap_or_else(|| local.join("Vaelget/desktop"));
-                roots.insert(SafeRoot::Bin, local.join("Vaelget/bin"));
+                let bin = abs_path_opt(&bases.xdg_bin_home)
+                    .unwrap_or_else(|| local.join("Programs").join("bin"));
+                roots.insert(SafeRoot::Bin, bin);
                 roots.insert(
                     SafeRoot::App,
                     pkg.join_relative(&local.join("Vaelget/apps")),
                 );
-                roots.insert(SafeRoot::Data, pkg.join_relative(local));
+                roots.insert(SafeRoot::Data, pkg.join_relative(&local));
                 roots.insert(SafeRoot::Config, pkg.join_relative(roaming));
                 roots.insert(
                     SafeRoot::Cache,
@@ -705,6 +739,12 @@ impl PlatformRoots {
     /// Returns the resolved directory for `root`.
     pub fn get(&self, root: SafeRoot) -> &Path {
         &self.roots[&root]
+    }
+
+    /// Returns true when these roots describe a version-isolated installation.
+    #[must_use]
+    pub fn is_versioned(&self) -> bool {
+        self.install_dir.is_some()
     }
 
     /// Returns the versioned installation root (`<installs>/<scope>/<name>/<version>`) when resolved

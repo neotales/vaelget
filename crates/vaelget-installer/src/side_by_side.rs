@@ -3,7 +3,8 @@
 //!
 //! Each version installs isolated under `<installs>/<package-id>/<version>/`,
 //! with active binary shims projected into the scope's shared `SafeRoot::Bin`
-//! (`~/.local/bin`, `/usr/local/bin`, `%LOCALAPPDATA%\Vaelget\bin`, etc.).
+//! (`$XDG_BIN_HOME` or `~/.local/bin`, `/usr/local/bin`,
+//! `%LOCALAPPDATA%\Programs\bin`, etc.).
 #![forbid(unsafe_code)]
 
 use std::cmp::Ordering;
@@ -428,6 +429,13 @@ pub fn activate_version_with_project<J: InstallJournal>(
     }
 
     journal.set_active_version(id, version, scope)?;
+    if scope == InstallScope::User
+        && sandbox_root.is_none()
+        && target_os == TargetOs::Windows
+        && !target.bins.is_empty()
+    {
+        let _ = crate::user_path::ensure_windows_user_path(&shim_dir);
+    }
     journal
         .get_version(id, version, scope)?
         .ok_or_else(|| CoreError::Installer("activated version record vanished".to_owned()))

@@ -85,7 +85,7 @@ The third class accepts `defaults.scope` only when it is `user` or `global`. It 
 
 Project packages use the shared store. The data root is `$VAEL_DATA_HOME`, then `$XDG_DATA_HOME/vael`, then `~/.local/share/vael` on Linux and macOS. Windows uses `%USERPROFILE%\.local\share\vael`, then `%LOCALAPPDATA%\vael`.
 
-Versioned packages live at `installs/vpkg/<scope>/<name>/<version>/`. Project state lives at `projects/<key>/state.sqlite`. Project scope does not write project-local binaries or modify `~/.local/bin`. User binaries and active user-version shims go in `~/.local/bin` on Linux and macOS, or `%LOCALAPPDATA%\Vaelget\bin` on Windows.
+Versioned packages live at `installs/vpkg/<scope>/<name>/<version>/`. Project state lives at `projects/<key>/state.sqlite`. Project scope does not write project-local binaries or modify `~/.local/bin`. User binaries and active user-version shims go in `$XDG_BIN_HOME` or `~/.local/bin` on Linux and macOS, or `XDG_BIN_HOME` or `%LOCALAPPDATA%\Programs\bin` on Windows (automatically added to the user `PATH`).
 
 `vget --project <dir> env` outputs validated active package `PATH` entries and managed package environment variables (`set`, `default`, `prepend_path`, and `append_path`) for `bash`, `zsh`, `fish`, `powershell`, and `nushell`. With `--json`, it returns `path_entries`, `env`, and `env_ops` entries carrying `key`, `op`, `value`, and `source_package` (the package file slug `p<scope-len>-<scope>-<name>`). `vget --project <dir> exec` also applies the resolved managed environment variables and `PATH` entries to the child process:
 

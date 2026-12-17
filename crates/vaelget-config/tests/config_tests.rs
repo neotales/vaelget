@@ -1,6 +1,6 @@
 //! Integration tests for `vaelget-config` bundle/neoenv parsing and roots.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 
 use vaelget_config::{
@@ -450,6 +450,146 @@ fn resolves_platform_roots_for_all_oses_and_sandbox() {
     )
     .unwrap();
     assert_eq!(bin.path(), home.join(".local/bin"));
+}
+
+#[test]
+fn windows_user_bin_defaults_to_programs_bin_and_honors_xdg_bin_home() {
+    let pkg = PackageId::new("neotales/demo").unwrap();
+    let local = PathBuf::from("/win/local");
+    let profile = PathBuf::from("/win/profile");
+    let bases = PlatformEnvBases {
+        local_app_data: Some(local.clone()),
+        user_profile: Some(profile.clone()),
+        ..Default::default()
+    };
+    let roots =
+        PlatformRoots::resolve(InstallScope::User, TargetOs::Windows, &bases, &pkg, None).unwrap();
+    assert_eq!(roots.get(SafeRoot::Bin), local.join("Programs/bin"));
+    assert_eq!(
+        roots.get(SafeRoot::App),
+        local.join("Vaelget/apps/neotales/demo")
+    );
+    assert_eq!(
+        PlatformRoots::shims_dir_with_project(
+            InstallScope::User,
+            TargetOs::Windows,
+            &bases,
+            None,
+            None
+        )
+        .unwrap(),
+        local.join("Programs/bin")
+    );
+
+    let fallback_bases = PlatformEnvBases {
+        user_profile: Some(profile.clone()),
+        ..Default::default()
+    };
+    let fallback = PlatformRoots::resolve(
+        InstallScope::User,
+        TargetOs::Windows,
+        &fallback_bases,
+        &pkg,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        fallback.get(SafeRoot::Bin),
+        profile.join("AppData/Local/Programs/bin")
+    );
+
+    let cwd = std::env::current_dir().unwrap();
+    let resolved = resolve_bin_root(
+        InstallScope::User,
+        BinRootOverrides::default(),
+        BinRootPlatform::Windows {
+            local_app_data: Some(&local),
+            program_data: None,
+        },
+        &cwd,
+    )
+    .unwrap();
+    assert_eq!(resolved.path(), local.join("Programs/bin"));
+
+    let custom = PathBuf::from("/custom/user-bin");
+    let override_bases = PlatformEnvBases {
+        home: Some(PathBuf::from("/home/alice")),
+        local_app_data: Some(local.clone()),
+        user_profile: Some(profile.clone()),
+        xdg_bin_home: Some(custom.clone()),
+        ..Default::default()
+    };
+    for os in [TargetOs::Linux, TargetOs::Macos, TargetOs::Windows] {
+        let roots =
+            PlatformRoots::resolve(InstallScope::User, os, &override_bases, &pkg, None).unwrap();
+        assert_eq!(roots.get(SafeRoot::Bin), custom.as_path(), "{os:?}");
+    }
+
+    let relative_bases = PlatformEnvBases {
+        home: Some(PathBuf::from("/home/alice")),
+        local_app_data: Some(local.clone()),
+        user_profile: Some(profile),
+        xdg_bin_home: Some(PathBuf::from("relative/bin")),
+        ..Default::default()
+    };
+    assert_eq!(
+        PlatformRoots::resolve(
+            InstallScope::User,
+            TargetOs::Linux,
+            &relative_bases,
+            &pkg,
+            None
+        )
+        .unwrap()
+        .get(SafeRoot::Bin),
+        Path::new("/home/alice/.local/bin")
+    );
+    assert_eq!(
+        PlatformRoots::resolve(
+            InstallScope::User,
+            TargetOs::Macos,
+            &relative_bases,
+            &pkg,
+            None
+        )
+        .unwrap()
+        .get(SafeRoot::Bin),
+        Path::new("/home/alice/.local/bin")
+    );
+    assert_eq!(
+        PlatformRoots::resolve(
+            InstallScope::User,
+            TargetOs::Windows,
+            &relative_bases,
+            &pkg,
+            None
+        )
+        .unwrap()
+        .get(SafeRoot::Bin),
+        local.join("Programs/bin").as_path()
+    );
+}
+
+#[test]
+fn is_versioned_distinguishes_plain_and_versioned_roots() {
+    let pkg = PackageId::new("neotales/demo").unwrap();
+    let bases = PlatformEnvBases {
+        home: Some(PathBuf::from("/home/alice")),
+        ..Default::default()
+    };
+    let plain =
+        PlatformRoots::resolve(InstallScope::User, TargetOs::Linux, &bases, &pkg, None).unwrap();
+    assert!(!plain.is_versioned());
+    let versioned = PlatformRoots::resolve_versioned(
+        InstallScope::User,
+        TargetOs::Linux,
+        &bases,
+        &pkg,
+        "1.2.3",
+        Some(Path::new("/tmp/vget-sbs")),
+    )
+    .unwrap();
+    assert!(versioned.is_versioned());
 }
 
 #[test]

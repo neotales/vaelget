@@ -21,6 +21,7 @@ pub mod registry;
 pub mod safety;
 pub mod service;
 pub mod side_by_side;
+pub mod user_path;
 pub mod xdg;
 
 use std::collections::BTreeSet;
@@ -60,6 +61,10 @@ pub use crate::side_by_side::{
     commit_compiled_side_by_side, commit_compiled_side_by_side_with_project,
     install_binary_side_by_side, install_binary_side_by_side_with_project, install_side_by_side,
     strip_dir_from_path, uninstall_version, uninstall_version_with_project,
+};
+pub use crate::user_path::{
+    WindowsPathStatus, ensure_windows_user_path, merge_windows_path_entry,
+    merge_windows_path_entry_with_env, should_skip_modify_path, windows_user_path_contains,
 };
 pub use vaelget_env::{ProjectEnvPaths, resolve_project_env_paths};
 pub use vaelget_env::{
@@ -1578,6 +1583,19 @@ where
         }
         journal.rollback();
         return Err(err);
+    }
+
+    if opts.scope == InstallScope::User
+        && !opts.sandboxed
+        && opts.target_os == TargetOs::Windows
+        && opts.shared_slot_dir.is_none()
+        && !roots.is_versioned()
+        && journal.artifacts.iter().any(|artifact| {
+            artifact.kind == "bin"
+                && Path::new(&artifact.path).parent() == Some(roots.get(SafeRoot::Bin))
+        })
+    {
+        let _ = crate::user_path::ensure_windows_user_path(roots.get(SafeRoot::Bin));
     }
 
     Ok(InstallReport {

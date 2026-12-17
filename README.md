@@ -76,7 +76,7 @@ vget --root /tmp/sandbox install /tmp/hello.vpkg
 | Scope | Linux | macOS | Windows |
 | --- | --- | --- | --- |
 | `project` | Shared store under `$VAEL_DATA_HOME`, `$XDG_DATA_HOME/vael`, or `~/.local/share/vael` | Shared store under `$VAEL_DATA_HOME`, `$XDG_DATA_HOME/vael`, or `~/.local/share/vael` | Shared store under `%USERPROFILE%\.local\share\vael`, falling back to `%LOCALAPPDATA%\vael` |
-| `user` | Shared store, with binaries and active version shims in `~/.local/bin` | Shared store, with binaries and active version shims in `~/.local/bin` | Shared store, with binaries and active version shims in `%LOCALAPPDATA%\Vaelget\bin` |
+| `user` | Shared store, with binaries and active version shims in `$XDG_BIN_HOME` or `~/.local/bin` | Shared store, with binaries and active version shims in `$XDG_BIN_HOME` or `~/.local/bin` | Shared store, with binaries and active version shims in `XDG_BIN_HOME` or `%LOCALAPPDATA%\Programs\bin` (automatically added to the user `PATH`) |
 | `machine` | Installer-managed system locations | Installer-managed system locations | Installer-managed system locations |
 
 Versioned packages live in `installs/vpkg/<scope>/<name>/<version>/`. Package IDs are scoped `<scope>/<name>`; short aliases are only usable when approved by the active feed. Project state lives in `projects/<key>/state.sqlite`. Project scope does not write binaries into the project or user bin directory. Use `vget --project <dir> env` or `vget --project <dir> exec <command>` to activate installed project tools. [Vaelhearth](https://github.com/neotales/vaelhearth) can also activate them.
