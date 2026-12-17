@@ -2,16 +2,17 @@
 
 use std::sync::{Arc, Mutex};
 
-use neotales_ospm_core::{ActionOptions, Install, List, PackageName, QueryOptions, Search};
+use neotales_ospm_core::{ActionOptions, Install, List, PackageName, QueryOptions, Search, Update};
 use vaelget_core::{InstallScope, TargetOs};
 use vaelget_ospm::{
-    AdapterError, Apt, Aur, AurRpcTransport, Brew, CancellationToken, Cargo, Chocolatey, Dnf,
-    DotnetTool, ExecutableProbe, Flatpak, FreeBsdPorts, Go, Invocation, MacPorts, Pacman, Pnpm,
-    PortOrigin, ProcessError, ProcessEvent, ProcessRunner, ProviderContext, ProviderOp, Scoop,
-    SystemRunner, Winget, Yum, aur_upstream, cabal_cli, chocolatey_cli, composer_cli, dnf_cli,
-    execute_operation, flatpak_cli, flatpak_native, gem_cli, jbang_cli, list_providers,
-    luarocks_cli, mint_cli, mix_escript, plan_invocation_with_ctx, provider_supported_scopes,
-    rpm_native, rv_tool, scoop_cli, uv_tool, validate_provider_scope, win_installer, winget_cli,
+    AdapterError, Apt, Aur, AurRpcTransport, Brew, CancellationToken, Cargo, Chocolatey,
+    DEFAULT_WINGET_STORE, Dnf, DotnetTool, ExecutableProbe, Flatpak, FreeBsdPorts, Go, Invocation,
+    MacPorts, Pacman, Pnpm, PortOrigin, ProcessError, ProcessEvent, ProcessRunner, ProviderContext,
+    ProviderOp, Scoop, SystemRunner, Winget, Yum, aur_upstream, cabal_cli, chocolatey_cli,
+    composer_cli, default_provider_for_os, dnf_cli, execute_operation, execute_operation_with_ctx,
+    flatpak_cli, flatpak_native, gem_cli, jbang_cli, list_providers, luarocks_cli, mint_cli,
+    mix_escript, plan_invocation_with_ctx, provider_supported_scopes, rpm_native, rv_tool,
+    scoop_cli, uv_tool, validate_provider_scope, validate_winget_store, win_installer, winget_cli,
     winget_native, yum_cli,
 };
 
@@ -279,6 +280,7 @@ fn plans_dotnet_macports_and_freebsd_ports() {
         &ProviderContext {
             scope: None,
             exact_version: Some("2.1.7".to_owned()),
+            source: None,
         },
     )
     .unwrap();
@@ -377,6 +379,7 @@ fn plans_language_tool_providers_and_aliases() {
         &ProviderContext {
             scope: None,
             exact_version: Some("0.8.0".to_owned()),
+            source: None,
         },
     )
     .unwrap();
@@ -390,6 +393,7 @@ fn plans_language_tool_providers_and_aliases() {
         &ProviderContext {
             scope: Some(InstallScope::User),
             exact_version: Some("2.6.1".to_owned()),
+            source: None,
         },
     )
     .unwrap();
@@ -479,6 +483,7 @@ fn plans_language_tool_providers_and_aliases() {
         &ProviderContext {
             scope: Some(InstallScope::User),
             exact_version: None,
+            source: None,
         },
     )
     .unwrap();
@@ -546,6 +551,7 @@ fn vget_provider_normalizes_validates_scopes_and_plans_argv() {
         &ProviderContext {
             scope: Some(InstallScope::User),
             exact_version: Some("1.2.3".to_owned()),
+            source: None,
         },
     )
     .unwrap();
@@ -562,6 +568,7 @@ fn vget_provider_normalizes_validates_scopes_and_plans_argv() {
         &ProviderContext {
             scope: Some(InstallScope::Global),
             exact_version: None,
+            source: None,
         },
     )
     .unwrap();
@@ -602,4 +609,273 @@ fn vget_provider_normalizes_validates_scopes_and_plans_argv() {
     ));
     assert!(plan_invocation("vget", ProviderOp::Install, Some("")).is_err());
     assert!(plan_invocation("vget", ProviderOp::Install, Some("--evil")).is_err());
+}
+
+#[test]
+fn default_provider_for_os_selects_per_platform_manager() {
+    assert_eq!(
+        default_provider_for_os(TargetOs::Windows, &FakeProbe(&[])),
+        Some("winget")
+    );
+    assert_eq!(
+        default_provider_for_os(TargetOs::Macos, &FakeProbe(&["brew"])),
+        Some("brew")
+    );
+    assert_eq!(
+        default_provider_for_os(TargetOs::Macos, &FakeProbe(&["port"])),
+        Some("macports")
+    );
+    assert_eq!(
+        default_provider_for_os(TargetOs::Macos, &FakeProbe(&[])),
+        Some("brew")
+    );
+    assert_eq!(
+        default_provider_for_os(TargetOs::Linux, &FakeProbe(&["apt-get"])),
+        Some("apt")
+    );
+    // Linux preference order: apt before dnf when both are present.
+    assert_eq!(
+        default_provider_for_os(TargetOs::Linux, &FakeProbe(&["dnf", "apt-get"])),
+        Some("apt")
+    );
+    assert_eq!(
+        default_provider_for_os(TargetOs::Linux, &FakeProbe(&["dnf"])),
+        Some("dnf")
+    );
+    assert_eq!(
+        default_provider_for_os(TargetOs::Linux, &FakeProbe(&["pacman"])),
+        Some("pacman")
+    );
+    assert_eq!(
+        default_provider_for_os(TargetOs::Linux, &FakeProbe(&["yum"])),
+        Some("yum")
+    );
+    assert_eq!(
+        default_provider_for_os(TargetOs::Linux, &FakeProbe(&["brew"])),
+        Some("brew")
+    );
+    assert_eq!(
+        default_provider_for_os(TargetOs::Linux, &FakeProbe(&["flatpak"])),
+        Some("flatpak")
+    );
+    assert_eq!(
+        default_provider_for_os(TargetOs::Linux, &FakeProbe(&[])),
+        None
+    );
+    assert_eq!(
+        default_provider_for_os(TargetOs::Any, &FakeProbe(&["apt-get"])),
+        None
+    );
+}
+
+#[test]
+fn winget_source_defaults_to_winget_and_validates_overrides() {
+    assert_eq!(DEFAULT_WINGET_STORE, "winget");
+    assert_eq!(
+        validate_winget_store("  msstore  ").unwrap(),
+        Some("msstore".to_owned())
+    );
+    assert_eq!(validate_winget_store("*").unwrap(), None);
+    assert_eq!(validate_winget_store("ALL").unwrap(), None);
+    let too_long = "a".repeat(65);
+    for bad in [
+        "",
+        "   ",
+        "--bad",
+        "a b",
+        "wing\net",
+        "winget;rm",
+        "bad/store",
+        too_long.as_str(),
+    ] {
+        assert!(validate_winget_store(bad).is_err(), "accepted {bad:?}");
+        assert!(
+            plan_invocation_with_ctx(
+                "winget",
+                ProviderOp::Install,
+                Some("jqlang.jq"),
+                &ProviderContext {
+                    source: Some(bad.to_owned()),
+                    ..Default::default()
+                },
+            )
+            .is_err(),
+            "planned with invalid store {bad:?}"
+        );
+    }
+
+    for (op, target) in [
+        (ProviderOp::Install, Some("jqlang.jq")),
+        (ProviderOp::Update, Some("jqlang.jq")),
+        (ProviderOp::Search, Some("jq")),
+    ] {
+        let plan =
+            plan_invocation_with_ctx("winget", op, target, &ProviderContext::default()).unwrap();
+        assert!(
+            plan.args.windows(2).any(|w| w == ["--source", "winget"]),
+            "{op:?}: {:?}",
+            plan.args
+        );
+    }
+
+    let msstore = plan_invocation_with_ctx(
+        "winget",
+        ProviderOp::Install,
+        Some("jqlang.jq"),
+        &ProviderContext {
+            source: Some("msstore".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        msstore
+            .args
+            .windows(2)
+            .any(|w| w == ["--source", "msstore"])
+    );
+
+    for wildcard in ["all", "*"] {
+        let plan = plan_invocation_with_ctx(
+            "winget",
+            ProviderOp::Install,
+            Some("jqlang.jq"),
+            &ProviderContext {
+                source: Some(wildcard.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            !plan.args.iter().any(|a| a == "--source"),
+            "{wildcard}: {:?}",
+            plan.args
+        );
+    }
+
+    for op in [ProviderOp::Remove, ProviderOp::List, ProviderOp::Refresh] {
+        let target = match op {
+            ProviderOp::Remove => Some("jqlang.jq"),
+            _ => None,
+        };
+        let plan =
+            plan_invocation_with_ctx("winget", op, target, &ProviderContext::default()).unwrap();
+        assert!(!plan.args.iter().any(|a| a == "--source"), "{op:?}");
+    }
+}
+
+#[test]
+fn winget_adapter_applies_default_source_and_override() {
+    let runner = Arc::new(MockRunner::new("Name Version\n---- -------\njq 1.7\n"));
+    let winget = Winget::with_runner("winget", runner.clone());
+    winget
+        .install(&PackageName::new("jqlang.jq").unwrap())
+        .unwrap();
+    let calls = runner.take_calls();
+    assert!(
+        calls[0]
+            .args
+            .windows(2)
+            .any(|w| w == ["--source", "winget"]),
+        "{:?}",
+        calls[0].args
+    );
+
+    let runner = Arc::new(MockRunner::new(""));
+    let winget = Winget::with_runner("winget", runner.clone()).with_source(Some("msstore".into()));
+    winget
+        .install(&PackageName::new("jqlang.jq").unwrap())
+        .unwrap();
+    let calls = runner.take_calls();
+    assert!(
+        calls[0]
+            .args
+            .windows(2)
+            .any(|w| w == ["--source", "msstore"]),
+        "{:?}",
+        calls[0].args
+    );
+
+    let runner = Arc::new(MockRunner::new(""));
+    execute_operation_with_ctx(
+        "winget",
+        ProviderOp::Install,
+        Some("jqlang.jq"),
+        &ProviderContext::default(),
+        runner.clone(),
+    )
+    .unwrap();
+    let calls = runner.take_calls();
+    assert!(
+        calls[0]
+            .args
+            .windows(2)
+            .any(|w| w == ["--source", "winget"]),
+        "{:?}",
+        calls[0].args
+    );
+
+    let runner = Arc::new(MockRunner::new(""));
+    execute_operation_with_ctx(
+        "winget",
+        ProviderOp::Install,
+        Some("jqlang.jq"),
+        &ProviderContext {
+            source: Some("msstore".into()),
+            ..Default::default()
+        },
+        runner.clone(),
+    )
+    .unwrap();
+    let calls = runner.take_calls();
+    assert!(
+        calls[0]
+            .args
+            .windows(2)
+            .any(|w| w == ["--source", "msstore"]),
+        "{:?}",
+        calls[0].args
+    );
+
+    // Update and search through the adapter also carry the default source.
+    let runner = Arc::new(MockRunner::new("Name Version\n---- -------\njq 1.7\n"));
+    let winget = Winget::with_runner("winget", runner.clone());
+    winget
+        .update(&PackageName::new("jqlang.jq").unwrap())
+        .unwrap();
+    winget.search("jq", &QueryOptions::default()).unwrap();
+    let calls = runner.take_calls();
+    assert_eq!(calls.len(), 2);
+    for call in &calls {
+        assert!(
+            call.args.windows(2).any(|w| w == ["--source", "winget"]),
+            "{:?}",
+            call.args
+        );
+    }
+
+    // Invalid store fails closed before running any process.
+    let runner = Arc::new(MockRunner::new(""));
+    assert!(
+        execute_operation_with_ctx(
+            "winget",
+            ProviderOp::Install,
+            Some("jqlang.jq"),
+            &ProviderContext {
+                source: Some("--bad".into()),
+                ..Default::default()
+            },
+            runner.clone(),
+        )
+        .is_err()
+    );
+    assert!(runner.take_calls().is_empty());
+
+    let runner = Arc::new(MockRunner::new(""));
+    let bad = Winget::with_runner("winget", runner.clone()).with_source(Some("a b".into()));
+    assert!(
+        bad.install(&PackageName::new("jqlang.jq").unwrap())
+            .is_err()
+    );
+    assert!(runner.take_calls().is_empty());
 }

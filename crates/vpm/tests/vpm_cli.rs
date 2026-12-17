@@ -523,3 +523,206 @@ fn vpm_vget_delegation_forwards_args_chain_and_fails_closed() {
         String::from_utf8_lossy(&apply.stdout)
     );
 }
+
+#[test]
+fn vpm_defaults_os_driver_and_winget_store_with_precedence() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("root");
+
+    // 1. No `-D` and no `<driver>:` prefix: OS default resolves without error.
+    let default_out = Command::new(vpm_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["--dry-run", "install", "jq"])
+        .env_remove("VPM_DRIVER")
+        .env_remove("VPM_WINGET_STORE")
+        .output()
+        .unwrap();
+    assert!(
+        default_out.status.success(),
+        "OS default failed: {}",
+        String::from_utf8_lossy(&default_out.stderr)
+    );
+    let default_stdout = String::from_utf8_lossy(&default_out.stdout);
+    assert!(
+        default_stdout.contains("[dry-run]") && default_stdout.contains("jq"),
+        "{default_stdout}"
+    );
+
+    // 2. `VPM_DRIVER=winget` defaults to `--source winget`.
+    let winget_out = Command::new(vpm_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["--dry-run", "install", "jqlang.jq"])
+        .env("VPM_DRIVER", "winget")
+        .env_remove("VPM_WINGET_STORE")
+        .output()
+        .unwrap();
+    assert!(
+        winget_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&winget_out.stderr)
+    );
+    let winget_stdout = String::from_utf8_lossy(&winget_out.stdout);
+    assert!(winget_stdout.contains("--source winget"), "{winget_stdout}");
+
+    // 3. `VPM_WINGET_STORE` overrides the default store.
+    let store_out = Command::new(vpm_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["--dry-run", "install", "jqlang.jq"])
+        .env("VPM_DRIVER", "winget")
+        .env("VPM_WINGET_STORE", "msstore")
+        .output()
+        .unwrap();
+    assert!(
+        store_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&store_out.stderr)
+    );
+    let store_stdout = String::from_utf8_lossy(&store_out.stdout);
+    assert!(store_stdout.contains("--source msstore"), "{store_stdout}");
+
+    // 4. `[vpm]` in config.toml under `--root` sets driver and store.
+    fs::create_dir_all(root.join("user")).unwrap();
+    fs::write(
+        root.join("user/config.toml"),
+        r#"
+version = 1
+[vpm]
+default_driver = "winget"
+winget_store = "msstore"
+"#,
+    )
+    .unwrap();
+
+    let cfg_out = Command::new(vpm_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["--dry-run", "install", "jqlang.jq"])
+        .env_remove("VPM_DRIVER")
+        .env_remove("VPM_WINGET_STORE")
+        .output()
+        .unwrap();
+    assert!(
+        cfg_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&cfg_out.stderr)
+    );
+    let cfg_stdout = String::from_utf8_lossy(&cfg_out.stdout);
+    assert!(cfg_stdout.contains("winget install"), "{cfg_stdout}");
+    assert!(cfg_stdout.contains("--source msstore"), "{cfg_stdout}");
+
+    // 5. Env vars override config.toml values.
+    let store_override = Command::new(vpm_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["--dry-run", "install", "jqlang.jq"])
+        .env_remove("VPM_DRIVER")
+        .env("VPM_WINGET_STORE", "winget")
+        .output()
+        .unwrap();
+    assert!(store_override.status.success());
+    let store_override_stdout = String::from_utf8_lossy(&store_override.stdout);
+    assert!(
+        store_override_stdout.contains("--source winget"),
+        "{store_override_stdout}"
+    );
+
+    let driver_override = Command::new(vpm_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["--dry-run", "install", "curl"])
+        .env("VPM_DRIVER", "apt")
+        .env_remove("VPM_WINGET_STORE")
+        .output()
+        .unwrap();
+    assert!(
+        driver_override.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&driver_override.stderr)
+    );
+    let driver_override_stdout = String::from_utf8_lossy(&driver_override.stdout);
+    assert!(
+        driver_override_stdout.contains("apt-get install"),
+        "{driver_override_stdout}"
+    );
+
+    // 6. Explicit `-D` and `<driver>:` prefix override env vars.
+    let explicit_flag = Command::new(vpm_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["-D", "apt", "--dry-run", "install", "curl"])
+        .env("VPM_DRIVER", "winget")
+        .env_remove("VPM_WINGET_STORE")
+        .output()
+        .unwrap();
+    assert!(explicit_flag.status.success());
+    let explicit_flag_stdout = String::from_utf8_lossy(&explicit_flag.stdout);
+    assert!(
+        explicit_flag_stdout.contains("apt-get install"),
+        "{explicit_flag_stdout}"
+    );
+
+    let explicit_prefix = Command::new(vpm_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["--dry-run", "install", "apt:curl"])
+        .env("VPM_DRIVER", "winget")
+        .env_remove("VPM_WINGET_STORE")
+        .output()
+        .unwrap();
+    assert!(explicit_prefix.status.success());
+    let explicit_prefix_stdout = String::from_utf8_lossy(&explicit_prefix.stdout);
+    assert!(
+        explicit_prefix_stdout.contains("apt-get install"),
+        "{explicit_prefix_stdout}"
+    );
+
+    // 7. Invalid `VPM_WINGET_STORE` and `VPM_DRIVER` fail closed.
+    let bad_store = Command::new(vpm_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["--dry-run", "install", "jqlang.jq"])
+        .env("VPM_DRIVER", "winget")
+        .env("VPM_WINGET_STORE", "--evil")
+        .output()
+        .unwrap();
+    assert!(!bad_store.status.success());
+    let bad_store_stderr = String::from_utf8_lossy(&bad_store.stderr);
+    assert!(
+        bad_store_stderr.contains("invalid winget store"),
+        "{bad_store_stderr}"
+    );
+
+    let bad_driver = Command::new(vpm_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["--dry-run", "install", "jqlang.jq"])
+        .env("VPM_DRIVER", "--evil")
+        .env_remove("VPM_WINGET_STORE")
+        .output()
+        .unwrap();
+    assert!(!bad_driver.status.success());
+
+    // 8. Invalid `[vpm]` config under `--root` fails closed on load.
+    fs::write(
+        root.join("user/config.toml"),
+        "version = 1\n[vpm]\nwinget_store = \"--bad\"\n",
+    )
+    .unwrap();
+    let bad_config = Command::new(vpm_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["--dry-run", "install", "jqlang.jq"])
+        .env("VPM_DRIVER", "winget")
+        .env_remove("VPM_WINGET_STORE")
+        .output()
+        .unwrap();
+    assert!(!bad_config.status.success());
+    let bad_config_stderr = String::from_utf8_lossy(&bad_config.stderr);
+    assert!(
+        bad_config_stderr.contains("winget_store"),
+        "{bad_config_stderr}"
+    );
+}

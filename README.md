@@ -73,6 +73,8 @@ vget --root /tmp/sandbox install /tmp/hello.vpkg
 
 Metapackages with both native (`package`/`url`) and `ospm` targets resolve **native first** by default; override with `--provider` on `vget install`/`plan`/`sources resolve` or `VAELGET_PROVIDER` (`auto`, `vpkg`/`native`, `ospm`, or a provider such as `winget`, `brew`, `apt`). Installing an `ospm` target delegates to `vpm` and fails closed under `--root`, reports `vpm not found on PATH` when `vpm` is missing, and requires `--yes` or `--interactive` approval. `vpm` can also delegate `vget`/`vpkg` packages to `vget` (`vpm install vget:<pkg>`); both directions propagate `VAELGET_DELEGATION_CHAIN` and fail closed on loops or nesting depth above 4.
 
+`vpm` picks a per-OS default driver when neither `-D/--driver` nor a `<driver>:` prefix is given: `winget` on Windows, `brew` or `macports` on macOS, and the detected native manager (`apt`, `dnf`, `pacman`, `yum`, `brew`, or `flatpak`) on Linux. Override it with `VPM_DRIVER`, `[vpm].default_driver` in `config.toml`, or the explicit CLI flags (in that precedence order). `winget` installs, upgrades, and searches pass `--source winget` by default rather than `msstore`; set `VPM_WINGET_STORE` or `[vpm].winget_store` in `config.toml` to choose another store, or `*`/`all` to omit the source filter.
+
 Manage installed packages and update pins:
 
 ```sh

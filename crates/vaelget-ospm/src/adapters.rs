@@ -26,6 +26,8 @@ pub enum AdapterError {
     Process(ProcessError),
     /// Empty, flag-like, or NUL/metacharacter-containing query input.
     InvalidQuery,
+    /// Invalid provider store/source filter (fail-closed against flag injection).
+    InvalidStore,
     /// Unsupported query option key.
     UnsupportedOption(String),
     /// Operation intentionally refused by safety policy (e.g., automated AUR PKGBUILD execution).
@@ -46,6 +48,7 @@ impl fmt::Display for AdapterError {
         match self {
             Self::Process(e) => write!(f, "{e}"),
             Self::InvalidQuery => f.write_str("invalid, empty, flag-like, or unsafe search query"),
+            Self::InvalidStore => f.write_str("invalid winget store name"),
             Self::UnsupportedOption(k) => write!(f, "unsupported query option: {k}"),
             Self::Unsupported(msg) => write!(f, "unsupported operation: {msg}"),
             Self::Http(msg) => write!(f, "HTTP error: {msg}"),
@@ -267,11 +270,6 @@ macro_rules! define_scoped_adapter {
     };
 }
 
-define_scoped_adapter!(
-    Winget,
-    "winget",
-    "Windows Package Manager (`winget`) CLI backend."
-);
 define_scoped_adapter!(Chocolatey, "choco", "Chocolatey v2+ (`choco`) CLI backend.");
 define_scoped_adapter!(Dnf, "dnf", "Fedora/RHEL `dnf` CLI backend.");
 define_scoped_adapter!(Yum, "yum", "Enterprise Linux `yum` CLI backend.");
@@ -284,13 +282,75 @@ define_scoped_adapter!(
 
 // --- Winget ---
 
+/// Windows Package Manager (`winget`) CLI backend.
+#[derive(Clone, Debug)]
+pub struct Winget {
+    executable: String,
+    scope: Option<InstallScope>,
+    source: Option<String>,
+    runner: Arc<dyn ProcessRunner>,
+}
+
+impl Default for Winget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Winget {
-    /// Builds an install invocation for `package` (respecting scope and optional exact version).
+    /// Creates an adapter invoking `winget` from `PATH`.
+    pub fn new() -> Self {
+        Self {
+            executable: "winget".to_owned(),
+            scope: None,
+            source: None,
+            runner: Arc::new(SystemRunner::default()),
+        }
+    }
+
+    /// Creates an adapter with an explicit executable and process runner.
+    pub fn with_runner(executable: impl Into<String>, runner: Arc<dyn ProcessRunner>) -> Self {
+        Self {
+            executable: executable.into(),
+            scope: None,
+            source: None,
+            runner,
+        }
+    }
+
+    /// Sets the target installation scope (`user` vs `global`).
+    pub fn with_scope(mut self, scope: Option<InstallScope>) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    /// Sets the `winget` source/store filter passed via `--source`.
+    ///
+    /// `None` defaults to [`crate::DEFAULT_WINGET_STORE`] (`winget`); `"*"` or
+    /// ASCII case-insensitive `"all"` omits `--source`. Invalid values fail closed.
+    pub fn with_source(mut self, source: Option<String>) -> Self {
+        self.source = source;
+        self
+    }
+
+    /// Returns the configured executable name/path.
+    pub fn executable(&self) -> &str {
+        &self.executable
+    }
+
+    fn effective_store(&self) -> Result<Option<String>, AdapterError> {
+        match self.source.as_deref() {
+            Some(raw) => crate::validate_winget_store(raw).map_err(|_| AdapterError::InvalidStore),
+            None => Ok(Some(crate::DEFAULT_WINGET_STORE.to_owned())),
+        }
+    }
+
+    /// Builds an install invocation for `package` (respecting scope, exact version, and source).
     pub fn install_invocation(
         &self,
         package: &PackageName,
         exact_version: Option<&str>,
-    ) -> Invocation {
+    ) -> Result<Invocation, AdapterError> {
         let mut args = vec![
             "install".into(),
             "--exact".into(),
@@ -312,10 +372,14 @@ impl Winget {
             args.push("--version".into());
             args.push(ver.into());
         }
-        Invocation {
+        if let Some(store) = self.effective_store()? {
+            args.push("--source".into());
+            args.push(store);
+        }
+        Ok(Invocation {
             program: self.executable.clone(),
             args,
-        }
+        })
     }
 }
 
@@ -327,7 +391,7 @@ impl Install for Winget {
         options: &ActionOptions,
     ) -> Result<(), Self::Error> {
         reject_action_options(options)?;
-        let mut inv = self.install_invocation(package, None);
+        let mut inv = self.install_invocation(package, None)?;
         inv.args.extend(options.flags.iter().cloned());
         run_checked(self.runner.as_ref(), &inv).map(|_| ())
     }
@@ -375,6 +439,10 @@ impl Update for Winget {
             "--disable-interactivity".into(),
         ];
         args.extend(options.flags.iter().cloned());
+        if let Some(store) = self.effective_store()? {
+            args.push("--source".into());
+            args.push(store);
+        }
         let inv = Invocation {
             program: self.executable.clone(),
             args,
@@ -414,6 +482,10 @@ impl Search for Winget {
         args.extend(options.flags.iter().cloned());
         args.push(query.into());
         args.push("--accept-source-agreements".into());
+        if let Some(store) = self.effective_store()? {
+            args.push("--source".into());
+            args.push(store);
+        }
         let stdout = run_checked(
             self.runner.as_ref(),
             &Invocation {

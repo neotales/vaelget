@@ -7,7 +7,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "signing")]
 use vaelget_core::VerifyingKey;
-use vaelget_core::{CoreError, Outcome, PackageAlias, PackageId, validate_safe_label};
+use vaelget_core::{CoreError, Outcome, PackageAlias, PackageId, ProviderId, validate_safe_label};
 
 use super::invalid;
 
@@ -78,6 +78,9 @@ pub struct VaelgetConfig {
     /// Configured package feeds (legacy alias: `registries`).
     #[serde(default, alias = "registries")]
     pub feeds: Vec<FeedConfig>,
+    /// Defaults for the `vpm` OS package-manager wrapper (`[vpm]`).
+    #[serde(default)]
+    pub vpm: VpmConfig,
 }
 
 impl Default for VaelgetConfig {
@@ -91,8 +94,23 @@ impl Default for VaelgetConfig {
             default_feed: None,
             disable_default_feed: false,
             feeds: Vec::new(),
+            vpm: VpmConfig::default(),
         }
     }
+}
+
+/// Defaults for the `vpm` OS package-manager wrapper (`[vpm]` in `config.toml`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VpmConfig {
+    /// Provider driver used when neither `-D`, a `<driver>:` prefix, nor
+    /// `VPM_DRIVER` selects one (for example `"winget"` or `"apt"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_driver: Option<String>,
+    /// `winget` source filter passed as `--source` (defaults to `"winget"` when unset;
+    /// `"*"` or `"all"` omits the filter). Must not start with `-`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winget_store: Option<String>,
 }
 
 /// Declared package feed entry in `config.toml`.
@@ -479,6 +497,21 @@ impl VaelgetConfig {
                 ));
             }
         }
+        if let Some(ref drv) = self.vpm.default_driver {
+            if drv.starts_with('-')
+                || drv.contains('/')
+                || drv.contains('\\')
+                || drv.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(invalid(
+                    "vpm.default_driver must be a plain provider identifier",
+                ));
+            }
+            ProviderId::new(drv)?;
+        }
+        if let Some(ref store) = self.vpm.winget_store {
+            validate_vpm_winget_store(store)?;
+        }
         let mut feed_names = std::collections::BTreeSet::new();
         let mut default_feed_count = 0usize;
         for feed in &self.feeds {
@@ -615,6 +648,10 @@ menu_entries = true
 # allowed_external_hosts = ["github.com", "objects.githubusercontent.com"]
 allowed_external_hosts = []
 
+[vpm]
+# default_driver = "winget"
+# winget_store = "winget"
+
 # [trust]
 # require_signatures = false
 # require_signed_feeds = false
@@ -623,6 +660,22 @@ allowed_external_hosts = []
 "#
         .to_owned()
     }
+}
+
+fn validate_vpm_winget_store(store: &str) -> Outcome<()> {
+    if store.is_empty()
+        || store.len() > 64
+        || store.starts_with('-')
+        || store.chars().any(|c| c.is_control() || c.is_whitespace())
+        || !store
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'*'))
+    {
+        return Err(invalid(
+            "vpm.winget_store must be a store name such as `winget`, `msstore`, `*`, or `all`",
+        ));
+    }
+    Ok(())
 }
 
 fn is_valid_host_pattern(raw: &str) -> bool {

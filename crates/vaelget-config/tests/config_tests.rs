@@ -5,7 +5,7 @@ use tempfile::tempdir;
 
 use vaelget_config::{
     BinRootOverrides, BinRootPlatform, Format, PlatformEnvBases, PlatformRoots, VaelgetConfig,
-    parse_bundle, parse_neoenv_tools, parse_vaelget_config, parse_xdg_user_dirs_desktop,
+    VpmConfig, parse_bundle, parse_neoenv_tools, parse_vaelget_config, parse_xdg_user_dirs_desktop,
     resolve_bin_root,
 };
 use vaelget_core::{InstallScope, PackageId, SafeRoot, TargetOs};
@@ -1135,4 +1135,67 @@ packages = ["neotales/exact"]
 "#;
     let err = parse_vaelget_config(text).unwrap_err();
     assert_eq!(err.code(), "UNSUPPORTED");
+}
+
+#[test]
+fn vpm_config_parses_defaults_and_rejects_unsafe_values() {
+    let default_cfg = parse_vaelget_config(&VaelgetConfig::to_default_toml()).unwrap();
+    assert_eq!(default_cfg.vpm, VpmConfig::default());
+    assert_eq!(default_cfg.vpm.default_driver, None);
+    assert_eq!(default_cfg.vpm.winget_store, None);
+
+    let cfg = parse_vaelget_config(
+        r#"
+version = 1
+[vpm]
+default_driver = "winget"
+winget_store = "msstore"
+"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.vpm.default_driver.as_deref(), Some("winget"));
+    assert_eq!(cfg.vpm.winget_store.as_deref(), Some("msstore"));
+
+    for store in ["*", "all", "winget"] {
+        let cfg =
+            parse_vaelget_config(&format!("version = 1\n[vpm]\nwinget_store = \"{store}\"\n"))
+                .unwrap();
+        assert_eq!(cfg.vpm.winget_store.as_deref(), Some(store));
+    }
+
+    assert!(
+        parse_vaelget_config("version = 1\n[vpm]\nunknown = true\n").is_err(),
+        "unknown [vpm] fields must fail closed"
+    );
+
+    for bad_driver in ["Apt", "apt/x", "apt\\x", "-evil", "", "a b", "winget\n"] {
+        let text = format!("version = 1\n[vpm]\ndefault_driver = \"{bad_driver}\"\n");
+        assert!(
+            parse_vaelget_config(&text).is_err(),
+            "accepted invalid default_driver {bad_driver:?}"
+        );
+    }
+
+    let too_long = "a".repeat(65);
+    for bad_store in [
+        "--bad",
+        "-bad",
+        "",
+        "a b",
+        "bad/store",
+        "winget;rm",
+        "bad\u{0007}",
+        too_long.as_str(),
+    ] {
+        let escaped = bad_store
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\u{0007}', "\\u0007")
+            .replace('\n', "\\n");
+        let text = format!("version = 1\n[vpm]\nwinget_store = \"{escaped}\"\n");
+        assert!(
+            parse_vaelget_config(&text).is_err(),
+            "accepted invalid winget_store {bad_store:?}"
+        );
+    }
 }

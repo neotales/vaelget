@@ -65,13 +65,83 @@ pub enum ProviderOp {
     Refresh,
 }
 
-/// Additional execution context propagated from CLI (`scope`, `exact_version`).
+/// Default `winget` source/store filter when no explicit store is configured.
+pub const DEFAULT_WINGET_STORE: &str = "winget";
+
+/// Additional execution context propagated from CLI (`scope`, `exact_version`, `source`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ProviderContext {
     /// Optional user vs global/system scope.
     pub scope: Option<InstallScope>,
     /// Optional exact requested version.
     pub exact_version: Option<String>,
+    /// Optional provider source/store filter (for `winget`, the `--source` value).
+    /// For `winget`, `None` defaults to [`DEFAULT_WINGET_STORE`], `"*"`/`"all"` omits `--source`.
+    pub source: Option<String>,
+}
+
+/// Validates a provider store/source filter (such as a `winget` source name).
+///
+/// Trims surrounding whitespace and rejects empty, over-long (`> 64`), leading `-`,
+/// control/whitespace, or out-of-charset values. Returns `Ok(None)` for `"*"` or
+/// ASCII case-insensitive `"all"` (meaning explicitly omit `--source`), otherwise
+/// the normalized `Some(store)` name.
+pub fn validate_winget_store(store: &str) -> Outcome<Option<String>> {
+    let trimmed = store.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'*'))
+    {
+        return Err(CoreError::InvalidIdentity("invalid winget store name"));
+    }
+    if trimmed == "*" || trimmed.eq_ignore_ascii_case("all") {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed.to_owned()))
+    }
+}
+
+/// Returns the default package-manager provider ID for `host`, using `probe`
+/// to detect installed executables where multiple managers are possible.
+pub fn default_provider_for_os(
+    host: TargetOs,
+    probe: &dyn ExecutableProbe,
+) -> Option<&'static str> {
+    match host {
+        TargetOs::Windows => Some("winget"),
+        TargetOs::Macos => {
+            if probe.available("brew") {
+                Some("brew")
+            } else if probe.available("port") {
+                Some("macports")
+            } else {
+                Some("brew")
+            }
+        }
+        TargetOs::Linux => [
+            ("apt", "apt-get"),
+            ("dnf", "dnf"),
+            ("pacman", "pacman"),
+            ("yum", "yum"),
+            ("brew", "brew"),
+            ("flatpak", "flatpak"),
+        ]
+        .into_iter()
+        .find(|(_, executable)| probe.available(executable))
+        .map(|(provider, _)| provider),
+        TargetOs::Any => None,
+    }
+}
+
+fn effective_winget_store(ctx: &ProviderContext) -> Outcome<Option<String>> {
+    match ctx.source.as_deref() {
+        Some(raw) => validate_winget_store(raw),
+        None => Ok(Some(DEFAULT_WINGET_STORE.to_owned())),
+    }
 }
 
 /// Metadata describing one registered OS or language-tool provider.
@@ -477,6 +547,10 @@ pub fn plan_invocation_with_ctx(
                 args.push("--version".to_owned());
                 args.push(v.clone());
             }
+            if let Some(store) = effective_winget_store(ctx)? {
+                args.push("--source".to_owned());
+                args.push(store);
+            }
             Ok(Invocation {
                 program: "winget".to_owned(),
                 args,
@@ -492,23 +566,43 @@ pub fn plan_invocation_with_ctx(
                 "--disable-interactivity",
             ],
         )),
-        ("winget", ProviderOp::Update) => Ok(inv(
-            "winget",
-            &[
-                "upgrade",
-                "--exact",
-                "--id",
-                &require_pkg()?,
-                "--accept-package-agreements",
-                "--accept-source-agreements",
-                "--disable-interactivity",
-            ],
-        )),
+        ("winget", ProviderOp::Update) => {
+            let pkg = require_pkg()?;
+            let mut args = vec![
+                "upgrade".to_owned(),
+                "--exact".to_owned(),
+                "--id".to_owned(),
+                pkg,
+                "--accept-package-agreements".to_owned(),
+                "--accept-source-agreements".to_owned(),
+                "--disable-interactivity".to_owned(),
+            ];
+            if let Some(store) = effective_winget_store(ctx)? {
+                args.push("--source".to_owned());
+                args.push(store);
+            }
+            Ok(Invocation {
+                program: "winget".to_owned(),
+                args,
+            })
+        }
         ("winget", ProviderOp::List) => Ok(inv("winget", &["list", "--accept-source-agreements"])),
-        ("winget", ProviderOp::Search) => Ok(inv(
-            "winget",
-            &["search", &require_query()?, "--accept-source-agreements"],
-        )),
+        ("winget", ProviderOp::Search) => {
+            let query = require_query()?;
+            let mut args = vec![
+                "search".to_owned(),
+                query,
+                "--accept-source-agreements".to_owned(),
+            ];
+            if let Some(store) = effective_winget_store(ctx)? {
+                args.push("--source".to_owned());
+                args.push(store);
+            }
+            Ok(Invocation {
+                program: "winget".to_owned(),
+                args,
+            })
+        }
         ("winget", ProviderOp::Refresh) => Ok(inv("winget", &["source", "update"])),
 
         ("chocolatey", ProviderOp::Install) => {
@@ -1096,7 +1190,9 @@ fn execute_extended_adapter(
 ) -> Outcome<CommandOutput> {
     match provider {
         "winget" => {
-            let adapter = Winget::with_runner("winget", runner).with_scope(ctx.scope);
+            let adapter = Winget::with_runner("winget", runner)
+                .with_scope(ctx.scope)
+                .with_source(ctx.source.clone());
             run_via_trait(
                 &adapter,
                 &adapter,

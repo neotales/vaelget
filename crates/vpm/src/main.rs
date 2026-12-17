@@ -9,14 +9,18 @@ use std::process::{Command, ExitCode};
 use std::sync::Arc;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
-use vaelget_config::{Format, parse_bundle, parse_neoenv_tools};
+use vaelget_config::{
+    Format, PlatformEnvBases, PlatformRoots, VaelgetConfig, load_vaelget_config, parse_bundle,
+    parse_neoenv_tools,
+};
 use vaelget_core::{
     CoreError, DELEGATION_CHAIN_ENV, InstallScope, Outcome, PackageIdentity, PackageTarget,
     ProviderId, TargetOs, next_delegation_chain,
 };
 use vaelget_ospm::{
-    PathExecutableProbe, ProviderContext, ProviderOp, SystemRunner, execute_operation_with_ctx,
-    list_providers, normalize_provider_name, plan_invocation_with_ctx,
+    PathExecutableProbe, ProviderContext, ProviderOp, SystemRunner, default_provider_for_os,
+    execute_operation_with_ctx, list_providers, normalize_provider_name, plan_invocation_with_ctx,
+    validate_winget_store,
 };
 use vaelget_state::{Source, StateStore};
 
@@ -27,7 +31,7 @@ use vaelget_state::{Source, StateStore};
     about = "Universal OS package manager CLI (rs-ospm + Neoget foundations)"
 )]
 struct Cli {
-    /// Select a provider driver (`apt`, `pacman`, `dnf`, `yum`, `aur`, `flatpak`, `winget`, `chocolatey`, `scoop`, `brew`, `macports`, `ports`, `cargo`, `go`, `dotnet`, `pnpm`, `uv`, `gem`, `rv`, `mint`, `composer`, `jbang`, `mix`, `cabal`, `luarocks`, `vget`), never a directory.
+    /// Select a provider driver (`apt`, `pacman`, `dnf`, `yum`, `aur`, `flatpak`, `winget`, `chocolatey`, `scoop`, `brew`, `macports`, `ports`, `cargo`, `go`, `dotnet`, `pnpm`, `uv`, `gem`, `rv`, `mint`, `composer`, `jbang`, `mix`, `cabal`, `luarocks`, `vget`), never a directory. Optional: falls back to `VPM_DRIVER`, `[vpm].default_driver` in `config.toml`, then the per-OS default (`winget` on Windows, `brew`/`macports` on macOS, detected native manager on Linux).
     #[arg(short = 'D', long = "driver", global = true)]
     driver: Option<String>,
 
@@ -315,13 +319,8 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Outcome<()> {
     if let Some(ref drv) = cli.driver {
-        // `-D` selects a provider ID and never a filesystem path.
-        if drv.contains('/') || drv.contains('\\') {
-            return Err(CoreError::InvalidIdentity(
-                "-D/--driver selects a provider ID, never a directory",
-            ));
-        }
-        ProviderId::new(drv)?;
+        // `-D` selects a provider ID and never a filesystem path or flag.
+        validate_driver_id(drv)?;
     }
 
     if let Some(ref cfg) = cli.config {
@@ -331,6 +330,8 @@ fn run(cli: Cli) -> Outcome<()> {
     }
 
     let scope: Option<InstallScope> = cli.scope.map(Into::into);
+    let vaelget_cfg = load_vpm_config(scope, cli.root.as_deref())?;
+    let winget_store = resolve_winget_store(&vaelget_cfg)?;
     let runner = Arc::new(SystemRunner::default());
 
     match &cli.command {
@@ -441,7 +442,11 @@ fn run(cli: Cli) -> Outcome<()> {
                 }
                 PinsCmd::Add { target, version } => {
                     let parsed = PackageTarget::parse(target)?;
-                    let driver = choose_driver(cli.driver.as_deref(), parsed.provider.as_ref())?;
+                    let driver = choose_driver(
+                        cli.driver.as_deref(),
+                        parsed.provider.as_ref(),
+                        &vaelget_cfg,
+                    )?;
                     let identity = PackageIdentity::new(
                         ProviderId::new(driver)?,
                         parsed.name,
@@ -457,7 +462,11 @@ fn run(cli: Cli) -> Outcome<()> {
                 }
                 PinsCmd::Remove { target } => {
                     let parsed = PackageTarget::parse(target)?;
-                    let driver = choose_driver(cli.driver.as_deref(), parsed.provider.as_ref())?;
+                    let driver = choose_driver(
+                        cli.driver.as_deref(),
+                        parsed.provider.as_ref(),
+                        &vaelget_cfg,
+                    )?;
                     store.unpin(&driver, &parsed.name)?;
                     println!("unpinned {driver}:{}", parsed.name);
                     Ok(())
@@ -479,17 +488,22 @@ fn run(cli: Cli) -> Outcome<()> {
             let (driver, pkg_name, exact_ver) = match target {
                 Some(raw) => {
                     let parsed = PackageTarget::parse(raw)?;
-                    let drv = choose_driver(cli.driver.as_deref(), parsed.provider.as_ref())?;
+                    let drv = choose_driver(
+                        cli.driver.as_deref(),
+                        parsed.provider.as_ref(),
+                        &vaelget_cfg,
+                    )?;
                     (drv, Some(parsed.name), parsed.exact_version)
                 }
                 None => {
-                    let drv = choose_driver(cli.driver.as_deref(), None)?;
+                    let drv = choose_driver(cli.driver.as_deref(), None, &vaelget_cfg)?;
                     (drv, None, None)
                 }
             };
             let ctx = ProviderContext {
                 scope,
                 exact_version: exact_ver.clone(),
+                source: winget_store.clone(),
             };
             let inv = plan_invocation_with_ctx(&driver, op, pkg_name.as_deref(), &ctx)?;
             if let Some(ref name) = pkg_name
@@ -534,6 +548,7 @@ fn run(cli: Cli) -> Outcome<()> {
                 let ctx = ProviderContext {
                     scope,
                     exact_version: intent.exact_version().map(str::to_owned),
+                    source: winget_store.clone(),
                 };
                 let driver = normalize_provider_name(intent.provider().as_str());
                 let inv = plan_invocation_with_ctx(
@@ -598,7 +613,11 @@ fn run(cli: Cli) -> Outcome<()> {
         }
         Commands::Show { target } => {
             let parsed = PackageTarget::parse(target)?;
-            let driver = choose_driver(cli.driver.as_deref(), parsed.provider.as_ref())?;
+            let driver = choose_driver(
+                cli.driver.as_deref(),
+                parsed.provider.as_ref(),
+                &vaelget_cfg,
+            )?;
             println!(
                 "provider: {driver}\npackage: {}\nexact_version: {}",
                 parsed.name,
@@ -615,6 +634,8 @@ fn run(cli: Cli) -> Outcome<()> {
             cli.json,
             cli.root.as_deref(),
             cli.yes,
+            &vaelget_cfg,
+            winget_store.as_deref(),
             runner,
         ),
         Commands::Install { target } => run_provider_target(
@@ -626,6 +647,8 @@ fn run(cli: Cli) -> Outcome<()> {
             cli.json,
             cli.root.as_deref(),
             cli.yes,
+            &vaelget_cfg,
+            winget_store.as_deref(),
             runner,
         ),
         Commands::Uninstall { target } => run_provider_target(
@@ -637,6 +660,8 @@ fn run(cli: Cli) -> Outcome<()> {
             cli.json,
             cli.root.as_deref(),
             cli.yes,
+            &vaelget_cfg,
+            winget_store.as_deref(),
             runner,
         ),
         Commands::Upgrade { target } => run_provider_target(
@@ -648,6 +673,8 @@ fn run(cli: Cli) -> Outcome<()> {
             cli.json,
             cli.root.as_deref(),
             cli.yes,
+            &vaelget_cfg,
+            winget_store.as_deref(),
             runner,
         ),
         Commands::List { query } => run_provider_target(
@@ -659,6 +686,8 @@ fn run(cli: Cli) -> Outcome<()> {
             cli.json,
             cli.root.as_deref(),
             cli.yes,
+            &vaelget_cfg,
+            winget_store.as_deref(),
             runner,
         ),
         Commands::Refresh => run_provider_target(
@@ -670,6 +699,8 @@ fn run(cli: Cli) -> Outcome<()> {
             cli.json,
             cli.root.as_deref(),
             cli.yes,
+            &vaelget_cfg,
+            winget_store.as_deref(),
             runner,
         ),
         Commands::Completion { shell } => {
@@ -689,29 +720,36 @@ fn run_provider_target(
     json: bool,
     root: Option<&Path>,
     yes: bool,
+    cfg: &VaelgetConfig,
+    winget_store: Option<&str>,
     runner: Arc<SystemRunner>,
 ) -> Outcome<()> {
     let (driver, pkg_name, exact_ver) = match raw_target {
         Some(raw) => {
             if op == ProviderOp::Search {
                 if let Some((drv, q)) = raw.split_once(':') {
-                    let drv = choose_driver(cli_driver, Some(&ProviderId::new(drv)?))?;
+                    let drv = choose_driver(cli_driver, Some(&ProviderId::new(drv)?), cfg)?;
                     (drv, Some(q.to_owned()), None)
                 } else {
-                    (choose_driver(cli_driver, None)?, Some(raw.to_owned()), None)
+                    (
+                        choose_driver(cli_driver, None, cfg)?,
+                        Some(raw.to_owned()),
+                        None,
+                    )
                 }
             } else {
                 let parsed = PackageTarget::parse(raw)?;
-                let drv = choose_driver(cli_driver, parsed.provider.as_ref())?;
+                let drv = choose_driver(cli_driver, parsed.provider.as_ref(), cfg)?;
                 (drv, Some(parsed.name), parsed.exact_version)
             }
         }
-        None => (choose_driver(cli_driver, None)?, None, None),
+        None => (choose_driver(cli_driver, None, cfg)?, None, None),
     };
 
     let ctx = ProviderContext {
         scope,
         exact_version: exact_ver,
+        source: winget_store.map(str::to_owned),
     };
     let inv = plan_invocation_with_ctx(&driver, op, pkg_name.as_deref(), &ctx)?;
     if driver == "vget" {
@@ -808,9 +846,73 @@ fn run_provider_target(
     Ok(())
 }
 
+fn load_vpm_config(scope: Option<InstallScope>, root: Option<&Path>) -> Outcome<VaelgetConfig> {
+    let path = PlatformRoots::vaelget_config_path(
+        scope.unwrap_or(InstallScope::User),
+        TargetOs::current(),
+        &PlatformEnvBases::from_env(),
+        root,
+    )?;
+    load_vaelget_config(&path)
+}
+
+fn validate_driver_id(raw: &str) -> Outcome<()> {
+    if raw.is_empty() || raw.starts_with('-') || raw.contains('/') || raw.contains('\\') {
+        return Err(CoreError::InvalidIdentity(
+            "driver selects a provider ID, never a directory or flag",
+        ));
+    }
+    ProviderId::new(raw)?;
+    Ok(())
+}
+
+fn normalize_driver(raw: &str) -> Outcome<String> {
+    let trimmed = raw.trim();
+    validate_driver_id(trimmed)?;
+    Ok(normalize_provider_name(trimmed).to_owned())
+}
+
+fn env_driver() -> Outcome<Option<String>> {
+    match std::env::var("VPM_DRIVER") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(normalize_driver(trimmed)?))
+            }
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(CoreError::InvalidIdentity("invalid VPM_DRIVER"))
+        }
+    }
+}
+
+fn resolve_winget_store(cfg: &VaelgetConfig) -> Outcome<Option<String>> {
+    match std::env::var("VPM_WINGET_STORE") {
+        Ok(raw) if !raw.is_empty() => {
+            validate_winget_store(&raw)?;
+            Ok(Some(raw.trim().to_owned()))
+        }
+        Ok(_) | Err(std::env::VarError::NotPresent) => {
+            if let Some(ref store) = cfg.vpm.winget_store {
+                validate_winget_store(store)?;
+                Ok(Some(store.clone()))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(CoreError::InvalidIdentity("invalid VPM_WINGET_STORE"))
+        }
+    }
+}
+
 fn choose_driver(
     cli_driver: Option<&str>,
     target_provider: Option<&ProviderId>,
+    cfg: &VaelgetConfig,
 ) -> Outcome<String> {
     match (cli_driver, target_provider) {
         (Some(d), Some(p)) if normalize_provider_name(d) != normalize_provider_name(p.as_str()) => {
@@ -820,10 +922,22 @@ fn choose_driver(
         }
         (Some(d), _) => Ok(normalize_provider_name(d).to_owned()),
         (None, Some(p)) => Ok(normalize_provider_name(p.as_str()).to_owned()),
-        (None, None) => Err(CoreError::provider_failure(
-            "MISSING_DRIVER",
-            "explicit driver required: pass -D <driver> or use <driver>:<package>",
-        )),
+        (None, None) => {
+            if let Some(driver) = env_driver()? {
+                return Ok(driver);
+            }
+            if let Some(ref driver) = cfg.vpm.default_driver {
+                return normalize_driver(driver);
+            }
+            if let Some(driver) = default_provider_for_os(TargetOs::current(), &PathExecutableProbe)
+            {
+                return Ok(driver.to_owned());
+            }
+            Err(CoreError::provider_failure(
+                "MISSING_DRIVER",
+                "no driver resolved: pass -D <driver>, use <driver>:<package>, set VPM_DRIVER, or configure [vpm].default_driver in config.toml",
+            ))
+        }
     }
 }
 

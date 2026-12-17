@@ -787,6 +787,7 @@ fn ospm_installed_version(
         &ProviderContext {
             scope: Some(scope),
             exact_version: None,
+            source: None,
         },
     )?;
     match provider {
