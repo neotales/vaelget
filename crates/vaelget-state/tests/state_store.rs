@@ -197,37 +197,47 @@ fn bundle_is_atomic_and_manifest_is_removed() {
 }
 
 #[test]
-fn v5_migrations_and_future_schema() {
+fn v1_to_v5_migrations_then_v6_and_future_schema() {
     let dir = tempdir().unwrap();
-    for version in [2, 3, 4, 5, 6] {
+    for version in [1, 2, 3, 4, 5, 6, 7] {
         let db = dir.path().join(format!("{version}.sqlite"));
         drop(StateStore::open(&db).unwrap());
         let conn = rusqlite::Connection::open(&db).unwrap();
+        // Fresh state is v6. Downgrade the on-disk shape to the target version.
+        conn.execute_batch("DELETE FROM schema_migrations;")
+            .unwrap();
+        if version < 6 {
+            conn.execute_batch("DROP TABLE package_pins;").unwrap();
+        }
         if version < 5 {
-            conn.execute_batch("DROP INDEX idx_dsc_run_steps_run; DROP TABLE dsc_run_steps; DROP TABLE dsc_runs; DELETE FROM schema_migrations;").unwrap();
+            conn.execute_batch(
+                "DROP INDEX idx_dsc_run_steps_run; DROP TABLE dsc_run_steps; DROP TABLE dsc_runs;",
+            )
+            .unwrap();
         }
         if version < 4 {
-            conn.execute_batch("DROP INDEX idx_package_dependencies_dep; DROP TABLE package_dependencies; DROP TABLE package_install_flags; DROP TABLE package_uninstall_scripts; DROP TABLE package_manifests; DELETE FROM schema_migrations;").unwrap();
-            if version == 2 {
-                conn.execute_batch("DROP INDEX idx_versioned_artifacts_pkg; DROP TABLE versioned_artifacts; DROP TABLE installed_versions;").unwrap();
-            }
-        }
-        if version < 5 {
-            conn.execute("INSERT INTO schema_migrations VALUES(?1)", [version])
+            conn.execute_batch("DROP INDEX idx_package_dependencies_dep; DROP TABLE package_dependencies; DROP TABLE package_install_flags; DROP TABLE package_uninstall_scripts; DROP TABLE package_manifests;")
                 .unwrap();
-        } else if version == 6 {
-            conn.execute("INSERT INTO schema_migrations VALUES(6)", [])
+        }
+        if version < 3 {
+            conn.execute_batch("DROP INDEX idx_versioned_artifacts_pkg; DROP TABLE versioned_artifacts; DROP TABLE installed_versions;")
+                .unwrap();
+        }
+        if version < 2 {
+            conn.execute_batch("DROP INDEX idx_installed_artifacts_pkg;")
+                .unwrap();
+            conn.execute_batch(
+                "DROP TABLE schema_migrations; CREATE TABLE schema_migrations(version INTEGER NOT NULL PRIMARY KEY CHECK(version=1)); INSERT INTO schema_migrations VALUES(1);",
+            )
+            .unwrap();
+        } else {
+            conn.execute("INSERT INTO schema_migrations VALUES(?1)", [version])
                 .unwrap();
         }
         drop(conn);
-        if version == 6 {
-            assert!(
-                StateStore::open(&db)
-                    .err()
-                    .unwrap()
-                    .to_string()
-                    .contains("STATE_SCHEMA_FUTURE")
-            );
+        if version == 7 {
+            let err = StateStore::open(&db).err().unwrap().to_string();
+            assert!(err.contains("STATE_SCHEMA_FUTURE"), "{err}");
         } else {
             drop(StateStore::open(&db).unwrap());
             let conn = rusqlite::Connection::open(&db).unwrap();
@@ -238,10 +248,16 @@ fn v5_migrations_and_future_schema() {
                 0
             );
             assert_eq!(
+                conn.query_row("SELECT COUNT(*) FROM package_pins", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
                 conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r
                     .get::<_, i64>(0))
                     .unwrap(),
-                5
+                6
             );
             drop(conn);
             drop(StateStore::open(&db).unwrap());
@@ -482,7 +498,7 @@ fn installed_package_journal_and_cleanup() {
 }
 
 #[test]
-fn migrates_v1_database_to_v5_without_losing_data() {
+fn migrates_v1_database_to_v6_without_losing_data() {
     let dir = tempdir().unwrap();
     let db = dir.path().join("legacy-v1.sqlite");
 
@@ -523,10 +539,10 @@ fn migrates_v1_database_to_v5_without_losing_data() {
             .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r
                 .get::<_, i64>(0))
             .unwrap(),
-        5
+        6
     );
     drop(connection);
-    // Reopening migrated v5 database succeeds cleanly.
+    // Reopening migrated v6 database succeeds cleanly.
     let reopened = StateStore::open(&db).unwrap();
     assert_eq!(reopened.pins().unwrap().len(), 1);
 }
@@ -670,7 +686,7 @@ fn v5_database_without_profile_section_migrates_and_preserves_section() {
     // Downgrade to the pre-profile_section v5 shape.
     let conn = rusqlite::Connection::open(&db).unwrap();
     conn.execute_batch(
-        "DROP TABLE dsc_runs; CREATE TABLE dsc_runs(run_id TEXT NOT NULL PRIMARY KEY,profile_id TEXT NOT NULL,profile_sha256 TEXT NOT NULL,profile_path TEXT,status TEXT NOT NULL,reboot_policy TEXT NOT NULL,reboot_reason TEXT,started_at TEXT NOT NULL,updated_at TEXT NOT NULL,boot_id TEXT,resume_scope TEXT,target_triple TEXT NOT NULL);",
+        "DROP TABLE dsc_runs; CREATE TABLE dsc_runs(run_id TEXT NOT NULL PRIMARY KEY,profile_id TEXT NOT NULL,profile_sha256 TEXT NOT NULL,profile_path TEXT,status TEXT NOT NULL,reboot_policy TEXT NOT NULL,reboot_reason TEXT,started_at TEXT NOT NULL,updated_at TEXT NOT NULL,boot_id TEXT,resume_scope TEXT,target_triple TEXT NOT NULL); DROP TABLE package_pins; DELETE FROM schema_migrations; INSERT INTO schema_migrations VALUES(5);",
     )
     .unwrap();
     drop(conn);
@@ -713,12 +729,12 @@ fn open_read_only_inspects_versions_and_never_creates_or_migrates() {
     assert!(StateStore::open_read_only(&empty).is_err());
     assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0);
 
-    // 3. Read-only access on v5 DB returns installed packages and side-by-side versions,
-    // while refusing writes.
-    let v5_db = dir.path().join("v5.sqlite");
+    // 3. Read-only access on v6 and v5 DBs returns installed packages, side-by-side
+    // versions, and pins (empty on v5), while refusing writes.
+    let v6_db = dir.path().join("v6.sqlite");
     let id = PackageId::new("neotales/node").unwrap();
     {
-        let mut store = StateStore::open(&v5_db).unwrap();
+        let mut store = StateStore::open(&v6_db).unwrap();
         store
             .record_install(
                 &InstalledPackage {
@@ -750,8 +766,11 @@ fn open_read_only_inspects_versions_and_never_creates_or_migrates() {
                 &[],
             )
             .unwrap();
+        store
+            .set_package_pinned(&id, InstallScope::Project, true)
+            .unwrap();
     }
-    let mut ro = StateStore::open_read_only(&v5_db).unwrap();
+    let mut ro = StateStore::open_read_only(&v6_db).unwrap();
     assert_eq!(
         InstallJournal::list_installed_packages(&ro, Some(InstallScope::Project))
             .unwrap()
@@ -764,10 +783,35 @@ fn open_read_only_inspects_versions_and_never_creates_or_migrates() {
             .len(),
         1
     );
+    assert!(ro.is_package_pinned(&id, InstallScope::Project).unwrap());
+    assert_eq!(
+        ro.list_pinned_packages(Some(InstallScope::Project))
+            .unwrap(),
+        vec![(id.clone(), InstallScope::Project)]
+    );
     assert!(
         ro.set_active_version(&id, "22.0.0", InstallScope::Project)
             .is_err()
     );
+    drop(ro);
+
+    // Downgrade the same database file to a v5 shape without `package_pins`.
+    {
+        let conn = rusqlite::Connection::open(&v6_db).unwrap();
+        conn.execute_batch(
+            "DROP TABLE package_pins; DELETE FROM schema_migrations; INSERT INTO schema_migrations VALUES(5);",
+        )
+        .unwrap();
+    }
+    let ro_v5 = StateStore::open_read_only(&v6_db).unwrap();
+    assert_eq!(
+        InstallJournal::list_installed_packages(&ro_v5, Some(InstallScope::Project))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(!ro_v5.is_package_pinned(&id, InstallScope::Project).unwrap());
+    assert!(ro_v5.list_pinned_packages(None).unwrap().is_empty());
 
     // 4. Older schemas (v1-v4) open read-only without running write migrations; v1/v2
     // predate `installed_versions` and gracefully return an empty list.
@@ -793,7 +837,7 @@ fn open_read_only_inspects_versions_and_never_creates_or_migrates() {
         {
             let conn = rusqlite::Connection::open(&legacy_db).unwrap();
             conn.execute_batch(
-                "DROP INDEX idx_dsc_run_steps_run; DROP TABLE dsc_run_steps; DROP TABLE dsc_runs;",
+                "DROP TABLE package_pins; DROP INDEX idx_dsc_run_steps_run; DROP TABLE dsc_run_steps; DROP TABLE dsc_runs;",
             )
             .unwrap();
             if version < 4 {
@@ -825,6 +869,7 @@ fn open_read_only_inspects_versions_and_never_creates_or_migrates() {
         assert_eq!(installed.len(), 1);
         assert_eq!(installed[0].id, "neotales/legacy");
         assert!(ro_legacy.list_versions(None, None).unwrap().is_empty());
+        assert!(ro_legacy.list_pinned_packages(None).unwrap().is_empty());
         drop(ro_legacy);
 
         // Confirm read-only open did not migrate the schema version on disk.
@@ -836,4 +881,76 @@ fn open_read_only_inspects_versions_and_never_creates_or_migrates() {
             .unwrap();
         assert_eq!(stored_ver, version);
     }
+}
+
+#[test]
+fn package_pins_persist_clean_up_on_remove_and_protect_orphans() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("pins.sqlite");
+    let mut store = StateStore::open(&db).unwrap();
+    let scope = InstallScope::User;
+    let pinned_id = PackageId::new("acme/pinned").unwrap();
+    let other_id = PackageId::new("acme/other").unwrap();
+    for id in [&pinned_id, &other_id] {
+        store
+            .record_install(
+                &InstalledPackage {
+                    id: id.to_string(),
+                    scope,
+                    version: "1.0.0".into(),
+                    kind: "package".into(),
+                    source: "local".into(),
+                    manifest_sha256: "h".repeat(64),
+                    installed_at: "1".into(),
+                },
+                &[],
+            )
+            .unwrap();
+    }
+    // Both are automatic dependencies, but the pinned one stays reachable.
+    store
+        .set_package_explicit(&pinned_id, scope, false)
+        .unwrap();
+    store.set_package_explicit(&other_id, scope, false).unwrap();
+    store.set_package_pinned(&pinned_id, scope, true).unwrap();
+    // Setting the same pin is idempotent.
+    store.set_package_pinned(&pinned_id, scope, true).unwrap();
+    assert!(store.is_package_pinned(&pinned_id, scope).unwrap());
+    assert!(!store.is_package_pinned(&other_id, scope).unwrap());
+    assert_eq!(
+        store.list_pinned_packages(None).unwrap(),
+        vec![(pinned_id.clone(), scope)]
+    );
+    assert!(
+        store
+            .list_pinned_packages(Some(InstallScope::Global))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store.find_orphaned_packages(scope).unwrap(),
+        vec![other_id.clone()]
+    );
+    // Trait methods route to the same persistent state.
+    assert!(InstallJournal::is_package_pinned(&store, &pinned_id, scope).unwrap());
+    InstallJournal::set_package_pinned(&mut store, &other_id, scope, true).unwrap();
+    assert_eq!(
+        InstallJournal::list_pinned_packages(&store, Some(scope))
+            .unwrap()
+            .len(),
+        2
+    );
+    drop(store);
+
+    let mut reopened = StateStore::open(&db).unwrap();
+    assert!(reopened.is_package_pinned(&pinned_id, scope).unwrap());
+    assert!(reopened.is_package_pinned(&other_id, scope).unwrap());
+    reopened
+        .set_package_pinned(&other_id, scope, false)
+        .unwrap();
+    assert!(!reopened.is_package_pinned(&other_id, scope).unwrap());
+    // Removing the installed package also clears its pin.
+    reopened.remove_installed(&pinned_id, scope).unwrap();
+    assert!(!reopened.is_package_pinned(&pinned_id, scope).unwrap());
+    assert!(reopened.list_pinned_packages(None).unwrap().is_empty());
 }

@@ -69,7 +69,18 @@ vget pack ./hello --output /tmp/hello.vpkg
 vget --root /tmp/sandbox install /tmp/hello.vpkg
 ```
 
-`vget --root` confines package changes to the selected sandbox. It does not install host OSPM packages or allow privileged script modules. Without `--registry`, commands use configured feeds in `config.toml` or the built-in official feed; disable the built-in default with `--no-default-feed` or `VAELGET_DISABLE_DEFAULT_FEED=1`.
+`vget --root` confines package changes to the selected sandbox. It does not install host OSPM packages or allow privileged script modules. Without `--source`, commands use configured sources in `config.toml` or the built-in official source; disable the built-in default with `--no-default-source` or `VAELGET_DISABLE_DEFAULT_FEED=1` (`--registry`, `--no-default-feed`, and `--feed-pubkey` remain aliases).
+
+Manage installed packages and update pins:
+
+```sh
+vget list                      # alias: vget ls
+vget list -z                   # compact `id|version|scope|pinned` (no ANSI)
+vget pin acme/ripgrep          # skip in `upgrade --all` unless `--ignore-pin`
+vget unpin acme/ripgrep
+vget --project . x ripgrep     # alias for `vget exec`
+vget sources list              # alias: vget sources ls; `vget registry ...` also works
+```
 
 ## Where files live
 

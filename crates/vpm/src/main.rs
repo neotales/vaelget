@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use vaelget_config::{Format, parse_bundle, parse_neoenv_tools};
 use vaelget_core::{
     CoreError, InstallScope, Outcome, PackageIdentity, PackageTarget, ProviderId, TargetOs,
@@ -223,8 +223,39 @@ enum ConfigCmd {
     },
 }
 
+const MAX_HELP_WIDTH: usize = 100;
+const NARROW_HELP_THRESHOLD: usize = 76;
+const MIN_HELP_WIDTH: usize = 32;
+
+fn detect_help_width() -> Option<usize> {
+    if let Ok(columns) = std::env::var("COLUMNS")
+        && let Ok(width) = columns.trim().parse::<usize>()
+        && width > 0
+    {
+        return Some(width);
+    }
+    terminal_size::terminal_size().map(|(width, _)| usize::from(width.0))
+}
+
+fn configure_help_layout(mut cmd: clap::Command, detected_width: Option<usize>) -> clap::Command {
+    cmd = cmd.max_term_width(MAX_HELP_WIDTH);
+    if let Some(width) = detected_width {
+        let effective = width.clamp(MIN_HELP_WIDTH, MAX_HELP_WIDTH);
+        cmd = cmd.term_width(effective);
+        if effective < NARROW_HELP_THRESHOLD {
+            cmd = cmd.next_line_help(true);
+        }
+    }
+    cmd.mut_subcommands(|sub| configure_help_layout(sub, detected_width))
+}
+
+fn parse_cli() -> Cli {
+    let mut matches = configure_help_layout(Cli::command(), detect_help_width()).get_matches();
+    Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit())
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = parse_cli();
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

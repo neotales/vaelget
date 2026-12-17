@@ -11,7 +11,7 @@ Choose a guide by the task you need to finish.
 | Define machine packages or resume after a reboot | [Desired-state guide](desired-state.md) |
 | Write package configs or lifecycle scripts | [Script and config guide](scripting.md) |
 | Inspect package archive contents and signatures | [Package format](vpkg-format.md) |
-| Create or verify a package registry | [Registry guide](registry.md) |
+| Create or verify package sources (registries) | [Sources and registry guide](registry.md) |
 | Find an OS or language package provider | [OSPM provider reference](ospm-providers.md) |
 | Review security boundaries | [Architecture and security review](architecture-review.md) |
 | Run a working example | [Examples index](../examples/README.md) |
@@ -26,5 +26,5 @@ Choose a guide by the task you need to finish.
 | [desired-state.md](desired-state.md) | Concise package syntax, embedded sections, provider scopes, and reboot resume |
 | [scripting.md](scripting.md) | Supported script files, config exports, Rust embedding, and lifecycle SDK |
 | [vpkg-format.md](vpkg-format.md) | Archive layout, integrity checks, and package signatures |
-| [registry.md](registry.md) | Registry layouts, indexing, feed signatures, and verification commands |
+| [registry.md](registry.md) | Source/registry layouts, `vget sources` (alias `registry`), indexing, feed signatures, verification, pins, and compact listings |
 | [ospm-providers.md](ospm-providers.md) | Provider crate map, provider matrix, installer support, and E2E tests |

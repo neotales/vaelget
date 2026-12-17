@@ -12,7 +12,13 @@ vget --help
 
 `vget` creates, validates, packs, inspects, installs, and removes `.vpkg` packages; applies manifests and machine profiles; and manages signed flat feeds and registry clients. Package IDs are scoped `<scope>/<name>`; short aliases resolve only through an active feed's approved alias index, and `package.tags` power tag-filtered search. `--root <dir>` confines supported package filesystem changes to an isolated root.
 
-Registries default to feeds configured in `config.toml` (`vget registry list/add/set-default/remove`) or the built-in official feed (`--no-default-feed` or `VAELGET_DISABLE_DEFAULT_FEED=1` disables it). `vget registry index --aliases <file>` applies a curated alias map before signing; `registry aliases`, `tags`, `search --tag`, `approve-alias`, and `revoke-alias` manage and inspect the alias and tag indexes. Output filenames use `PackageId::file_slug()` (`p<scope-len>-<scope>-<name>-<ver>`), and `vget init`/`install-bin` default to `local/<sanitized>` IDs.
+Sources default to feeds configured in `config.toml` (`vget sources list/add/set-default/remove`, `vget sources ls`; `vget registry ...` remains a compatibility alias) or the built-in official source (`--no-default-source` or `VAELGET_DISABLE_DEFAULT_FEED=1` disables it; `--source` selects a source path/name/URL and `--source-pubkey` trusts feed keys, with `--registry`/`--no-default-feed`/`--feed-pubkey` aliases). `vget sources index --aliases <file>` applies a curated alias map before signing; `sources aliases`, `tags`, `search --tag`, `approve-alias`, and `revoke-alias` manage and inspect the alias and tag indexes. Output filenames use `PackageId::file_slug()` (`p<scope-len>-<scope>-<name>-<ver>`), and `vget init`/`install-bin` default to `local/<sanitized>` IDs.
+
+Package management shortcuts:
+
+- `vget list` / `vget ls` lists installed packages; `-z`/`--compact` prints plain `id|version|scope|pinned` lines (nothing when empty), and `--json` includes `"pinned"`.
+- `vget exec <bin>` has the alias `vget x <bin>`.
+- `vget pin <id...>` / `vget unpin <id...>` manage update pins; `vget install --pin` pins a singleton install immediately. Pinned packages are skipped by `upgrade --all`, rejected by explicit `upgrade <pkg>` and transitive dependency upgrades unless `--ignore-pin` is passed, marked `[pinned]` by `outdated`, and protected from `autoremove`.
 
 ```sh
 vget init ./hello

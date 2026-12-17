@@ -2,7 +2,7 @@
 //! multi-version records, and in-memory implementation.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -216,6 +216,26 @@ pub trait InstallJournal {
     fn is_package_explicit(&self, _id: &PackageId, _scope: InstallScope) -> Outcome<bool> {
         Ok(true)
     }
+    /// Marks a package as update-pinned or unpinned for a scope.
+    fn set_package_pinned(
+        &mut self,
+        _id: &PackageId,
+        _scope: InstallScope,
+        _pinned: bool,
+    ) -> Outcome<()> {
+        Ok(())
+    }
+    /// Returns whether a package is update-pinned for a scope.
+    fn is_package_pinned(&self, _id: &PackageId, _scope: InstallScope) -> Outcome<bool> {
+        Ok(false)
+    }
+    /// Lists update-pinned packages, optionally filtered by scope.
+    fn list_pinned_packages(
+        &self,
+        _scope: Option<InstallScope>,
+    ) -> Outcome<Vec<(PackageId, InstallScope)>> {
+        Ok(Vec::new())
+    }
     /// Stores an uninstall script.
     fn record_uninstall_script(&mut self, _record: &StoredUninstallScript) -> Outcome<()> {
         Ok(())
@@ -311,6 +331,8 @@ pub struct MemoryJournal {
     uninstall_scripts: BTreeMap<(PackageId, InstallScope), StoredUninstallScript>,
     #[serde(default)]
     manifests: BTreeMap<(PackageId, InstallScope), StoredManifest>,
+    #[serde(default)]
+    pinned: BTreeSet<(PackageId, InstallScope)>,
 }
 
 impl MemoryJournal {
@@ -432,6 +454,34 @@ impl InstallJournal for MemoryJournal {
     fn is_package_explicit(&self, id: &PackageId, scope: InstallScope) -> Outcome<bool> {
         Ok(*self.explicit.get(&(id.clone(), scope)).unwrap_or(&true))
     }
+    fn set_package_pinned(
+        &mut self,
+        id: &PackageId,
+        scope: InstallScope,
+        pinned: bool,
+    ) -> Outcome<()> {
+        let key = (id.clone(), scope);
+        if pinned {
+            self.pinned.insert(key);
+        } else {
+            self.pinned.remove(&key);
+        }
+        Ok(())
+    }
+    fn is_package_pinned(&self, id: &PackageId, scope: InstallScope) -> Outcome<bool> {
+        Ok(self.pinned.contains(&(id.clone(), scope)))
+    }
+    fn list_pinned_packages(
+        &self,
+        scope: Option<InstallScope>,
+    ) -> Outcome<Vec<(PackageId, InstallScope)>> {
+        Ok(self
+            .pinned
+            .iter()
+            .filter(|(_, sc)| scope.is_none_or(|wanted| *sc == wanted))
+            .cloned()
+            .collect())
+    }
     fn record_uninstall_script(&mut self, record: &StoredUninstallScript) -> Outcome<()> {
         self.uninstall_scripts.insert(
             (PackageId::new(&record.package_id)?, record.scope),
@@ -494,6 +544,7 @@ impl InstallJournal for MemoryJournal {
         self.explicit.remove(&(id.clone(), scope));
         self.uninstall_scripts.remove(&(id.clone(), scope));
         self.manifests.remove(&(id.clone(), scope));
+        self.pinned.remove(&(id.clone(), scope));
         Ok(())
     }
 

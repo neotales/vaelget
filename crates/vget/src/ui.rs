@@ -511,6 +511,38 @@ pub fn render_package_status(id: &str, version: &str, scope: &str) -> String {
     )
 }
 
+/// Formats one `vget list` row, appending an amber `[pinned]` marker when pinned.
+///
+/// Unpinned rows are identical to [`render_package_status`] so plain-mode output is stable.
+#[must_use]
+pub fn render_package_status_with_pin(
+    id: &str,
+    version: &str,
+    scope: &str,
+    pinned: bool,
+    level: ColorLevel,
+) -> String {
+    let base = render_package_status(id, version, scope);
+    if pinned {
+        format!("{base} {}", paint(level, Role::Warning, "[pinned]", true))
+    } else {
+        base
+    }
+}
+
+/// Formats one compact `id|version|scope|pinned` row with no ANSI escapes.
+#[must_use]
+pub fn render_compact_package_row(id: &str, version: &str, scope: &str, pinned: bool) -> String {
+    let field = |value: &str| sanitize_terminal_text(value).replace('|', "_");
+    format!(
+        "{}|{}|{}|{}",
+        field(id),
+        field(version),
+        field(scope),
+        if pinned { "true" } else { "false" }
+    )
+}
+
 /// Styles a `NEW` / `ESCALATED` demand-change line for interactive upgrade output.
 #[must_use]
 pub fn style_demand_change(change: &str, level: ColorLevel) -> String {

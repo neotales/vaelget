@@ -311,7 +311,7 @@ impl CliDscExecutor<'_> {
                 .registries
                 .iter()
                 .find(|entry| entry.name == name)
-                .ok_or_else(|| CoreError::Registry(format!("unknown profile registry {name}")))?;
+                .ok_or_else(|| CoreError::Registry(format!("unknown profile source {name}")))?;
             let location = if entry.location.contains("://") {
                 entry.location.clone()
             } else {
@@ -481,7 +481,7 @@ impl CliDscExecutor<'_> {
                 cfg,
                 verify,
                 &self.pub_keys,
-                &self.cli.feed_pubkeys,
+                &self.cli.source_pubkeys,
             )?;
             let manifest = input.manifest()?;
             check_identity(&manifest, id, version)?;
@@ -489,7 +489,7 @@ impl CliDscExecutor<'_> {
             changes.push(self.prepare_change(scope, spec, store, cfg, staging, &input)?);
         } else {
             let feed = self.registry_feed(registry, cfg)?;
-            let client = open_resolved_feed(&feed, &self.cli.feed_pubkeys, cfg)?;
+            let client = open_resolved_feed(&feed, &self.cli.source_pubkeys, cfg)?;
             let graph = client.resolve_dependency_graph(
                 id,
                 Some(&format!("={version}")),
@@ -520,7 +520,7 @@ impl CliDscExecutor<'_> {
                     .is_some_and(|indexed| indexed != &manifest)
                 {
                     return Err(CoreError::Registry(format!(
-                        "registry manifest does not match artifact for {}",
+                        "source manifest does not match artifact for {}",
                         node.id
                     )));
                 }
@@ -974,7 +974,7 @@ impl DscStepExecutor for CliDscExecutor<'_> {
                 &VaelgetConfig::default(),
                 false,
                 &[],
-                &self.cli.feed_pubkeys,
+                &self.cli.source_pubkeys,
             )?;
             let manifest = input.manifest()?;
             let version = &manifest.package.version;
@@ -1009,7 +1009,7 @@ impl DscStepExecutor for CliDscExecutor<'_> {
         } else {
             let cfg = active_config(self.cli, scope, self.project)?;
             let feed = self.registry_feed(registry.as_deref(), &cfg)?;
-            let client = open_resolved_feed(&feed, &self.cli.feed_pubkeys, &cfg)?;
+            let client = open_resolved_feed(&feed, &self.cli.source_pubkeys, &cfg)?;
             if let Some(current) = current.as_deref().filter(|_| satisfied) {
                 latest_matching_version(
                     &client,
@@ -1612,7 +1612,7 @@ fn resume_command(
         command.extend(["--section".into(), sec.to_owned()]);
     }
     // Preserve CLI feed trust keys so a resumed run still verifies feeds.
-    for feed_pubkey in &cli.feed_pubkeys {
+    for feed_pubkey in &cli.source_pubkeys {
         let normalized =
             if feed_pubkey.starts_with("vaelget-ed25519:") || feed_pubkey.starts_with("ed25519:") {
                 feed_pubkey.clone()

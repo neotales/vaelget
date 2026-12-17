@@ -188,3 +188,50 @@ asset = "demo-{os}-{arch}.tar.gz"
         .unwrap();
     assert!(!aur_install.status.success());
 }
+
+#[test]
+fn narrow_terminal_help_wraps_and_indents_continuations() {
+    for width in [50usize, 60, 80] {
+        let output = Command::new(vpm_bin())
+            .env("COLUMNS", width.to_string())
+            .args(["--help"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "vpm --help COLUMNS={width} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!stdout.contains('\x1b'), "help emitted ANSI escapes");
+        let lines: Vec<&str> = stdout.lines().collect();
+        let max_len = lines
+            .iter()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_len <= 100,
+            "COLUMNS={width}: line exceeded 100 cols ({max_len})\n{stdout}"
+        );
+        let usage_index = lines
+            .iter()
+            .position(|line| line.starts_with("Usage:"))
+            .expect("help includes Usage line");
+        for line in &lines[usage_index + 1..] {
+            if line.trim().is_empty() || line.starts_with(char::is_whitespace) {
+                continue;
+            }
+            assert!(
+                line.ends_with(':') || line.starts_with("Usage:"),
+                "COLUMNS={width}: unindented wrapped description line: {line:?}\n{stdout}"
+            );
+        }
+        if width < 76 {
+            assert!(
+                lines.iter().any(|line| line.starts_with("          ")),
+                "COLUMNS={width}: expected next-line indented help"
+            );
+        }
+    }
+}

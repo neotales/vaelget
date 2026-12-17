@@ -86,6 +86,11 @@ const V5_TABLE_DDL: &[(&str, &str)] = &[
 ];
 const V5_INDEX_DDL: &str = "CREATE INDEX idx_dsc_run_steps_run ON dsc_run_steps(run_id,seq)";
 
+const V6_TABLE_DDL: &[(&str, &str)] = &[(
+    "package_pins",
+    "CREATE TABLE package_pins(package_id TEXT NOT NULL,scope TEXT NOT NULL,pinned_at TEXT NOT NULL,PRIMARY KEY(package_id,scope))",
+)];
+
 /// Original v5 `dsc_runs` DDL before `profile_section` was added; existing
 /// v5 databases with this exact DDL are migrated by adding the column.
 const V5_DSC_RUNS_DDL_BEFORE_PROFILE_SECTION: &str = "CREATE TABLE dsc_runs(run_id TEXT NOT NULL PRIMARY KEY,profile_id TEXT NOT NULL,profile_sha256 TEXT NOT NULL,profile_path TEXT,status TEXT NOT NULL,reboot_policy TEXT NOT NULL,reboot_reason TEXT,started_at TEXT NOT NULL,updated_at TEXT NOT NULL,boot_id TEXT,resume_scope TEXT,target_triple TEXT NOT NULL)";
@@ -270,7 +275,7 @@ struct PlanIntent {
 }
 
 impl StateStore {
-    /// Opens the database at `path` and atomically applies/validates schema v5.
+    /// Opens the database at `path` and atomically applies/validates schema v6.
     pub fn open(path: impl AsRef<Path>) -> Outcome<Self> {
         let mut connection = rusqlite::Connection::open(path)
             .map_err(|error| store_error(error, "could not open state database"))?;
@@ -900,6 +905,7 @@ impl StateStore {
             "package_install_flags",
             "package_uninstall_scripts",
             "package_manifests",
+            "package_pins",
         ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE package_id=?1 AND scope=?2"),
@@ -921,6 +927,103 @@ impl StateStore {
             .map_err(|e| store_error(e, "could not commit remove transaction"))
     }
 
+    /// Marks a package as update-pinned or unpinned for `(id, scope)`.
+    pub fn set_package_pinned(
+        &mut self,
+        id: &PackageId,
+        scope: InstallScope,
+        pinned: bool,
+    ) -> Outcome<()> {
+        if pinned {
+            self.connection
+                .execute(
+                    "INSERT INTO package_pins(package_id,scope,pinned_at) VALUES(?1,?2,?3) ON CONFLICT(package_id,scope) DO UPDATE SET pinned_at=excluded.pinned_at",
+                    rusqlite::params![id.as_str(), scope.as_str(), now_epoch_string()],
+                )
+                .map_err(|e| store_error(e, "could not save package pin"))?;
+        } else {
+            self.connection
+                .execute(
+                    "DELETE FROM package_pins WHERE package_id=?1 AND scope=?2",
+                    [id.as_str(), scope.as_str()],
+                )
+                .map_err(|e| store_error(e, "could not remove package pin"))?;
+        }
+        Ok(())
+    }
+
+    /// Returns whether a package is update-pinned for `(id, scope)`.
+    pub fn is_package_pinned(&self, id: &PackageId, scope: InstallScope) -> Outcome<bool> {
+        if !table_exists(&self.connection, "package_pins")? {
+            return Ok(false);
+        }
+        let pinned: Option<i64> = self
+            .connection
+            .query_row(
+                "SELECT 1 FROM package_pins WHERE package_id=?1 AND scope=?2",
+                [id.as_str(), scope.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| store_error(e, "could not read package pin"))?;
+        Ok(pinned.is_some())
+    }
+
+    /// Lists update-pinned packages, optionally filtered by scope.
+    pub fn list_pinned_packages(
+        &self,
+        scope: Option<InstallScope>,
+    ) -> Outcome<Vec<(PackageId, InstallScope)>> {
+        if !table_exists(&self.connection, "package_pins")? {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut push_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
+            let id: String = row.get(0)?;
+            let scope_str: String = row.get(1)?;
+            let scope = scope_str.parse::<InstallScope>().map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            out.push((id, scope));
+            Ok(())
+        };
+        match scope {
+            Some(sc) => {
+                let mut stmt = self
+                    .connection
+                    .prepare(
+                        "SELECT package_id,scope FROM package_pins WHERE scope=?1 ORDER BY package_id,scope",
+                    )
+                    .map_err(|e| store_error(e, "could not list package pins"))?;
+                let rows = stmt
+                    .query_map([sc.as_str()], &mut push_row)
+                    .map_err(|e| store_error(e, "could not query package pins"))?;
+                for row in rows {
+                    row.map_err(|e| store_error(e, "could not decode package pin"))?;
+                }
+            }
+            None => {
+                let mut stmt = self
+                    .connection
+                    .prepare("SELECT package_id,scope FROM package_pins ORDER BY package_id,scope")
+                    .map_err(|e| store_error(e, "could not list package pins"))?;
+                let rows = stmt
+                    .query_map([], &mut push_row)
+                    .map_err(|e| store_error(e, "could not query package pins"))?;
+                for row in rows {
+                    row.map_err(|e| store_error(e, "could not decode package pin"))?;
+                }
+            }
+        }
+        out.into_iter()
+            .map(|(id, sc)| Ok((PackageId::new(id)?, sc)))
+            .collect()
+    }
+
     /// Finds unneeded automatic packages, with dependents before dependencies.
     ///
     /// Cyclic orphan dependencies have no safe linear removal order and are rejected.
@@ -929,7 +1032,7 @@ impl StateStore {
         let mut reachable = BTreeSet::new();
         for package in self.list_installed(Some(scope))? {
             let id = PackageId::new(&package.id)?;
-            if self.is_package_explicit(&id, scope)? {
+            if self.is_package_explicit(&id, scope)? || self.is_package_pinned(&id, scope)? {
                 reachable.insert(id.clone());
             }
             let deps = self
@@ -1402,6 +1505,23 @@ impl InstallJournal for StateStore {
             .map_err(|e| store_error(e, "could not read install flag"))?
             .unwrap_or(true))
     }
+    fn set_package_pinned(
+        &mut self,
+        id: &PackageId,
+        scope: InstallScope,
+        pinned: bool,
+    ) -> Outcome<()> {
+        StateStore::set_package_pinned(self, id, scope, pinned)
+    }
+    fn is_package_pinned(&self, id: &PackageId, scope: InstallScope) -> Outcome<bool> {
+        StateStore::is_package_pinned(self, id, scope)
+    }
+    fn list_pinned_packages(
+        &self,
+        scope: Option<InstallScope>,
+    ) -> Outcome<Vec<(PackageId, InstallScope)>> {
+        StateStore::list_pinned_packages(self, scope)
+    }
     fn record_uninstall_script(&mut self, record: &StoredUninstallScript) -> Outcome<()> {
         PackageId::new(&record.package_id)?;
         self.connection.execute("INSERT INTO package_uninstall_scripts VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(package_id,scope) DO UPDATE SET script_rel_path=excluded.script_rel_path,script_sha256=excluded.script_sha256,script_bytes=excluded.script_bytes,helper_files_json=excluded.helper_files_json,manifest_toml=excluded.manifest_toml", rusqlite::params![record.package_id, record.scope.as_str(), record.script_rel_path, record.script_sha256, record.script_bytes, record.helper_files_json, record.manifest_toml]).map_err(|e| store_error(e, "could not save uninstall script"))?;
@@ -1724,7 +1844,7 @@ fn inspect_schema(connection: &rusqlite::Connection) -> Outcome<Option<i64>> {
             }
             Ok(Some(2))
         }
-        Some(v @ 3..=5) => {
+        Some(v @ 3..=6) => {
             let mut all_tables =
                 Vec::with_capacity(CORE_TABLE_DDL.len() + V3_VERSIONED_TABLE_DDL.len());
             all_tables.extend_from_slice(CORE_TABLE_DDL);
@@ -1732,14 +1852,17 @@ fn inspect_schema(connection: &rusqlite::Connection) -> Outcome<Option<i64>> {
             if v >= 4 {
                 all_tables.extend_from_slice(V4_TABLE_DDL);
             }
-            if v == 5 {
+            if v >= 5 {
                 all_tables.extend_from_slice(V5_TABLE_DDL);
+            }
+            if v == 6 {
+                all_tables.extend_from_slice(V6_TABLE_DDL);
             }
             validate_table_set(&tables, &all_tables, false)?;
             if indexes.len()
-                != if v == 5 {
+                != if v >= 5 {
                     4
-                } else if v == 4 {
+                } else if v >= 4 {
                     3
                 } else {
                     2
@@ -1757,7 +1880,7 @@ fn inspect_schema(connection: &rusqlite::Connection) -> Outcome<Option<i64>> {
                         .get("idx_package_dependencies_dep")
                         .map(String::as_str)
                         != Some(V4_INDEX_DDL))
-                || (v == 5
+                || (v >= 5
                     && indexes.get("idx_dsc_run_steps_run").map(String::as_str)
                         != Some(V5_INDEX_DDL))
             {
@@ -1765,7 +1888,7 @@ fn inspect_schema(connection: &rusqlite::Connection) -> Outcome<Option<i64>> {
             }
             Ok(Some(v))
         }
-        Some(v) if v > 5 => Err(CoreError::StateStore {
+        Some(v) if v > 6 => Err(CoreError::StateStore {
             code: "STATE_SCHEMA_FUTURE",
             message: "state database uses a newer unsupported schema version",
             source: Box::new(std::io::Error::other("future schema version")),
@@ -1784,6 +1907,7 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
             .chain(V3_VERSIONED_TABLE_DDL.iter())
             .chain(V4_TABLE_DDL.iter())
             .chain(V5_TABLE_DDL.iter())
+            .chain(V6_TABLE_DDL.iter())
         {
             tx.execute(ddl, [])
                 .map_err(|e| store_error(e, "could not create state table"))?;
@@ -1796,7 +1920,7 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
             .map_err(|e| store_error(e, "could not create dependency index"))?;
         tx.execute(V5_INDEX_DDL, [])
             .map_err(|e| store_error(e, "could not create DSC index"))?;
-        tx.execute("INSERT INTO schema_migrations(version) VALUES(5)", [])
+        tx.execute("INSERT INTO schema_migrations(version) VALUES(6)", [])
             .map_err(|e| store_error(e, "could not record schema migration"))?;
         return tx
             .commit()
@@ -1836,7 +1960,7 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
             tx.execute("INSERT INTO schema_migrations(version) VALUES(3)", [])
                 .map_err(|e| store_error(e, "could not record v3 migration"))?;
         }
-        3..=5 => {}
+        3..=6 => {}
         _ => return Err(schema_invalid("invalid schema_migrations version")),
     }
 
@@ -1860,7 +1984,7 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
         tx.execute("INSERT INTO schema_migrations(version) VALUES(5)", [])
             .map_err(|e| store_error(e, "could not record v5 migration"))?;
     }
-    if version == 5 {
+    if version <= 5 {
         // Idempotently add profile_section to pre-existing v5 databases.
         let mut stmt = tx
             .prepare("PRAGMA table_info(dsc_runs)")
@@ -1875,6 +1999,14 @@ fn migrate(connection: &mut rusqlite::Connection) -> Outcome<()> {
             tx.execute("ALTER TABLE dsc_runs ADD COLUMN profile_section TEXT", [])
                 .map_err(|e| store_error(e, "could not add profile_section column"))?;
         }
+    }
+    if version < 6 {
+        for (_, ddl) in V6_TABLE_DDL {
+            tx.execute(ddl, [])
+                .map_err(|e| store_error(e, "could not create v6 table"))?;
+        }
+        tx.execute("INSERT INTO schema_migrations(version) VALUES(6)", [])
+            .map_err(|e| store_error(e, "could not record v6 migration"))?;
     }
     tx.commit()
         .map_err(|e| store_error(e, "could not commit schema validation"))

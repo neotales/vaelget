@@ -6153,3 +6153,450 @@ script = "scripts/install.ts"
         "category bullet list should not be repeated:\n{stdout}"
     );
 }
+
+#[test]
+fn list_alias_compact_json_pins_unpin_and_install_pin() {
+    let f = DependencyFixture::new();
+    // Missing DB: compact output is empty, JSON is an empty array.
+    assert_eq!(f.ok(&["list", "-z"]), "");
+    assert_eq!(f.ok(&["ls", "--compact"]), "");
+    assert_eq!(f.ok(&["list", "--json"]).trim(), "[]");
+    assert!(f.ok(&["list"]).contains("no installed packages"));
+
+    f.publish("tool", "1.0.0", &[], "");
+    f.publish("extra", "1.0.0", &[], "");
+    f.ok(&["-y", "install", "acme/tool"]);
+    f.ok(&["-y", "install", "acme/extra"]);
+
+    assert_eq!(
+        f.ok(&["ls", "-z"]),
+        "acme/extra|1.0.0|user|false\nacme/tool|1.0.0|user|false\n"
+    );
+    assert_eq!(
+        f.ok(&["list", "--compact"]),
+        "acme/extra|1.0.0|user|false\nacme/tool|1.0.0|user|false\n"
+    );
+    let json = f.ok(&["--json", "list"]);
+    let rows: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row["pinned"], false);
+        assert!(row["id"].is_string());
+        assert!(row["version"].is_string());
+        assert!(row["scope"].is_string());
+        assert!(row["kind"].is_string());
+        assert!(row["source"].is_string());
+        assert!(row["manifest_sha256"].is_string());
+        assert!(row["installed_at"].is_string());
+    }
+
+    let pinned = f.ok(&["pin", "acme/tool"]);
+    assert!(pinned.contains("pinned acme/tool 1.0.0"), "{pinned}");
+    let pin_json = f.ok(&["--json", "pin", "acme/tool"]);
+    let pin_obj: serde_json::Value = serde_json::from_str(&pin_json).unwrap();
+    assert_eq!(
+        pin_obj,
+        serde_json::json!({
+            "id": "acme/tool",
+            "version": "1.0.0",
+            "scope": "user",
+            "pinned": true,
+        })
+    );
+    assert!(f.ok(&["list"]).contains("acme/tool 1.0.0 (user) [pinned]"));
+    assert!(f.ok(&["ls"]).contains("acme/tool 1.0.0 (user) [pinned]"));
+    assert_eq!(
+        f.ok(&["list", "-z"]),
+        "acme/extra|1.0.0|user|false\nacme/tool|1.0.0|user|true\n"
+    );
+    let json = f.ok(&["--json", "list"]);
+    let rows: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let tool = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "acme/tool")
+        .unwrap();
+    assert_eq!(tool["pinned"], true);
+
+    // Multiple targets with --json emit an array.
+    let multi = f.ok(&["--json", "pin", "acme/tool", "acme/extra"]);
+    let multi: serde_json::Value = serde_json::from_str(&multi).unwrap();
+    let arr = multi.as_array().expect("multi pin JSON is an array");
+    assert_eq!(arr.len(), 2);
+    assert!(arr.iter().all(|item| item["pinned"] == true));
+    let unpinned_multi = f.ok(&["--json", "unpin", "acme/tool", "acme/extra"]);
+    let unpinned_multi: serde_json::Value = serde_json::from_str(&unpinned_multi).unwrap();
+    let arr = unpinned_multi
+        .as_array()
+        .expect("multi unpin JSON is an array");
+    assert_eq!(arr.len(), 2);
+    assert!(arr.iter().all(|item| item["pinned"] == false));
+    assert_eq!(
+        f.ok(&["list", "-z"]),
+        "acme/extra|1.0.0|user|false\nacme/tool|1.0.0|user|false\n"
+    );
+    let unpinned = f.ok(&["unpin", "acme/extra"]);
+    assert!(unpinned.contains("unpinned acme/extra 1.0.0"), "{unpinned}");
+
+    // Missing packages fail closed for both pin and unpin.
+    let missing_pin = f.run(&["pin", "acme/missing"]);
+    assert!(!missing_pin.status.success());
+    let missing_unpin = f.run(&["unpin", "acme/missing"]);
+    assert!(!missing_unpin.status.success());
+
+    // `--side-by-side` conflicts with `--pin`.
+    f.publish("sbs", "1.0.0", &[], "");
+    let conflict = f.run(&["install", "--side-by-side", "--pin", "acme/sbs"]);
+    assert!(!conflict.status.success());
+
+    // `install --pin` pins the singleton package immediately.
+    f.publish("auto", "1.0.0", &[], "");
+    f.ok(&["-y", "install", "--pin", "acme/auto"]);
+    assert_eq!(
+        f.ok(&["list", "-z"])
+            .lines()
+            .find(|line| line.starts_with("acme/auto|"))
+            .unwrap(),
+        "acme/auto|1.0.0|user|true"
+    );
+}
+
+#[test]
+fn outdated_pin_markers_and_upgrade_pin_skip_and_bypass() {
+    let f = DependencyFixture::new();
+    f.publish("alpha", "1.0.0", &[], "");
+    f.publish("beta", "1.0.0", &[], "");
+    f.ok(&["-y", "install", "--pin", "acme/alpha"]);
+    f.ok(&["-y", "install", "acme/beta"]);
+
+    f.publish("alpha", "1.1.0", &[], "");
+    f.publish("beta", "1.1.0", &[], "");
+
+    let outdated_human = f.ok(&["outdated"]);
+    assert!(outdated_human.contains(" [pinned]"), "{outdated_human}");
+    let alpha_line = outdated_human
+        .lines()
+        .find(|line| line.contains("acme/alpha"))
+        .unwrap();
+    assert!(alpha_line.contains("[pinned]"), "{alpha_line}");
+    let beta_line = outdated_human
+        .lines()
+        .find(|line| line.contains("acme/beta"))
+        .unwrap();
+    assert!(!beta_line.contains("[pinned]"), "{beta_line}");
+
+    let outdated_json = f.ok(&["--json", "outdated"]);
+    let rows: serde_json::Value = serde_json::from_str(&outdated_json).unwrap();
+    let alpha = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "acme/alpha")
+        .unwrap();
+    let beta = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "acme/beta")
+        .unwrap();
+    assert_eq!(alpha["pinned"], true);
+    assert_eq!(beta["pinned"], false);
+
+    // Explicit upgrade of a pinned package fails closed and suggests unpin/--ignore-pin.
+    let blocked = f.run(&["upgrade", "acme/alpha"]);
+    assert!(!blocked.status.success());
+    let blocked_err = String::from_utf8_lossy(&blocked.stderr);
+    assert!(blocked_err.contains("pinned"), "{blocked_err}");
+    assert!(
+        blocked_err.contains("vget unpin acme/alpha"),
+        "{blocked_err}"
+    );
+    assert!(blocked_err.contains("--ignore-pin"), "{blocked_err}");
+    assert_eq!(
+        f.ok(&["list", "-z"])
+            .lines()
+            .find(|line| line.starts_with("acme/alpha|"))
+            .unwrap(),
+        "acme/alpha|1.0.0|user|true"
+    );
+
+    // `upgrade --all` skips pinned packages and upgrades unpinned ones.
+    let up_all = f.ok(&["upgrade", "--all"]);
+    assert!(
+        up_all.contains("skipped pinned acme/alpha 1.0.0"),
+        "{up_all}"
+    );
+    let list = f.ok(&["list", "-z"]);
+    assert!(
+        list.lines().any(|l| l == "acme/alpha|1.0.0|user|true"),
+        "{list}"
+    );
+    assert!(
+        list.lines().any(|l| l == "acme/beta|1.1.0|user|false"),
+        "{list}"
+    );
+
+    // With only pinned packages outdated, the summary names the pinned count.
+    f.publish("alpha", "1.2.0", &[], "");
+    let up_pinned_only = f.ok(&["upgrade", "--all"]);
+    assert!(
+        up_pinned_only.contains("all unpinned packages up to date (1 pinned)"),
+        "{up_pinned_only}"
+    );
+    assert!(
+        up_pinned_only.contains("skipped pinned acme/alpha 1.0.0"),
+        "{up_pinned_only}"
+    );
+
+    // `--ignore-pin` explicitly bypasses the pin for that invocation.
+    f.ok(&["upgrade", "acme/alpha", "--ignore-pin"]);
+    let list = f.ok(&["list", "-z"]);
+    assert!(
+        list.lines().any(|l| l == "acme/alpha|1.2.0|user|true"),
+        "{list}"
+    );
+    f.ok(&["unpin", "acme/alpha"]);
+    let list = f.ok(&["list", "-z"]);
+    assert!(
+        list.lines().any(|l| l == "acme/alpha|1.2.0|user|false"),
+        "{list}"
+    );
+}
+
+#[test]
+fn pinned_dependency_blocks_transitive_upgrade_unless_ignore_pin() {
+    let f = DependencyFixture::new();
+    f.publish("base", "1.0.0", &[], "");
+    f.publish("app", "1.0.0", &[("base", "^1.0")], "");
+    f.ok(&["-y", "install", "acme/app"]);
+    f.ok(&["pin", "acme/base"]);
+
+    f.publish("base", "1.1.0", &[], "");
+    f.publish("app", "1.1.0", &[("base", ">=1.1.0")], "");
+
+    let blocked = f.run(&["upgrade", "acme/app"]);
+    assert!(!blocked.status.success());
+    let err = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        err.contains("dependency acme/base is pinned at 1.0.0"),
+        "{err}"
+    );
+    assert!(err.contains("vget unpin acme/base"), "{err}");
+    assert!(err.contains("--ignore-pin"), "{err}");
+    let list = f.ok(&["list", "-z"]);
+    assert!(
+        list.lines().any(|l| l == "acme/app|1.0.0|user|false"),
+        "{list}"
+    );
+    assert!(
+        list.lines().any(|l| l == "acme/base|1.0.0|user|true"),
+        "{list}"
+    );
+
+    f.ok(&["upgrade", "acme/app", "--ignore-pin"]);
+    let list = f.ok(&["list", "-z"]);
+    assert!(
+        list.lines().any(|l| l == "acme/app|1.1.0|user|false"),
+        "{list}"
+    );
+    assert!(
+        list.lines().any(|l| l == "acme/base|1.1.0|user|true"),
+        "{list}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_alias_x_runs_installed_binary() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let pkg_dir = tmp.path().join("pkg");
+    fs::create_dir_all(pkg_dir.join("bin")).unwrap();
+    let bin = pkg_dir.join("bin/x-hello");
+    fs::write(&bin, "#!/bin/sh\necho from-x-alias\n").unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        pkg_dir.join("vpkg.toml"),
+        "[package]\nid = \"acme/x-tool\"\nversion = \"1.0.0\"\n[install]\nbins = [\"bin/x-hello\"]\n",
+    )
+    .unwrap();
+    let archive = tmp.path().join("x-tool.vpkg");
+    assert!(
+        Command::new(vget_bin())
+            .args(["pack"])
+            .arg(&pkg_dir)
+            .arg("-o")
+            .arg(&archive)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let install = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["install"])
+        .arg(&archive)
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    let via_exec = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["exec", "x-hello"])
+        .output()
+        .unwrap();
+    assert!(via_exec.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&via_exec.stdout).trim(),
+        "from-x-alias"
+    );
+    let via_x = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["x", "x-hello"])
+        .output()
+        .unwrap();
+    assert!(
+        via_x.status.success(),
+        "{}",
+        String::from_utf8_lossy(&via_x.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&via_x.stdout).trim(),
+        "from-x-alias"
+    );
+}
+
+#[test]
+fn sources_rename_aliases_and_global_flags_work() {
+    let f = DependencyFixture::new();
+    f.publish("tool", "1.0.0", &[], "");
+
+    // Canonical `sources` command and `ls` alias, plus compatibility `registry` aliases.
+    assert!(f.run(&["sources", "list"]).status.success());
+    assert!(f.run(&["sources", "ls"]).status.success());
+    assert!(f.run(&["source", "list"]).status.success());
+    assert!(f.run(&["registry", "list"]).status.success());
+
+    // Canonical `--source` global flag installs from the feed.
+    let install = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&f.root)
+        .arg("--source")
+        .arg(&f.registry)
+        .arg("--no-default-source")
+        .args(["-y", "install", "acme/tool"])
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    assert!(f.root.join("user/bin/tool").is_file());
+
+    // `sources add` persists a named feed.
+    let add = f.run(&["sources", "add", "corp", f.registry.to_str().unwrap()]);
+    assert!(
+        add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    let listed = f.ok(&["sources", "ls", "--json"]);
+    let entries: serde_json::Value = serde_json::from_str(&listed).unwrap();
+    assert!(
+        entries
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["name"] == "corp")
+    );
+
+    // Compatibility `--registry` and `--no-default-feed` still work.
+    let compat = Command::new(vget_bin())
+        .arg("--root")
+        .arg(&f.root)
+        .arg("--registry")
+        .arg(&f.registry)
+        .arg("--no-default-feed")
+        .args(["registry", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        compat.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compat.stderr)
+    );
+}
+
+#[test]
+fn narrow_terminal_help_wraps_and_indents_continuations() {
+    let vget = vget_bin();
+    let cases: Vec<(&PathBuf, Vec<&str>)> = vec![
+        (&vget, vec!["--help"]),
+        (&vget, vec!["-h"]),
+        (&vget, vec!["install", "--help"]),
+        (&vget, vec!["sources", "--help"]),
+    ];
+    for width in [50usize, 60, 80] {
+        for (bin, args) in &cases {
+            let output = Command::new(bin)
+                .env("COLUMNS", width.to_string())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{bin:?} {args:?} COLUMNS={width} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                !stdout.contains('\x1b'),
+                "help emitted ANSI escapes: {stdout}"
+            );
+            let lines: Vec<&str> = stdout.lines().collect();
+            let max_len = lines
+                .iter()
+                .map(|line| line.chars().count())
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_len <= 100,
+                "{bin:?} {args:?} COLUMNS={width}: line exceeded 100 cols ({max_len})\n{stdout}"
+            );
+            let usage_index = lines
+                .iter()
+                .position(|line| line.starts_with("Usage:"))
+                .expect("help includes Usage line");
+            for line in &lines[usage_index + 1..] {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if line.starts_with(char::is_whitespace) {
+                    continue;
+                }
+                // Section headings and help entries at column 0 are allowed; wrapped
+                // description continuation lines must be indented under their entry.
+                assert!(
+                    line.ends_with(':') || line.starts_with("Usage:"),
+                    "{bin:?} {args:?} COLUMNS={width}: unindented wrapped description line: {line:?}\n{stdout}"
+                );
+            }
+            // Ensure narrow widths actually wrap at least one option/subcommand description.
+            if width < 76 {
+                assert!(
+                    lines.iter().any(|line| line.starts_with("          ")),
+                    "{bin:?} {args:?} COLUMNS={width}: expected next-line indented help"
+                );
+            }
+        }
+    }
+}
