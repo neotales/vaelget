@@ -93,7 +93,7 @@ pub enum DemandCategory {
     Scheduler,
     /// Constrained JS/TS install or uninstall script (`vaeljs-lite`).
     Script,
-    /// Script module capabilities (`vael:fs`, `vael:exec`, `vael:env`, ...).
+    /// Script module capabilities (`vael:fs`, `vael:exec`, `vael:os/env`, ...).
     ScriptModules,
     /// Terminating running processes before file replacement (`kill_processes`).
     ProcessControl,

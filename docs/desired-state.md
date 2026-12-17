@@ -64,7 +64,7 @@ vget render workspace.vts --section deploy.packages --format toml
 - `vget apply` and `vget validate` default `--section` to `packages` when omitted, so sibling `env`, `tasks`, `context`, and `vault` sections are never read as desired package state.
 - `vget apply` defaults the effective scope to `project` rooted at the profile directory when `--scope` is omitted.
 - Omitting the profile argument on `vget apply` auto-discovers the nearest `vaelenv.*` file from `--project` or the current directory.
-- Vaelhearth-style `vaelenv.ts` files importing `defineConfig`, `defineProject`, `definePackages`, `defineTask`, `defineJob`, `defineContext`, `defineEnv`, or `defineVault` from `"vael:hearth"` evaluate through a pure pass-through shim, and only the `packages` section is extracted.
+- `vaelenv.ts` files importing `defineConfig`, `defineProject`, `definePackages`, `defineTask`, `defineJob`, `defineContext`, `defineEnv`, or `defineVault` from `"vael:env"` (the canonical shared multi-tool config shim; `"vael:hearth"` remains a temporary compatibility alias) evaluate through a pure pass-through shim, and only the `packages` section is extracted.
 
 Explicit `--section` and `--scope` options override these defaults.
 

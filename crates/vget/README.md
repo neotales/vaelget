@@ -27,7 +27,7 @@ vget pack ./hello --output /tmp/hello.vpkg
 vget --root /tmp/sandbox install /tmp/hello.vpkg
 ```
 
-`vget apply` and `vget validate` auto-handle `vaelenv.vts`, `.vaelenv.vts`, `vaelenv.ts`, `.vaelenv.ts`, `vaelenv.toml`, `.vaelenv.toml`, `vaelenv.yaml`, `.vaelenv.yaml`, `vaelenv.yml`, and `.vaelenv.yml`: they default to the `packages` section, `vget apply` defaults to project scope rooted at the profile directory when `--scope` is omitted, and omitting the profile auto-discovers the nearest `vaelenv.*` file. Script profiles may import declarative helpers from `vael:hearth`; they are pure pass-throughs so only `packages` is extracted.
+`vget apply` and `vget validate` auto-handle `vaelenv.vts`, `.vaelenv.vts`, `vaelenv.ts`, `.vaelenv.ts`, `vaelenv.toml`, `.vaelenv.toml`, `vaelenv.yaml`, `.vaelenv.yaml`, `vaelenv.yml`, and `.vaelenv.yml`: they default to the `packages` section, `vget apply` defaults to project scope rooted at the profile directory when `--scope` is omitted, and omitting the profile auto-discovers the nearest `vaelenv.*` file. Script profiles may import declarative helpers from `vael:env` (with `vael:hearth` as a temporary compatibility alias); they are pure pass-throughs so only `packages` is extracted.
 
 For directory-switching shell integration, `vget shell hook <shell>` prints hooks for bash, zsh, fish, powershell, and nushell (`--shims` prepends the managed shims directory). `vget shell activate <shell>` (with `--hook` for hook invocations), `vget shell deactivate <shell>`, and the legacy `vget env` emit validated activation/restoration scripts. Completions are available via `vget shell completion <shell>` / `vget shell completions <shell>` (hidden from help) and the legacy `vget completion <shell>`.
 

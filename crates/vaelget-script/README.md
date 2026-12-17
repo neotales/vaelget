@@ -1,6 +1,6 @@
 # `vaelget-script` — 0.0.0-alpha.0
 
-Runs constrained JavaScript and TypeScript package configuration and lifecycle scripts on the pinned `vaeljs-lite-core` QuickJS runtime. This is not an unrestricted host JavaScript runtime.
+Runs constrained JavaScript and TypeScript package configuration and lifecycle scripts on the pinned `vaeljs-lite-core` (`=0.0.0-alpha.21`) QuickJS runtime. This is not an unrestricted host JavaScript runtime. Host environment access in install scripts is the privileged `vael:os/env` module (demanded in `[demands] script_modules` and explicitly accepted); `"vael:env"` is the zero-privilege declarative config shim for `vaelenv.ts` (with `"vael:hearth"` as a temporary compatibility alias).
 
 ```toml
 [dependencies]

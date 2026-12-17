@@ -7671,7 +7671,7 @@ fn vaelenv_files_apply_and_validate_packages_only_in_project_scope() {
                     "packages = [{{ id = \"{pkg_id}\", path = \"./hello.vpkg\" }}]\n[env]\nSHOULD_NOT_APPLY = \"1\"\n[tasks]\nbootstrap = \"true\"\n"
                 ),
                 "vaelenv.ts" => format!(
-                    "import {{ defineConfig }} from \"vael:hearth\";\nexport default defineConfig({{\n  env: {{ SHOULD_NOT_APPLY: \"1\" }},\n  tasks: {{ bootstrap: \"true\" }},\n  packages: [{{ id: \"{pkg_id}\", path: \"./hello.vpkg\" }}],\n}});\n"
+                    "import {{ defineConfig }} from \"vael:env\";\nexport default defineConfig({{\n  env: {{ SHOULD_NOT_APPLY: \"1\" }},\n  tasks: {{ bootstrap: \"true\" }},\n  packages: [{{ id: \"{pkg_id}\", path: \"./hello.vpkg\" }}],\n}});\n"
                 ),
                 _ => unreachable!(),
             };
@@ -7765,4 +7765,37 @@ fn vaelenv_files_apply_and_validate_packages_only_in_project_scope() {
             );
         }
     }
+
+    // Quick check: `"vael:hearth"` remains a temporary compatibility alias
+    // for the canonical `"vael:env"` declarative config shim.
+    let hearth_project = tmp.path().join("project-hearth-alias");
+    fs::create_dir_all(&hearth_project).unwrap();
+    let hearth_pkg_id = "acme/hello-hearth-alias";
+    let hearth_package =
+        pack_payload_package(&tmp.path().join("pkg-hearth-alias"), hearth_pkg_id, "1.0.0");
+    fs::copy(&hearth_package, hearth_project.join("hello.vpkg")).unwrap();
+    let hearth_profile = hearth_project.join("vaelenv.ts");
+    fs::write(
+        &hearth_profile,
+        format!(
+            "import {{ defineConfig }} from \"vael:hearth\";\nexport default defineConfig({{\n  env: {{ SHOULD_NOT_APPLY: \"1\" }},\n  packages: [{{ id: \"{hearth_pkg_id}\", path: \"./hello.vpkg\" }}],\n}});\n"
+        ),
+    )
+    .unwrap();
+    let hearth_validated = Command::new(vget_bin())
+        .arg("validate")
+        .arg(&hearth_profile)
+        .env("VAELGET_DISABLE_DEFAULT_FEED", "1")
+        .output()
+        .unwrap();
+    assert!(
+        hearth_validated.status.success(),
+        "vael:hearth alias validate: {}",
+        String::from_utf8_lossy(&hearth_validated.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&hearth_validated.stdout).contains("valid machine profile"),
+        "vael:hearth alias validate: {}",
+        String::from_utf8_lossy(&hearth_validated.stdout)
+    );
 }

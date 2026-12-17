@@ -55,7 +55,7 @@ vget validate vaelenv.ts            # validates only the packages section
 vget apply vaelenv.yaml --section packages --project .   # explicit overrides still work
 ```
 
-Vaelhearth-style `vaelenv.ts` files may `import { defineConfig } from "vael:hearth"`; `vget` evaluates a pure pass-through shim and reads only `packages`, ignoring sibling `env`, `tasks`, and `vault` sections. Explicit `--section` and `--scope` flags always override the defaults.
+`vaelenv.ts` files may `import { defineConfig } from "vael:env"` (the canonical shared multi-tool config shim, with `"vael:hearth"` as a temporary compatibility alias); `vget` evaluates a pure pass-through shim and reads only `packages`, ignoring sibling `env`, `tasks`, and `vault` sections. Explicit `--section` and `--scope` flags always override the defaults.
 
 Activate project-scoped tools in the current shell or for one command:
 

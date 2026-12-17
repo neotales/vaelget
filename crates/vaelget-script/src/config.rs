@@ -22,12 +22,13 @@ use crate::{BoundedWriter, ScriptOptions, read_buffer, rewrite_vael_import_speci
 
 const CONFIG_SDK_JS: &str = include_str!("config_sdk.js");
 
-/// Pure, zero-privilege pass-through shim for Vaelhearth's `"vael:hearth"` module.
+/// Pure, zero-privilege pass-through shim for the canonical `"vael:env"` module
+/// (with `"vael:hearth"` as a temporary compatibility alias).
 ///
 /// Returns each declarative helper's input unchanged so real `vaelenv.ts` files
-/// (`import { defineConfig } from "vael:hearth"`) evaluate inside `vaelget-script`
+/// (`import { defineConfig } from "vael:env"`) evaluate inside `vaelget-script`
 /// and host sections such as `env` and `tasks` remain inert.
-const HEARTH_SDK_JS: &str = r#"
+const VAEL_ENV_SDK_JS: &str = r#"
 const identity = (value) => value;
 export const defineConfig = identity;
 export const defineProject = identity;
@@ -510,7 +511,10 @@ where
 
     let sdk_config = HostModule::new("vaelget:config").with_esm_wrapper(CONFIG_SDK_JS);
     let sdk_vpkg = HostModule::new("vaelget:vpkg").with_esm_wrapper(CONFIG_SDK_JS);
-    let sdk_hearth = HostModule::new("vael:hearth").with_esm_wrapper(HEARTH_SDK_JS);
+    // Canonical shared multi-tool `vaelenv.ts` config helper.
+    let sdk_env = HostModule::new("vael:env").with_esm_wrapper(VAEL_ENV_SDK_JS);
+    // Temporary compatibility alias until `vaelhearth` finishes cutting over.
+    let sdk_hearth = HostModule::new("vael:hearth").with_esm_wrapper(VAEL_ENV_SDK_JS);
 
     let stdout_buf = BoundedWriter::into_arc();
     let stderr_buf = BoundedWriter::into_arc();
@@ -551,7 +555,12 @@ where
         .with_host_module(internal_module)
         .with_host_module(sdk_config)
         .with_host_module(sdk_vpkg)
+        .with_host_module(sdk_env)
         .with_host_module(sdk_hearth)
+        // `vael:os/env` (privileged host env) is rejected during hermetic
+        // config evaluation; `"vael:env"` above is the separate
+        // zero-privilege declarative config shim.
+        .with_blocked_builtins(vec!["vael:os/env".to_owned()])
         .with_virtual_fs(vfs);
 
     let mut runtime = Runtime::with_options(runtime_opts)

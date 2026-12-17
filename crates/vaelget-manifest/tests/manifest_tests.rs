@@ -515,6 +515,22 @@ name = "systemd"
 }
 
 #[test]
+fn vael_os_env_is_privileged_and_legacy_vael_env_fails_closed() {
+    use vaelget_manifest::{is_privileged_script_module, validate_script_module};
+
+    assert_eq!(
+        validate_script_module("vael:os/env").unwrap(),
+        "vael:os/env"
+    );
+    assert!(is_privileged_script_module("vael:os/env"));
+    // `vaeljs 0.0.0-alpha.21` removed `vael:env` (host env) with no alias and
+    // reclaimed `"vael:env"` for the declarative `vaelenv.ts` config namespace,
+    // so it must not validate as a privileged script module demand.
+    assert!(validate_script_module("vael:env").is_err());
+    assert!(!is_privileged_script_module("vael:env"));
+}
+
+#[test]
 fn roundtrips_rich_manifests_across_toml_yaml_and_json() {
     let rich_toml = r#"
 schema_version = 1

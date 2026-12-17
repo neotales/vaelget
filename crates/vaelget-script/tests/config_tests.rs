@@ -216,7 +216,13 @@ export default defineConfig({
         .is_err()
     );
 
-    for bad_mod in ["vael:fs", "vael:exec", "vael:fetch", "node:fs"] {
+    for bad_mod in [
+        "vael:fs",
+        "vael:exec",
+        "vael:fetch",
+        "vael:os/env",
+        "node:fs",
+    ] {
         let src = format!(
             r#"import * as x from "{bad_mod}"; export default defineConfig({{ package: {{ id: "neotales/bad", version: "1.0.0" }}, x }});"#
         );
@@ -1428,17 +1434,21 @@ export default defineConfig({
 }
 
 #[test]
-fn vaelenv_hearth_module_extracts_packages_section_only() {
+fn vaelenv_env_module_extracts_packages_section_only_and_hearth_alias_still_works() {
     use vaelget_core::InstallScope;
     use vaelget_manifest::{DesiredPackageSource, MachineParseOptions};
     use vaelget_script::{ScriptOptions, eval_machine_section_file};
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("vaelenv.ts");
-    std::fs::write(
-        &path,
-        r#"
-import {
+    // `"vael:env"` is the canonical declarative `vaelenv.ts` config shim;
+    // `"vael:hearth"` remains a temporary compatibility alias.
+    for specifier in ["vael:env", "vael:hearth"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vaelenv.ts");
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+import {{
   defineConfig,
   defineProject,
   definePackages,
@@ -1447,47 +1457,95 @@ import {
   defineContext,
   defineEnv,
   defineVault,
-} from "vael:hearth";
+}} from "{specifier}";
 
-export default defineConfig({
-  project: defineProject({ name: "demo" }),
-  env: defineEnv({ EDITOR: "nvim", SECRET_TOKEN: "should-not-leak" }),
-  tasks: {
-    bootstrap: defineTask({ command: "echo boot" }),
-    nightly: defineJob({ schedule: "0 3 * * *" }),
-  },
-  context: defineContext({ region: "local" }),
-  vault: defineVault({ key: "value" }),
+export default defineConfig({{
+  project: defineProject({{ name: "demo" }}),
+  env: defineEnv({{ EDITOR: "nvim", SECRET_TOKEN: "should-not-leak" }}),
+  tasks: {{
+    bootstrap: defineTask({{ command: "echo boot" }}),
+    nightly: defineJob({{ schedule: "0 3 * * *" }}),
+  }},
+  context: defineContext({{ region: "local" }}),
+  vault: defineVault({{ key: "value" }}),
   packages: definePackages([
     "acme/ripgrep@14.1.0",
     "brew:jq",
-    { id: "acme/vpkg-app", path: "./dist/app.vpkg" },
+    {{ id: "acme/vpkg-app", path: "./dist/app.vpkg" }},
   ]),
-});
-"#,
-    )
-    .unwrap();
+}});
+"#
+            ),
+        )
+        .unwrap();
 
-    let profile = eval_machine_section_file(
-        &path,
-        BTreeMap::new(),
-        &MachineParseOptions::default()
-            .with_section("packages")
-            .with_default_scope(InstallScope::Project),
-        &ScriptOptions::default(),
-    )
-    .unwrap();
-    assert_eq!(profile.packages.len(), 3);
-    assert_eq!(profile.defaults.scope, InstallScope::Project);
-    assert_eq!(profile.packages[0].id.as_str(), "acme/ripgrep");
-    assert_eq!(profile.packages[0].version.as_deref(), Some("14.1.0"));
-    assert!(matches!(
-        &profile.packages[1].source,
-        DesiredPackageSource::Ospm { provider, package }
-            if provider.as_str() == "brew" && package == "jq"
-    ));
-    let json = profile.to_json_string().unwrap();
-    assert!(!json.contains("SECRET_TOKEN"), "{json}");
-    assert!(!json.contains("bootstrap"), "{json}");
-    assert!(!json.contains("nightly"), "{json}");
+        let profile = eval_machine_section_file(
+            &path,
+            BTreeMap::new(),
+            &MachineParseOptions::default()
+                .with_section("packages")
+                .with_default_scope(InstallScope::Project),
+            &ScriptOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(profile.packages.len(), 3, "{specifier}");
+        assert_eq!(profile.defaults.scope, InstallScope::Project);
+        assert_eq!(profile.packages[0].id.as_str(), "acme/ripgrep");
+        assert_eq!(profile.packages[0].version.as_deref(), Some("14.1.0"));
+        assert!(matches!(
+            &profile.packages[1].source,
+            DesiredPackageSource::Ospm { provider, package }
+                if provider.as_str() == "brew" && package == "jq"
+        ));
+        let json = profile.to_json_string().unwrap();
+        assert!(!json.contains("SECRET_TOKEN"), "{specifier}: {json}");
+        assert!(!json.contains("bootstrap"), "{specifier}: {json}");
+        assert!(!json.contains("nightly"), "{specifier}: {json}");
+    }
+}
+
+#[test]
+fn vael_os_env_host_access_is_rejected_in_config_eval() {
+    use vaelget_manifest::MachineParseOptions;
+    use vaelget_script::eval_machine_section_source;
+
+    // Host env access via `vael:os/env` is unavailable during hermetic
+    // config evaluation: `get("PATH")` yields no host value, so a config
+    // that tries to use it as a package entry fails closed.
+    let leaking = br#"
+import { get } from "vael:os/env";
+export default { packages: [get("PATH")] };
+"#;
+    assert!(
+        eval_machine_section_source(
+            "vaelenv.ts",
+            leaking,
+            &BTreeMap::new(),
+            &ConfigEvalContext::default(),
+            &MachineParseOptions::default().with_section("packages"),
+            &ScriptOptions::default(),
+        )
+        .is_err(),
+        "vael:os/env host values must be rejected/unavailable in config evaluation"
+    );
+
+    // Even a config that would otherwise be valid is rejected when it
+    // imports the privileged host-env module during config evaluation.
+    let isolated = br#"
+import { get } from "vael:os/env";
+if (get("PATH") !== undefined) throw new Error("host PATH leaked into config eval");
+export default { packages: ["neotales/ripgrep"] };
+"#;
+    assert!(
+        eval_machine_section_source(
+            "vaelenv.ts",
+            isolated,
+            &BTreeMap::new(),
+            &ConfigEvalContext::default(),
+            &MachineParseOptions::default().with_section("packages"),
+            &ScriptOptions::default(),
+        )
+        .is_err(),
+        "vael:os/env import must be rejected during config evaluation"
+    );
 }

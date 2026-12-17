@@ -1690,6 +1690,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "md-5"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+dependencies = [
+ "cfg-if",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2162,6 +2172,15 @@ checksum = "4dcd034599e63b970727f70d79e02d62390a4a84f7c6b827c27c46d5ac3fa622"
 dependencies = [
  "ar_archive_writer",
  "cc",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.42.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
@@ -3561,21 +3580,6 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "ureq"
-version = "2.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02d1a66277ed75f640d608235660df48c8e3c19f3b4edb6a263315626cc3c01d"
-dependencies = [
- "base64 0.22.1",
- "log",
- "once_cell",
- "rustls",
- "rustls-pki-types",
- "url",
- "webpki-roots 0.26.11",
-]
-
-[[package]]
-name = "ureq"
 version = "3.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d14ef2a0a9a4a8ae4425f87bf7e33a29dcbb7ccfa382d5becaae62dca7e588a4"
@@ -3587,7 +3591,7 @@ dependencies = [
  "rustls-pki-types",
  "ureq-proto",
  "utf8-zero",
- "webpki-roots 1.0.12",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -3729,7 +3733,7 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
- "ureq 3.6.0",
+ "ureq",
  "vaelget-config",
  "vaelget-core",
  "vaelget-env",
@@ -3766,7 +3770,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "ureq 3.6.0",
+ "ureq",
  "vaelget-core",
 ]
 
@@ -3796,7 +3800,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml",
- "ureq 3.6.0",
+ "ureq",
  "vaelget-core",
  "vaelget-manifest",
  "vaelget-vpkg",
@@ -3841,9 +3845,9 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-builtins"
-version = "0.0.0-alpha.18"
+version = "0.0.0-alpha.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc1ae85d3dac3958b8639f4a671d1dcf1ab33ddc7d43ea766e6b3e765032535f"
+checksum = "df68641b06e4264f4f6163b10d30758df56f436ba0d41d5b07ea77b05757835f"
 dependencies = [
  "getrandom 0.4.4",
  "unicode-general-category",
@@ -3853,9 +3857,9 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-lite-core"
-version = "0.0.0-alpha.18"
+version = "0.0.0-alpha.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "daac5254a2a9ece825ecd3cce97cf8cd9a1986d144c8317737c1f82d593b64cc"
+checksum = "bd6614c85f9bdfeb365218b2fbe54882c5e905b059d1395adcfa8efde64d1fa8"
 dependencies = [
  "getrandom 0.4.4",
  "serde_json",
@@ -3870,9 +3874,9 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-module-policy"
-version = "0.0.0-alpha.18"
+version = "0.0.0-alpha.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2be5e69b7325a634673a4dd50fe0adfeacf78736aa7beb49494f1722ca58400a"
+checksum = "aee7b864da48707276bf1534474ebf150921e473347068c3dba46f9a2810a37f"
 dependencies = [
  "deno_ast",
  "url",
@@ -3900,28 +3904,32 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-std"
-version = "0.0.0-alpha.18"
+version = "0.0.0-alpha.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f79ce9cec1b2300b9754ec3ed09f527f3e77af68740f91be243098bb8d9e111"
+checksum = "2d2fde4736ad700c81263cb372ed4baa98ce0feabccd6f2168e594676623a954"
 dependencies = [
  "aes",
  "aes-gcm",
+ "base64 0.23.1",
  "bcrypt",
  "blake2",
  "blake3",
  "brotli",
  "cbc",
+ "crc32fast",
  "dom_query",
  "flate2",
  "getrandom 0.4.4",
  "hmac",
  "indexmap",
  "libc",
+ "md-5",
  "neotales-dotenv",
  "neotales-env",
  "neotales-gotmpl",
  "neotales-sprig",
  "pbkdf2",
+ "quick-xml",
  "rustix",
  "rustls",
  "rustls-pki-types",
@@ -3931,10 +3939,10 @@ dependencies = [
  "sha1 0.11.0",
  "sha2",
  "thiserror",
- "ureq 2.12.1",
+ "ureq",
  "url",
  "vaeljs-builtins",
- "webpki-roots 1.0.12",
+ "webpki-roots",
  "windows-sys 0.61.2",
  "zeroize",
  "zstd",
@@ -4067,15 +4075,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
 dependencies = [
  "rustls-pki-types",
-]
-
-[[package]]
-name = "webpki-roots"
-version = "0.26.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
-dependencies = [
- "webpki-roots 1.0.12",
 ]
 
 [[package]]

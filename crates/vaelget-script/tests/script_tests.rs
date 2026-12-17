@@ -188,6 +188,7 @@ fn forbidden_modules_infinite_loops_and_traversal_fail_closed() {
     for forbidden in [
         "vael:exec",
         "vael:fetch",
+        "vael:os/env",
         "vael:ssh",
         "vael:os/proc",
         "node:fs",
@@ -419,6 +420,91 @@ export function install() { exec("true", []); }
     assert!(
         exec_res.is_err(),
         "un-demanded vael:exec must be denied even when vael:fs is accepted"
+    );
+}
+
+#[test]
+fn vael_os_env_requires_demands_and_explicit_acceptance() {
+    let script = br#"
+import { get } from "vael:os/env";
+export function install(vg) {
+  vg.writeConfig("env.txt", get("PATH") ?? "missing");
+}
+"#;
+
+    let demands = ManifestDemands {
+        script: true,
+        script_modules: vec!["vael:os/env".into()],
+        ..Default::default()
+    };
+
+    // 1. Denied without acceptance.
+    assert!(
+        run_install_script_with_capabilities(
+            "scripts/install.js",
+            script,
+            &BTreeMap::new(),
+            &sample_ctx("linux"),
+            &ScriptOptions::default(),
+            InstallScope::User,
+            &demands,
+            &ScriptCapabilities::default(),
+        )
+        .is_err(),
+        "unaccepted vael:os/env demand must fail closed"
+    );
+
+    // 2. Works when demanded and accepted, reading a real host env var.
+    let caps = ScriptCapabilities {
+        accepted_modules: BTreeSet::from(["vael:os/env".to_owned()]),
+    };
+    let out = run_install_script_with_capabilities(
+        "scripts/install.js",
+        script,
+        &BTreeMap::new(),
+        &sample_ctx("linux"),
+        &ScriptOptions::default(),
+        InstallScope::User,
+        &demands,
+        &caps,
+    )
+    .unwrap();
+    let expected_path = std::env::var("PATH").unwrap_or_default();
+    assert_eq!(out.actions.len(), 1);
+    assert_eq!(
+        out.actions[0],
+        InstallAction::WriteFile {
+            root: SafeRoot::Config,
+            dest: "env.txt".into(),
+            content: expected_path,
+            executable: false,
+            overwrite: false,
+        }
+    );
+
+    // 3. Denied via stub when another privileged module (`vael:fs`) is
+    // demanded/accepted but `vael:os/env` is not.
+    let fs_demands = ManifestDemands {
+        script: true,
+        script_modules: vec!["vael:fs".into()],
+        ..Default::default()
+    };
+    let fs_caps = ScriptCapabilities {
+        accepted_modules: BTreeSet::from(["vael:fs".to_owned()]),
+    };
+    assert!(
+        run_install_script_with_capabilities(
+            "scripts/install.js",
+            script,
+            &BTreeMap::new(),
+            &sample_ctx("linux"),
+            &ScriptOptions::default(),
+            InstallScope::User,
+            &fs_demands,
+            &fs_caps,
+        )
+        .is_err(),
+        "un-demanded vael:os/env must be denied via stub even when vael:fs is accepted"
     );
 }
 

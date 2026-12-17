@@ -98,7 +98,7 @@ kill_processes = ["my-daemon"]
 file_extensions = true
 desktop_shortcuts = true
 menu_entries = true
-script_modules = ["vael:fs"]
+script_modules = ["vael:fs", "vael:os/env"]
 reboot = true
 machine = true
 env = true
@@ -110,6 +110,8 @@ allow_chmod = true
 allow_acl = true
 allow_extract = true
 ```
+
+`script_modules` entries such as `vael:os/env` are privileged host modules: they must be demanded here and explicitly accepted (or auto-accepted by policy) before a script runs; undeclared privileged modules are denied. (`"vael:env"` is not a script module — it is the zero-privilege declarative config shim for `vaelenv.ts` files, with `"vael:hearth"` as a temporary compatibility alias.)
 
 Optional reboot metadata lives under `[install]`:
 

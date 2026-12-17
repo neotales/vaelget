@@ -377,7 +377,7 @@ pub struct DemandsPolicy {
     #[serde(default)]
     pub auto_accept: Vec<String>,
     /// Privileged `vael:*` script modules automatically accepted without prompt
-    /// (e.g. `["vael:fs", "vael:env"]` or `["*"]`). Empty by default.
+    /// (e.g. `["vael:fs", "vael:os/env"]` or `["*"]`). Empty by default.
     #[serde(default)]
     pub auto_accept_script_modules: Vec<String>,
     /// Demand category labels unconditionally denied before script execution.
@@ -629,7 +629,7 @@ auto_accept_all = false
 auto_accept_low_risk = true
 # auto_accept = ["service", "scheduler", "kill_processes", "script", "env", "win_registry"]
 auto_accept = []
-# auto_accept_script_modules = ["vael:fs", "vael:env"]
+# auto_accept_script_modules = ["vael:fs", "vael:os/env"]
 auto_accept_script_modules = []
 deny = []
 deny_script_modules = []

@@ -2,7 +2,7 @@
 //!
 //! By default, package install scripts execute strictly inside an in-memory `VirtualFs`
 //! with bounded memory, stack, and CPU tick budgets, isolating `vael:fs` and blocking all
-//! host OS modules (`vael:exec`, `vael:fetch`, `vael:env`, `vael:archive`, etc.).
+//! host OS modules (`vael:exec`, `vael:fetch`, `vael:os/env`, `vael:archive`, etc.).
 //!
 //! When a manifest explicitly declares host-capable modules in `[demands] script_modules`
 //! AND those exact modules are accepted by the user or configured auto-accept policy via
@@ -347,7 +347,13 @@ fn run_lifecycle_script(
             lifecycle,
         );
         vfs.insert("/vaelget/runner.js".to_owned(), runner_js.into_bytes());
-        runtime_opts = runtime_opts.with_virtual_fs(vfs);
+        // `vael:os/env` is VFS-active (empty in-memory store) in
+        // `vaeljs-lite-core` 0.0.0-alpha.21, but Vaelget classifies it as
+        // privileged: default scripts must not import it at all. Host env
+        // access is only available in host mode via demands + acceptance.
+        runtime_opts = runtime_opts
+            .with_virtual_fs(vfs)
+            .with_blocked_builtins(vec!["vael:os/env".to_owned()]);
         entry_specifier = "/vaelget/runner.js".to_owned();
     } else {
         // Host-capable mode: only expose privileged `vael:*` modules explicitly listed in

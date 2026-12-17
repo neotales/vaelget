@@ -1,6 +1,6 @@
 # Script and config authoring
 
-Vaelget embeds `vaeljs-lite-core` version `=0.0.0-alpha.18`, which runs package configs and lifecycle scripts in QuickJS. The runtime does not provide shell access. See [the architecture review](architecture-review.md) for its resource limits and security boundary.
+Vaelget embeds `vaeljs-lite-core` version `=0.0.0-alpha.21`, which runs package configs and lifecycle scripts in QuickJS. The runtime does not provide shell access. See [the architecture review](architecture-review.md) for its resource limits and security boundary.
 
 ## Supported file types
 
@@ -36,7 +36,7 @@ Use `vget init --format vts|ts|vjs|js|toml|yaml` to create a package config (omi
 
 ## Pass host-evaluated config to Rust
 
-Vaelhearth, Vaelflow, and Vaelimago can evaluate host-only modules such as `vael:hearth`, then pass the resulting JSON value into `MachineProfile::from_json_value(&value, &options)`. Set the default scope to project for project tools:
+Vaelhearth, Vaelflow, and Vaelimago can evaluate host-only modules, then pass the resulting JSON value into `MachineProfile::from_json_value(&value, &options)`. For declarative `vaelenv.ts` files, `vget` provides `"vael:env"` as the canonical shared multi-tool config shim (pure pass-through helpers such as `defineConfig`/`definePackages`); `"vael:hearth"` remains a temporary compatibility alias until `vaelhearth` finishes cutting over. Set the default scope to project for project tools:
 
 ```rust
 let options = MachineParseOptions::default()
@@ -80,4 +80,4 @@ The installer checks every action against the manifest's `[demands]` and package
 
 By default, scripts use an in-memory virtual filesystem capped at 4 MiB. The runtime caps the heap at 16 MiB, the stack at 1 MiB, and execution at 500,000 interrupt ticks. Scripts cannot access host files, the network, processes, or environment variables by default.
 
-Privileged `vael:*` modules require declarations under `[demands].script_modules` and approval through `--accept-script-module MODULE` or policy. `--root` blocks host-access modules.
+Privileged `vael:*` modules require declarations under `[demands].script_modules` and approval through `--accept-script-module MODULE` or policy. `--root` blocks host-access modules. Host environment access in install scripts is the privileged `vael:os/env` module (demanded and accepted like `vael:fs`/`vael:exec`); `"vael:env"` is not a script module — it is the zero-privilege declarative config shim for `vaelenv.ts` described above.
