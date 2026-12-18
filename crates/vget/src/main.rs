@@ -18,7 +18,8 @@ use ui::{ColorLevel, ColorMode, Role};
 use vaelget_config::{
     DemandsPolicy, FeatureFlags, FeedConfig, OFFICIAL_DEFAULT_FEED_NAME,
     OFFICIAL_DEFAULT_FEED_PUBKEY, OFFICIAL_DEFAULT_FEED_URL, PlatformEnvBases, PlatformRoots,
-    ResolvedFeed, VaelgetConfig, load_vaelget_config,
+    ResolvedFeed, VaelgetConfig, canonical_legacy_policy_module, is_legacy_vael_env_module,
+    load_vaelget_config, warn_legacy_vael_env_once,
 };
 use vaelget_core::{
     CoreError, DELEGATION_CHAIN_ENV, EnvVarOp, InstallJournal, InstallScope, InstalledDependency,
@@ -28,7 +29,8 @@ use vaelget_core::{
 use vaelget_installer::download::download_to_path_with_hosts;
 use vaelget_installer::self_update::{
     ReleaseTarget, SelfUpdateComparison, SelfUpdateOptions, SelfUpdatePlan, SelfUpdateReport,
-    SelfUpdateStatus, check_self_update, perform_self_update, resolve_self_update_install_dir,
+    SelfUpdateStatus, check_self_update, perform_self_update_with_plan,
+    resolve_self_update_install_dir_with_source,
 };
 use vaelget_installer::{
     BinaryInstall, CompiledPackage, PackageSource, PrepareOptions, UninstallOptions,
@@ -124,7 +126,8 @@ struct Cli {
     #[arg(long, global = true)]
     allow_file_urls: bool,
 
-    /// Overwrite existing files during install.
+    /// Overwrite existing files during install; for `self update`, allow
+    /// reinstalling the same version and downgrading.
     #[arg(long, global = true)]
     force: bool,
 
@@ -653,6 +656,10 @@ enum SelfCmd {
         /// `latest.txt` URL (hidden override; also `VAELGET_LATEST_URL`).
         #[arg(long, hide = true, value_name = "URL")]
         latest_url: Option<String>,
+        /// Allow `file://` release URLs (hidden; HTTPS-only otherwise). The
+        /// global `--allow-file-urls` flag is also honored.
+        #[arg(long, hide = true)]
+        allow_file_urls: bool,
     },
     /// Update both `vget` and `vpm` to the target release.
     #[command(visible_alias = "upgrade")]
@@ -660,6 +667,9 @@ enum SelfCmd {
         /// Release tag/version to install (defaults to the latest release).
         #[arg(long = "version", value_name = "TAG")]
         version: Option<String>,
+        /// Allow reinstalling the same version and downgrading.
+        #[arg(long)]
+        force: bool,
         /// Directory receiving `vget`/`vpm` (hidden override; also `VAELGET_INSTALL_DIR`).
         #[arg(long, hide = true, value_name = "DIR")]
         install_dir: Option<PathBuf>,
@@ -669,6 +679,10 @@ enum SelfCmd {
         /// `latest.txt` URL (hidden override; also `VAELGET_LATEST_URL`).
         #[arg(long, hide = true, value_name = "URL")]
         latest_url: Option<String>,
+        /// Allow `file://` release URLs (hidden; HTTPS-only otherwise). The
+        /// global `--allow-file-urls` flag is also honored.
+        #[arg(long, hide = true)]
+        allow_file_urls: bool,
     },
 }
 
@@ -4734,6 +4748,18 @@ fn inspect_target_manifest(
     }
 }
 
+/// Returns `true` when `canonical` is denied by policy. A legacy
+/// `vael:env` deny entry maps to `vael:os/env` so it keeps denying after
+/// the host-environment module rename. (Legacy `vael:env` in
+/// `auto_accept_script_modules` is deliberately *not* mapped: it must
+/// never silently grant, and config validation rejects it.)
+fn script_module_denied_by_policy(deny: &[String], canonical: &str) -> bool {
+    deny.iter().any(|d| {
+        d == "*"
+            || validate_script_module(canonical_legacy_policy_module(d)).ok() == Some(canonical)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_and_confirm_demands(
     manifest: &VaelManifest,
@@ -4835,14 +4861,17 @@ pub(crate) fn evaluate_and_confirm_demands(
         }
     }
 
+    if policy
+        .deny_script_modules
+        .iter()
+        .any(|d| is_legacy_vael_env_module(d))
+    {
+        warn_legacy_vael_env_once();
+    }
     let demanded_privileged = privileged_script_modules(&manifest.demands.script_modules);
     for raw_mod in &manifest.demands.script_modules {
         let canonical = validate_script_module(raw_mod)?;
-        if policy
-            .deny_script_modules
-            .iter()
-            .any(|d| d == "*" || validate_script_module(d).ok() == Some(canonical))
-        {
+        if script_module_denied_by_policy(&policy.deny_script_modules, canonical) {
             return Err(CoreError::Installer(format!(
                 "script module `{canonical}` is denied by configuration policy"
             )));
@@ -8009,7 +8038,7 @@ fn build_self_update_options(
     let target = ReleaseTarget::current(libc.as_deref())?;
     let env_install_dir = self_env_nonempty("VAELGET_INSTALL_DIR")?;
     let current_exe = std::env::current_exe().ok();
-    let install_dir = resolve_self_update_install_dir(
+    let (install_dir, install_dir_source) = resolve_self_update_install_dir_with_source(
         install_dir_flag,
         env_install_dir.as_deref().map(Path::new),
         current_exe.as_deref(),
@@ -8038,6 +8067,8 @@ fn build_self_update_options(
         dry_run,
         sandboxed: root.is_some(),
         allow_file_urls,
+        sandbox_root: root.map(Path::to_path_buf),
+        install_dir_source,
     })
 }
 
@@ -8052,9 +8083,11 @@ fn self_plan_lines(plan: &SelfUpdatePlan) -> Vec<String> {
         ),
         format!("target: {}", safe(&plan.target_slug)),
         format!(
-            "install dir: {}",
-            safe(&plan.install_dir.display().to_string())
+            "install dir: {} (via {})",
+            safe(&plan.install_dir.display().to_string()),
+            plan.install_dir_source.label()
         ),
+        format!("release origin: {}", safe(&plan.release_origin_label())),
     ];
     for binary in &plan.binaries {
         lines.push(format!("  {}", safe(&binary.display().to_string())));
@@ -8115,6 +8148,11 @@ fn self_report_json_value(
         object.insert("updated_binaries".to_owned(), updated);
         object.insert("windows_path_status".to_owned(), windows_path_status);
         object.insert(
+            "windows_path_warning".to_owned(),
+            serde_json::to_value(&report.windows_path_warning)
+                .map_err(|error| CoreError::Installer(error.to_string()))?,
+        );
+        object.insert(
             "update_available".to_owned(),
             serde_json::Value::Bool(
                 report.plan.comparison == SelfUpdateComparison::UpdateAvailable,
@@ -8160,6 +8198,13 @@ fn confirm_self_update(cli: &Cli, plan: &SelfUpdatePlan) -> Outcome<()> {
 
 /// Handles `vget self info|check|update`.
 fn handle_self(cli: &Cli, action: &SelfCmd) -> Outcome<()> {
+    if cli.os.is_some() || cli.arch.is_some() || cli.abi.is_some() {
+        return Err(CoreError::Installer(
+            "--os/--arch/--abi overrides are not supported with `self` commands; \
+             self-update always targets the host platform"
+                .to_owned(),
+        ));
+    }
     let safe = ui::sanitize_terminal_text;
     match action {
         SelfCmd::Info {
@@ -8196,6 +8241,12 @@ fn handle_self(cli: &Cli, action: &SelfCmd) -> Outcome<()> {
                     "target_slug": opts.target.slug,
                     "slug": opts.target.slug,
                     "install_dir": opts.install_dir.display().to_string(),
+                    "install_dir_source": opts.install_dir_source.label(),
+                    "release_base": opts.release_base,
+                    "latest_url": opts.latest_url,
+                    "non_default_origin": opts.release_base.trim_end_matches('/')
+                        != vaelget_installer::self_update::DEFAULT_RELEASE_BASE
+                        || opts.latest_url != vaelget_installer::self_update::DEFAULT_LATEST_URL,
                     "sandboxed": opts.sandboxed,
                     "binaries": binaries,
                 }))?;
@@ -8216,9 +8267,23 @@ fn handle_self(cli: &Cli, action: &SelfCmd) -> Outcome<()> {
                 );
                 println!("target: {}", safe(&opts.target.slug));
                 println!(
-                    "install dir: {}",
-                    safe(&opts.install_dir.display().to_string())
+                    "install dir: {} (via {})",
+                    safe(&opts.install_dir.display().to_string()),
+                    opts.install_dir_source.label()
                 );
+                let non_default = opts.release_base.trim_end_matches('/')
+                    != vaelget_installer::self_update::DEFAULT_RELEASE_BASE
+                    || opts.latest_url != vaelget_installer::self_update::DEFAULT_LATEST_URL;
+                println!(
+                    "release origin: {}{}",
+                    safe(&opts.latest_url),
+                    if non_default {
+                        " (non-default mirror)"
+                    } else {
+                        ""
+                    }
+                );
+                println!("release base: {}", safe(&opts.release_base));
             }
             Ok(())
         }
@@ -8227,6 +8292,7 @@ fn handle_self(cli: &Cli, action: &SelfCmd) -> Outcome<()> {
             install_dir,
             release_base,
             latest_url,
+            allow_file_urls,
         } => {
             let opts = build_self_update_options(
                 cli.root.as_deref(),
@@ -8236,7 +8302,7 @@ fn handle_self(cli: &Cli, action: &SelfCmd) -> Outcome<()> {
                 version.clone(),
                 false,
                 false,
-                cli.allow_file_urls,
+                cli.allow_file_urls || *allow_file_urls,
             )?;
             let plan = check_self_update(&opts)?;
             if cli.json {
@@ -8266,14 +8332,22 @@ fn handle_self(cli: &Cli, action: &SelfCmd) -> Outcome<()> {
                         );
                     }
                 }
+                println!(
+                    "install dir: {} (via {})",
+                    safe(&plan.install_dir.display().to_string()),
+                    plan.install_dir_source.label()
+                );
+                println!("release origin: {}", safe(&plan.release_origin_label()));
             }
             Ok(())
         }
         SelfCmd::Update {
             version,
+            force,
             install_dir,
             release_base,
             latest_url,
+            allow_file_urls,
         } => {
             let opts = build_self_update_options(
                 cli.root.as_deref(),
@@ -8281,20 +8355,25 @@ fn handle_self(cli: &Cli, action: &SelfCmd) -> Outcome<()> {
                 release_base.as_deref(),
                 latest_url.as_deref(),
                 version.clone(),
-                cli.force,
+                cli.force || *force,
                 cli.dry_run,
-                cli.allow_file_urls,
+                cli.allow_file_urls || *allow_file_urls,
             )?;
+            // Check once, confirm that exact plan, then perform that plan:
+            // the pinned tag is never re-resolved from latest.txt.
             let plan = check_self_update(&opts)?;
             let needs_prompt = !opts.dry_run
                 && (plan.comparison == SelfUpdateComparison::UpdateAvailable || opts.force);
             if needs_prompt {
                 confirm_self_update(cli, &plan)?;
             }
-            let report = perform_self_update(&opts)?;
+            let report = perform_self_update_with_plan(&opts, &plan)?;
             if cli.json {
                 print_self_json(&self_report_json_value(&report, opts.sandboxed)?)?;
             } else {
+                if let Some(warning) = &report.windows_path_warning {
+                    eprintln!("warning: {}", safe(warning));
+                }
                 let level = ui::stdout_color(cli.color);
                 match report.status {
                     SelfUpdateStatus::Updated => {
@@ -8352,5 +8431,22 @@ fn completion_text(shell: ShellArg) -> &'static str {
             "Register-ArgumentCompleter -Native -CommandName vget -ScriptBlock { param($w) 'init','render','types','keygen','sign','verify-sig','pack','pack-bin','install-bin','demands','inspect','validate','plan','install','apply','use','versions','uninstall','autoremove','outdated','upgrade','update','list','ls','pin','unpin','verify','which','exec','x','env','shell','sources','source','config','self' }"
         }
         ShellArg::Nushell => "export extern \"vget\" [ command: string ]",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::script_module_denied_by_policy;
+
+    #[test]
+    fn legacy_vael_env_deny_entry_still_denies_vael_os_env() {
+        let deny = vec!["vael:env".to_owned()];
+        assert!(script_module_denied_by_policy(&deny, "vael:os/env"));
+        assert!(!script_module_denied_by_policy(&deny, "vael:fs"));
+        assert!(script_module_denied_by_policy(&["*".to_owned()], "vael:fs"));
+        assert!(!script_module_denied_by_policy(
+            &["vael:fs".to_owned()],
+            "vael:os/env"
+        ));
     }
 }

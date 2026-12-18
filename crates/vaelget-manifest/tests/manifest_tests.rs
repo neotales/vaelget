@@ -528,6 +528,11 @@ fn vael_os_env_is_privileged_and_legacy_vael_env_fails_closed() {
     // so it must not validate as a privileged script module demand.
     assert!(validate_script_module("vael:env").is_err());
     assert!(!is_privileged_script_module("vael:env"));
+    let err = validate_script_module("vael:env").unwrap_err();
+    assert!(
+        err.to_string().contains("vael:os/env"),
+        "manifest vael:env demand must point to vael:os/env: {err}"
+    );
 }
 
 #[test]

@@ -216,13 +216,82 @@ pub fn extract_archive_file_with_options(
     }
     let compressed_len = meta.len();
     let file = File::open(archive_path)?;
+    extract_archive_dispatch(
+        BufReader::new(file),
+        compressed_len,
+        format,
+        strip_components,
+        members,
+        allow_relative_symlinks,
+        budget,
+        sink,
+    )
+}
 
+/// Extracts an archive held in memory into `sink`, with the same budgets,
+/// traversal, symlink, duplicate, and case-collision hardening as
+/// [`extract_archive_file_with_options`]. The bytes are consumed directly
+/// from `bytes` (never reopened by path), so a digest verified over the
+/// slice authenticates the archive that is extracted.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_archive_bytes_with_options(
+    bytes: &[u8],
+    format: ArchiveFormat,
+    strip_components: u32,
+    members: &[String],
+    allow_relative_symlinks: bool,
+    budget: &mut ExtractionBudget,
+    sink: &mut dyn ExtractionSink,
+) -> Outcome<()> {
+    extract_archive_dispatch(
+        io::Cursor::new(bytes),
+        u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        format,
+        strip_components,
+        members,
+        allow_relative_symlinks,
+        budget,
+        sink,
+    )
+}
+
+/// Extracts an in-memory archive into `sink` (fail-closed on symlinks).
+pub fn extract_archive_bytes(
+    bytes: &[u8],
+    format: ArchiveFormat,
+    strip_components: u32,
+    members: &[String],
+    budget: &mut ExtractionBudget,
+    sink: &mut dyn ExtractionSink,
+) -> Outcome<()> {
+    extract_archive_bytes_with_options(
+        bytes,
+        format,
+        strip_components,
+        members,
+        false,
+        budget,
+        sink,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_archive_dispatch<R: Read + io::Seek>(
+    reader: R,
+    compressed_len: u64,
+    format: ArchiveFormat,
+    strip_components: u32,
+    members: &[String],
+    allow_relative_symlinks: bool,
+    budget: &mut ExtractionBudget,
+    sink: &mut dyn ExtractionSink,
+) -> Outcome<()> {
     match format {
         ArchiveFormat::Raw => Err(CoreError::Archive(
-            "extract_archive_file does not accept ArchiveFormat::Raw".to_owned(),
+            "archive extraction does not accept ArchiveFormat::Raw".to_owned(),
         )),
         ArchiveFormat::Tar => extract_tar(
-            BufReader::new(file),
+            reader,
             compressed_len,
             strip_components,
             members,
@@ -234,7 +303,7 @@ pub fn extract_archive_file_with_options(
             #[cfg(feature = "archive-gzip")]
             {
                 extract_tar(
-                    GzDecoder::new(BufReader::new(file)),
+                    GzDecoder::new(reader),
                     compressed_len,
                     strip_components,
                     members,
@@ -245,6 +314,7 @@ pub fn extract_archive_file_with_options(
             }
             #[cfg(not(feature = "archive-gzip"))]
             {
+                let _ = reader;
                 Err(CoreError::Unsupported(
                     "archive format requires the `archive-gzip` feature on `vaelget-installer`",
                 ))
@@ -253,7 +323,7 @@ pub fn extract_archive_file_with_options(
         ArchiveFormat::TarZst => {
             #[cfg(feature = "archive-zstd")]
             {
-                let dec = zstd::stream::read::Decoder::new(BufReader::new(file))
+                let dec = zstd::stream::read::Decoder::new(reader)
                     .map_err(|e| CoreError::Archive(format!("zstd init failed: {e}")))?;
                 extract_tar(
                     dec,
@@ -267,6 +337,7 @@ pub fn extract_archive_file_with_options(
             }
             #[cfg(not(feature = "archive-zstd"))]
             {
+                let _ = reader;
                 Err(CoreError::Unsupported(
                     "archive format requires the `archive-zstd` feature on `vaelget-installer`",
                 ))
@@ -276,7 +347,7 @@ pub fn extract_archive_file_with_options(
             #[cfg(feature = "archive-xz")]
             {
                 extract_tar(
-                    XzDecoder::new(BufReader::new(file)),
+                    XzDecoder::new(reader),
                     compressed_len,
                     strip_components,
                     members,
@@ -287,6 +358,7 @@ pub fn extract_archive_file_with_options(
             }
             #[cfg(not(feature = "archive-xz"))]
             {
+                let _ = reader;
                 Err(CoreError::Unsupported(
                     "archive format requires the `archive-xz` feature on `vaelget-installer`",
                 ))
@@ -296,7 +368,7 @@ pub fn extract_archive_file_with_options(
             #[cfg(feature = "archive-zip")]
             {
                 extract_zip(
-                    file,
+                    reader,
                     compressed_len,
                     strip_components,
                     members,
@@ -307,6 +379,7 @@ pub fn extract_archive_file_with_options(
             }
             #[cfg(not(feature = "archive-zip"))]
             {
+                let _ = reader;
                 Err(CoreError::Unsupported(
                     "archive format requires the `archive-zip` feature on `vaelget-installer`",
                 ))
@@ -431,8 +504,8 @@ fn extract_tar<R: Read>(
 }
 
 #[cfg(feature = "archive-zip")]
-fn extract_zip(
-    file: File,
+fn extract_zip<R: Read + io::Seek>(
+    reader: R,
     compressed_len: u64,
     strip_components: u32,
     members: &[String],
@@ -440,7 +513,7 @@ fn extract_zip(
     budget: &mut ExtractionBudget,
     sink: &mut dyn ExtractionSink,
 ) -> Outcome<()> {
-    let mut archive = ZipArchive::new(BufReader::new(file))
+    let mut archive = ZipArchive::new(BufReader::new(reader))
         .map_err(|e| CoreError::Archive(format!("invalid zip archive: {e}")))?;
     if archive.len() > budget.remaining_entries {
         return Err(CoreError::Archive("zip exceeds entry limit".to_owned()));

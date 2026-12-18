@@ -21,7 +21,8 @@ use vaelget_core::{
 };
 use vaelget_installer::self_update::{
     ReleaseTarget, SelfUpdateComparison, SelfUpdateOptions, SelfUpdatePlan, SelfUpdateReport,
-    SelfUpdateStatus, check_self_update, perform_self_update, resolve_self_update_install_dir,
+    SelfUpdateStatus, check_self_update, perform_self_update_with_plan,
+    resolve_self_update_install_dir_with_source,
 };
 use vaelget_ospm::{
     ExecutableProbe, PathExecutableProbe, ProviderContext, ProviderOp, SystemRunner,
@@ -1742,7 +1743,7 @@ fn build_self_update_options(
     let target = ReleaseTarget::current(libc.as_deref())?;
     let env_install_dir = self_env_nonempty("VAELGET_INSTALL_DIR")?;
     let current_exe = std::env::current_exe().ok();
-    let install_dir = resolve_self_update_install_dir(
+    let (install_dir, install_dir_source) = resolve_self_update_install_dir_with_source(
         install_dir_flag,
         env_install_dir.as_deref().map(Path::new),
         current_exe.as_deref(),
@@ -1771,6 +1772,8 @@ fn build_self_update_options(
         dry_run,
         sandboxed: root.is_some(),
         allow_file_urls,
+        sandbox_root: root.map(Path::to_path_buf),
+        install_dir_source,
     })
 }
 
@@ -1785,9 +1788,11 @@ fn self_plan_lines(plan: &SelfUpdatePlan) -> Vec<String> {
         ),
         format!("target: {}", safe(&plan.target_slug)),
         format!(
-            "install dir: {}",
-            safe(&plan.install_dir.display().to_string())
+            "install dir: {} (via {})",
+            safe(&plan.install_dir.display().to_string()),
+            plan.install_dir_source.label()
         ),
+        format!("release origin: {}", safe(&plan.release_origin_label())),
     ];
     for binary in &plan.binaries {
         lines.push(format!("  {}", safe(&binary.display().to_string())));
@@ -1847,6 +1852,11 @@ fn self_report_json_value(
         );
         object.insert("updated_binaries".to_owned(), updated);
         object.insert("windows_path_status".to_owned(), windows_path_status);
+        object.insert(
+            "windows_path_warning".to_owned(),
+            serde_json::to_value(&report.windows_path_warning)
+                .map_err(|error| CoreError::Installer(error.to_string()))?,
+        );
         object.insert(
             "update_available".to_owned(),
             serde_json::Value::Bool(
@@ -1929,6 +1939,12 @@ fn handle_self(cli: &Cli, action: &SelfCmd) -> Outcome<()> {
                     "target_slug": opts.target.slug,
                     "slug": opts.target.slug,
                     "install_dir": opts.install_dir.display().to_string(),
+                    "install_dir_source": opts.install_dir_source.label(),
+                    "release_base": opts.release_base,
+                    "latest_url": opts.latest_url,
+                    "non_default_origin": opts.release_base.trim_end_matches('/')
+                        != vaelget_installer::self_update::DEFAULT_RELEASE_BASE
+                        || opts.latest_url != vaelget_installer::self_update::DEFAULT_LATEST_URL,
                     "sandboxed": opts.sandboxed,
                     "binaries": binaries,
                 }))?;
@@ -1945,9 +1961,23 @@ fn handle_self(cli: &Cli, action: &SelfCmd) -> Outcome<()> {
                 );
                 println!("target: {}", safe(&opts.target.slug));
                 println!(
-                    "install dir: {}",
-                    safe(&opts.install_dir.display().to_string())
+                    "install dir: {} (via {})",
+                    safe(&opts.install_dir.display().to_string()),
+                    opts.install_dir_source.label()
                 );
+                let non_default = opts.release_base.trim_end_matches('/')
+                    != vaelget_installer::self_update::DEFAULT_RELEASE_BASE
+                    || opts.latest_url != vaelget_installer::self_update::DEFAULT_LATEST_URL;
+                println!(
+                    "release origin: {}{}",
+                    safe(&opts.latest_url),
+                    if non_default {
+                        " (non-default mirror)"
+                    } else {
+                        ""
+                    }
+                );
+                println!("release base: {}", safe(&opts.release_base));
             }
             Ok(())
         }
@@ -1996,6 +2026,12 @@ fn handle_self(cli: &Cli, action: &SelfCmd) -> Outcome<()> {
                         );
                     }
                 }
+                println!(
+                    "install dir: {} (via {})",
+                    safe(&plan.install_dir.display().to_string()),
+                    plan.install_dir_source.label()
+                );
+                println!("release origin: {}", safe(&plan.release_origin_label()));
             }
             Ok(())
         }
@@ -2017,16 +2053,21 @@ fn handle_self(cli: &Cli, action: &SelfCmd) -> Outcome<()> {
                 cli.dry_run,
                 *allow_file_urls,
             )?;
+            // Check once, confirm that exact plan, then perform that plan:
+            // the pinned tag is never re-resolved from latest.txt.
             let plan = check_self_update(&opts)?;
             let needs_prompt = !opts.dry_run
                 && (plan.comparison == SelfUpdateComparison::UpdateAvailable || opts.force);
             if needs_prompt {
                 confirm_self_update(cli, &plan)?;
             }
-            let report = perform_self_update(&opts)?;
+            let report = perform_self_update_with_plan(&opts, &plan)?;
             if cli.json {
                 print_self_json(&self_report_json_value(&report, opts.sandboxed)?)?;
             } else {
+                if let Some(warning) = &report.windows_path_warning {
+                    eprintln!("warning: {}", safe(warning));
+                }
                 match report.status {
                     SelfUpdateStatus::Updated => {
                         for binary in &report.updated_binaries {

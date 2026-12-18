@@ -95,6 +95,11 @@ pub fn validate_script_module(raw: &str) -> Outcome<&'static str> {
             return Ok(canonical);
         }
     }
+    if trimmed.eq_ignore_ascii_case("vael:env") {
+        return Err(CoreError::Manifest(format!(
+            "script module demand {raw:?} is deprecated: `vael:env` is now the zero-privilege declarative config shim, not a script module; use `vael:os/env` for host environment access"
+        )));
+    }
     Err(CoreError::Manifest(format!(
         "unknown or unsupported script module demand {raw:?}; expected a canonical `vael:*` specifier"
     )))

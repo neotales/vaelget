@@ -43,7 +43,7 @@ vget self check            # compare the running version to the latest release
 vget self info             # version, executable path, release target, install dir
 ```
 
-`self update` prompts for confirmation on a terminal; pass `-y` to skip the prompt (required when stdin is not a TTY). `--root <sandbox>` installs only into `<sandbox>/user/bin`. Release source overrides mirror `install.sh`: `--release-base` / `VAELGET_RELEASE_BASE`, `--latest-url` / `VAELGET_LATEST_URL`, `--install-dir` / `VAELGET_INSTALL_DIR`, and `VAELGET_LIBC` (glibc/musl). Downloads are HTTPS-only; `file://` mirrors require `--allow-file-urls` (global on `vget`, on `self check`/`self update` for `vpm`).
+`self update` prompts for confirmation on a terminal; pass `-y` to skip the prompt (required when stdin is not a TTY). `--root <sandbox>` installs only into `<sandbox>/user/bin`. Release source overrides mirror `install.sh`: `--release-base` / `VAELGET_RELEASE_BASE`, `--latest-url` / `VAELGET_LATEST_URL`, `--install-dir` / `VAELGET_INSTALL_DIR`, and `VAELGET_LIBC` (glibc/musl). Downloads are HTTPS-only; `file://` mirrors require `--allow-file-urls` (global on `vget` and honored on `self check`/`self update` in both binaries). `--force` on `self update` allows reinstalling the same version and downgrading. Release archives are verified against `SHA256SUMS.txt` from the same HTTPS release origin; releases are not publisher-signed yet (signed checksums are a documented follow-up), so the release origin is the trust anchor.
 
 Apply packages from a concise YAML profile:
 

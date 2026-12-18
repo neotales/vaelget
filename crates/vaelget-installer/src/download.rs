@@ -1,11 +1,8 @@
 //! Hardened download, mandatory checksum verification, and bounded archive
 //! extraction for `kind = "external"` manifests and remote `.vpkg` artifacts.
 
-use std::fs;
-#[cfg(feature = "network")]
-use std::fs::File;
-#[cfg(feature = "network")]
-use std::io::{self, Read};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::Path;
 #[cfg(feature = "network")]
 use std::time::Duration;
@@ -145,6 +142,41 @@ pub fn download_to_path_bounded(
     allowed_hosts: &[String],
     max_bytes: u64,
 ) -> Outcome<()> {
+    let mut out = File::create(dest_path)?;
+    match download_bounded_to_writer(url, allow_file_urls, allowed_hosts, max_bytes, &mut out) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            drop(out);
+            let _ = fs::remove_file(dest_path);
+            Err(error)
+        }
+    }
+}
+
+/// Downloads an `https://` or `file://` URL into memory, refusing to transfer
+/// more than `max_bytes` bytes, with the same HTTPS/redirect/file policy as
+/// [`download_to_path_bounded`]. Callers that must verify a digest over the
+/// exact bytes they later consume (self-update) use this entry point so the
+/// verified buffer is the buffer that gets extracted.
+pub fn download_to_bytes_bounded(
+    url: &str,
+    allow_file_urls: bool,
+    allowed_hosts: &[String],
+    max_bytes: u64,
+) -> Outcome<Vec<u8>> {
+    let mut buf = Vec::new();
+    download_bounded_to_writer(url, allow_file_urls, allowed_hosts, max_bytes, &mut buf)?;
+    Ok(buf)
+}
+
+/// Shared bounded-download core writing to `out`.
+fn download_bounded_to_writer(
+    url: &str,
+    allow_file_urls: bool,
+    allowed_hosts: &[String],
+    max_bytes: u64,
+    out: &mut dyn Write,
+) -> Outcome<()> {
     if let Some(file_path) = url.strip_prefix("file://") {
         if !allow_file_urls {
             return Err(CoreError::Installer(
@@ -167,9 +199,9 @@ pub fn download_to_path_bounded(
                 download_limit_label(max_bytes)
             )));
         }
-        fs::copy(path, dest_path)?;
-        if fs::metadata(dest_path)?.len() > max_bytes {
-            let _ = fs::remove_file(dest_path);
+        let source = File::open(path)?;
+        let copied = io::copy(&mut source.take(max_bytes.saturating_add(1)), out)?;
+        if copied > max_bytes {
             return Err(CoreError::Archive(format!(
                 "local artifact exceeds {} limit",
                 download_limit_label(max_bytes)
@@ -182,7 +214,7 @@ pub fn download_to_path_bounded(
 
     #[cfg(not(feature = "network"))]
     {
-        let _ = (url, dest_path, max_bytes);
+        let _ = (url, max_bytes, out);
         Err(CoreError::Unsupported(
             "HTTPS external downloads require the `network` feature on `vaelget-installer`",
         ))
@@ -236,14 +268,12 @@ pub fn download_to_path_bounded(
                 continue;
             }
 
-            let mut out_file = File::create(dest_path)?;
             let mut reader = resp
                 .into_body()
                 .into_reader()
                 .take(max_bytes.saturating_add(1));
-            let copied = io::copy(&mut reader, &mut out_file)?;
+            let copied = io::copy(&mut reader, out)?;
             if copied > max_bytes {
-                let _ = fs::remove_file(dest_path);
                 return Err(CoreError::Archive(format!(
                     "download exceeds {} limit",
                     download_limit_label(max_bytes)

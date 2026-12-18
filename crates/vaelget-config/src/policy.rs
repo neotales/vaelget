@@ -28,6 +28,38 @@ const fn default_true() -> bool {
     true
 }
 
+/// Legacy host-environment script module name, renamed to `vael:os/env`.
+pub const LEGACY_VAEL_ENV_MODULE: &str = "vael:env";
+/// Canonical privileged host-environment script module name.
+pub const HOST_ENV_MODULE: &str = "vael:os/env";
+
+static LEGACY_VAEL_ENV_WARNING: std::sync::Once = std::sync::Once::new();
+
+/// Returns `true` for the deprecated `vael:env` name (ASCII case-insensitive).
+pub fn is_legacy_vael_env_module(entry: &str) -> bool {
+    entry.trim().eq_ignore_ascii_case(LEGACY_VAEL_ENV_MODULE)
+}
+
+/// Maps a legacy `vael:env` policy entry to `vael:os/env`; returns every
+/// other entry unchanged. Used so a legacy deny entry keeps denying.
+pub fn canonical_legacy_policy_module(entry: &str) -> &str {
+    if is_legacy_vael_env_module(entry) {
+        HOST_ENV_MODULE
+    } else {
+        entry
+    }
+}
+
+/// Warns once (per process) on stderr that `vael:env` policy entries are
+/// deprecated in favour of `vael:os/env`.
+pub fn warn_legacy_vael_env_once() {
+    LEGACY_VAEL_ENV_WARNING.call_once(|| {
+        eprintln!(
+            "warning: legacy script module policy entry `vael:env` is deprecated; use `vael:os/env` instead"
+        );
+    });
+}
+
 const KNOWN_CATEGORIES: &[&str] = &[
     "*",
     "reboot",
@@ -475,6 +507,13 @@ impl VaelgetConfig {
                 return Err(invalid("unknown category in demands policy"));
             }
         }
+        for module in &self.demands.auto_accept_script_modules {
+            if is_legacy_vael_env_module(module) {
+                return Err(invalid(
+                    "demands.auto_accept_script_modules entry `vael:env` is deprecated and rejected; it must never silently grant host environment access — use `vael:os/env` instead",
+                ));
+            }
+        }
         for module in self
             .demands
             .auto_accept_script_modules
@@ -702,7 +741,26 @@ fn is_valid_host_pattern(raw: &str) -> bool {
 /// [`VaelgetConfig::validate`]; `TrustPolicy::keys_for_package` and
 /// `TrustPolicy::keys_for_feed` are omitted in that configuration.
 pub fn parse_vaelget_config(input: &str) -> Outcome<VaelgetConfig> {
-    let cfg: VaelgetConfig = super::parse(input, super::Format::Toml)?;
+    let mut cfg: VaelgetConfig = super::parse(input, super::Format::Toml)?;
+    // Legacy `vael:env` deny entries keep denying: map them to the canonical
+    // `vael:os/env` host-module name (and warn once). A legacy auto-accept
+    // entry is rejected by `validate` below instead of silently granting.
+    if cfg
+        .demands
+        .deny_script_modules
+        .iter()
+        .any(|entry| is_legacy_vael_env_module(entry))
+    {
+        warn_legacy_vael_env_once();
+        let mut mapped: Vec<String> = Vec::new();
+        for entry in &cfg.demands.deny_script_modules {
+            let canonical = canonical_legacy_policy_module(entry).to_owned();
+            if !mapped.contains(&canonical) {
+                mapped.push(canonical);
+            }
+        }
+        cfg.demands.deny_script_modules = mapped;
+    }
     cfg.validate()?;
     Ok(cfg)
 }
@@ -763,5 +821,38 @@ public_key = "{}"
                 .unwrap(),
             vec![mirror]
         );
+    }
+
+    #[test]
+    fn legacy_vael_env_deny_maps_to_vael_os_env() {
+        let cfg = parse_vaelget_config(
+            "version = 1\n[demands]\ndeny_script_modules = [\"vael:env\", \"VAEL:ENV\", \"vael:fs\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.demands.deny_script_modules,
+            vec!["vael:os/env".to_owned(), "vael:fs".to_owned()],
+            "legacy vael:env deny must map to vael:os/env so it still denies"
+        );
+        assert_eq!(canonical_legacy_policy_module("vael:env"), "vael:os/env");
+        assert!(is_legacy_vael_env_module("Vael:Env"));
+    }
+
+    #[test]
+    fn legacy_vael_env_auto_accept_is_rejected() {
+        let err = parse_vaelget_config(
+            "version = 1\n[demands]\nauto_accept_script_modules = [\"vael:env\"]\n",
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("vael:os/env"),
+            "auto-accept legacy rejection must point to vael:os/env: {err}"
+        );
+        // Direct validation (programmatically built config) rejects it too.
+        let mut cfg = VaelgetConfig::default();
+        cfg.demands
+            .auto_accept_script_modules
+            .push("vael:env".to_owned());
+        assert!(cfg.validate().is_err());
     }
 }

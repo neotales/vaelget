@@ -1016,12 +1016,36 @@ impl SelfFixture {
     fn run(&self, args: &[&str]) -> std::process::Output {
         let mut cmd = Command::new(vpm_bin());
         cmd.stdin(Stdio::null())
+            .env("VAELGET_NO_MODIFY_PATH", "1")
             .env_remove("VAELGET_RELEASE_BASE")
             .env_remove("VAELGET_LATEST_URL")
             .env_remove("VAELGET_INSTALL_DIR")
             .env_remove("VAELGET_LIBC")
             .args(args);
         cmd.output().unwrap()
+    }
+
+    fn add_release(&self, bare_version: &str, vget_bytes: &[u8], vpm_bytes: &[u8]) {
+        let target = vaelget_installer::self_update::ReleaseTarget::current(None).unwrap();
+        let asset = target.asset_name(bare_version);
+        let vget_name = format!("vget{}", target.bin_suffix);
+        let vpm_name = format!("vpm{}", target.bin_suffix);
+        let archive = self_archive_bytes(&[
+            (vget_name.as_str(), vget_bytes),
+            (vpm_name.as_str(), vpm_bytes),
+        ]);
+        let release_dir = self
+            .tmp
+            .path()
+            .join("release")
+            .join(format!("v{bare_version}"));
+        fs::create_dir_all(&release_dir).unwrap();
+        fs::write(release_dir.join(&asset), &archive).unwrap();
+        fs::write(
+            release_dir.join("SHA256SUMS.txt"),
+            format!("{}  {asset}\n", vaelget_core::sha256_hex(&archive)),
+        )
+        .unwrap();
     }
 
     fn ok(&self, args: &[&str]) -> std::process::Output {
@@ -1234,4 +1258,168 @@ fn self_update_root_sandbox_writes_only_under_root_user_bin() {
         !f.install_dir.exists(),
         "sandbox must not touch the host bin dir"
     );
+}
+
+/// Serves `contents` to the first reader of the FIFO at `path` (blocks
+/// until the child opens it for the check-time `latest.txt` read).
+#[cfg(unix)]
+fn fifo_serve_once(path: &Path, contents: &str) {
+    use std::io::Write as _;
+    let mut writer = fs::OpenOptions::new().write(true).open(path).unwrap();
+    writer.write_all(contents.as_bytes()).unwrap();
+    writer.flush().unwrap();
+}
+
+/// Waits until the child has closed its end of the FIFO (its check-time
+/// read finished), so the second writer cannot attach to the first read
+/// stream and append to it. On Linux this polls /proc/<pid>/fd for the
+/// FIFO's pipe inode; elsewhere it falls back to a short delay.
+#[cfg(unix)]
+fn wait_until_fifo_released(child: &mut std::process::Child, fifo: &Path) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let Ok(meta) = fs::metadata(fifo) else {
+            return;
+        };
+        let needle = format!("pipe:[{}]", meta.ino());
+        for _ in 0..1000 {
+            if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                return;
+            }
+            let still_open = fs::read_dir(format!("/proc/{}/fd", child.id()))
+                .map(|entries| {
+                    entries.flatten().any(|e| {
+                        fs::read_link(e.path()).is_ok_and(|t| t.to_string_lossy() == needle)
+                    })
+                })
+                .unwrap_or(false);
+            if !still_open {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (child, fifo);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+}
+
+#[cfg(unix)]
+fn make_latest_fifo(tmp: &Path) -> PathBuf {
+    let fifo = tmp.join("latest.fifo");
+    let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(status.success(), "mkfifo failed");
+    fifo
+}
+
+#[cfg(unix)]
+#[test]
+fn self_update_pins_confirmed_tag_when_latest_txt_changes() {
+    let f = SelfFixture::new();
+    f.add_release("0.0.0-alpha.100", b"second-vget\n", b"second-vpm\n");
+    f.seed_old();
+    let inst = f.install_dir.to_str().unwrap();
+    let fifo = make_latest_fifo(f.tmp.path());
+    let fifo_url = self_file_url(&fifo);
+
+    let mut child = Command::new(vpm_bin())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("VAELGET_NO_MODIFY_PATH", "1")
+        .env_remove("VAELGET_RELEASE_BASE")
+        .env_remove("VAELGET_INSTALL_DIR")
+        .args([
+            "-y",
+            "self",
+            "update",
+            "--allow-file-urls",
+            "--release-base",
+            &f.release_base,
+            "--latest-url",
+            &fifo_url,
+            "--install-dir",
+            inst,
+        ])
+        .spawn()
+        .unwrap();
+
+    // First read (the check) sees alpha.99; a second reader would see
+    // alpha.100. The performer must never become that second reader.
+    fifo_serve_once(&fifo, &format!("v{SELF_FAKE_VERSION}\n"));
+    wait_until_fifo_released(&mut child, &fifo);
+    let fifo2 = fifo.clone();
+    std::thread::spawn(move || {
+        fifo_serve_once(&fifo2, "v0.0.0-alpha.100\n");
+    });
+
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read(f.bin("vget")).unwrap(),
+        SELF_FAKE_VGET,
+        "pinned (checked) tag must be installed, not the moved latest.txt"
+    );
+    assert_eq!(fs::read(f.bin("vpm")).unwrap(), SELF_FAKE_VPM);
+}
+
+#[cfg(unix)]
+#[test]
+fn self_update_without_yes_never_installs_when_latest_moves_after_check() {
+    let f = SelfFixture::new();
+    f.seed_old();
+    let inst = f.install_dir.to_str().unwrap();
+    let fifo = make_latest_fifo(f.tmp.path());
+    let fifo_url = self_file_url(&fifo);
+
+    let mut child = Command::new(vpm_bin())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("VAELGET_NO_MODIFY_PATH", "1")
+        .env_remove("VAELGET_RELEASE_BASE")
+        .env_remove("VAELGET_INSTALL_DIR")
+        .args([
+            "self",
+            "update",
+            "--allow-file-urls",
+            "--release-base",
+            &f.release_base,
+            "--latest-url",
+            &fifo_url,
+            "--install-dir",
+            inst,
+        ])
+        .spawn()
+        .unwrap();
+
+    // First read (the check) says up-to-date; a second read would find a
+    // newer release. Without `-y` nothing may be installed either way.
+    fifo_serve_once(&fifo, &format!("v{}\n", env!("CARGO_PKG_VERSION")));
+    wait_until_fifo_released(&mut child, &fifo);
+    let fifo2 = fifo.clone();
+    std::thread::spawn(move || {
+        fifo_serve_once(&fifo2, &format!("v{SELF_FAKE_VERSION}\n"));
+    });
+
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("up to date"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(fs::read(f.bin("vget")).unwrap(), b"old-vget\n");
+    assert_eq!(fs::read(f.bin("vpm")).unwrap(), b"old-vpm\n");
 }

@@ -1,29 +1,46 @@
-//! Cross-platform atomic self-update for the managed `vget` and `vpm` binaries.
+//! Cross-platform self-update for the managed `vget` and `vpm` binaries.
 //!
 //! Updates are resolved from GitHub Release archives (`latest.txt` plus
-//! `SHA256SUMS.txt` under the release base), verified against SHA-256 before
-//! extraction, extracted under tight entry/size budgets, and swapped into the
-//! install directory transactionally: both binaries are staged first, then
-//! renamed into place with rollback to `.old` backups if any rename fails.
+//! `SHA256SUMS.txt` under the release base), downloaded into memory under
+//! tight byte caps, verified against SHA-256 over that exact buffer, and
+//! extracted from the same buffer under tight entry/size budgets. The two
+//! binaries are then staged in the install directory with exclusively
+//! created temp files and swapped one rename at a time. Two individual
+//! renames are **not** an atomic two-file commit: a crash or power loss
+//! between the renames can leave a mixed-version pair. Recovery is driven
+//! by the `.vaelget-self-update.json` journal in the install directory,
+//! which lists only staging files and backups this updater created (with
+//! their destination paths); a failed rollback keeps its entries and the
+//! returned error lists the exact `backup -> destination` recovery paths.
+//! Concurrent updates are serialized with an exclusive
+//! `.vaelget-self-update.lock` file.
+//!
+//! **Trust model:** releases are verified against `SHA256SUMS.txt` fetched
+//! from the same HTTPS release origin as the archive. That detects
+//! transport corruption and checksum mismatch, but releases are **not
+//! publisher-signed yet** — an actor able to replace both files at the
+//! origin could supply a matching malicious binary. Signed checksums are
+//! a documented follow-up.
 //!
 //! The release matrix, tag rules, and size caps mirror `install.sh` and
 //! `.github/workflows/release.yml` exactly.
 
 use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use vaelget_config::{PlatformEnvBases, PlatformRoots};
 use vaelget_core::{
     Checksum, CoreError, InstallScope, Outcome, PackageId, SafeRoot, TargetArch, TargetOs,
-    checksum::sha256_reader,
+    sha256_hex,
 };
 use vaelget_manifest::ArchiveFormat;
 
-use crate::archive::{EphemeralDirSink, ExtractionBudget, extract_archive_file_with_options};
-use crate::download::{download_to_path_bounded, validate_https_host};
+use crate::archive::{EphemeralDirSink, ExtractionBudget, extract_archive_bytes_with_options};
+use crate::download::{download_to_bytes_bounded, validate_https_host};
 use crate::user_path::{WindowsPathStatus, ensure_windows_user_path};
 
 /// Default GitHub Release download base (mirrors `install.sh`).
@@ -43,6 +60,11 @@ pub const MAX_ARCHIVE_BYTES: u64 = 100 * 1024 * 1024;
 pub const MAX_ARCHIVE_ENTRIES: usize = 256;
 /// Maximum release tag length in bytes.
 pub const MAX_TAG_LEN: usize = 80;
+/// Exclusive self-update lock file name in the install directory.
+pub const SELF_UPDATE_LOCK_NAME: &str = ".vaelget-self-update.lock";
+/// Transaction journal file name in the install directory, listing only the
+/// staging files and backups this updater created.
+pub const SELF_UPDATE_JOURNAL_NAME: &str = ".vaelget-self-update.json";
 
 /// Release target resolved from an OS, architecture, and (Linux) libc flavor.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -259,18 +281,75 @@ impl<'de> Deserialize<'de> for ReleaseTarget {
     }
 }
 
-/// Fallback used only by [`SelfUpdateOptions::default`] on hosts whose
-/// current target is unsupported (so `Default` can never panic).
-fn fallback_release_target() -> ReleaseTarget {
+/// How the install directory was selected. Shown in `self info`, the plan,
+/// and the confirmation prompt so the destination is never a mystery.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum InstallDirSource {
+    /// `--root` sandbox: `<root>/user/bin`.
+    Sandbox,
+    /// Explicit `--install-dir`.
+    ExplicitInstallDir,
+    /// `VAELGET_INSTALL_DIR` environment variable.
+    EnvInstallDir,
+    /// Parent directory of the running executable.
+    CurrentExe,
+    /// Platform user bin directory (`XDG_BIN_HOME`/`~/.local/bin` etc.).
+    #[default]
+    UserBin,
+}
+
+impl InstallDirSource {
+    /// Short human label for the selection mechanism.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Sandbox => "sandbox",
+            Self::ExplicitInstallDir => "--install-dir",
+            Self::EnvInstallDir => "VAELGET_INSTALL_DIR",
+            Self::CurrentExe => "current-exe",
+            Self::UserBin => "user-bin",
+        }
+    }
+}
+
+/// Sentinel target carried by [`SelfUpdateOptions::default`]: deliberately
+/// invalid (`any-any`) so defaults never silently fall back to a wrong
+/// platform. [`check_self_update`] rejects it before any download; callers
+/// must set a real target (see [`SelfUpdateOptions::new`]).
+fn unsupported_sentinel_target() -> ReleaseTarget {
     ReleaseTarget::build(
-        "linux-amd64-glibc".to_owned(),
-        TargetOs::Linux,
-        TargetArch::X86_64,
-        Some("glibc".to_owned()),
+        "unsupported".to_owned(),
+        TargetOs::Any,
+        TargetArch::Any,
+        None,
         ArchiveFormat::TarGz,
         "tar.gz",
         "",
     )
+}
+
+/// Validates that `target` is a supported, internally consistent release
+/// target. Runs before any download so an unsupported or tampered target
+/// fails closed with a clear error instead of fetching the wrong binary.
+pub fn validate_release_target(target: &ReleaseTarget) -> Outcome<()> {
+    let detected = ReleaseTarget::detect(
+        target.os,
+        target.arch,
+        target.libc.as_deref(),
+        target.libc.as_deref() == Some("musl"),
+    )
+    .map_err(|error| CoreError::Installer(format!("unsupported self-update target: {error}")))?;
+    if detected.slug != target.slug
+        || detected.archive_format != target.archive_format
+        || detected.archive_ext != target.archive_ext
+        || detected.bin_suffix != target.bin_suffix
+        || detected.libc != target.libc
+    {
+        return Err(CoreError::Installer(format!(
+            "release target '{}' has inconsistent fields (expected slug '{}')",
+            target.slug, detected.slug
+        )));
+    }
+    Ok(())
 }
 
 /// Comparison between the current version and the resolved release version.
@@ -323,9 +402,19 @@ pub struct SelfUpdateOptions {
     pub sandboxed: bool,
     /// Allow `file://` URLs (default false: HTTPS-only).
     pub allow_file_urls: bool,
+    /// `--root` sandbox root when sandboxed; the install directory is then
+    /// verified as `<root>/user/bin` under the canonicalized root.
+    #[serde(default)]
+    pub sandbox_root: Option<PathBuf>,
+    /// How `install_dir` was selected (for display in info/plan/prompt).
+    #[serde(default)]
+    pub install_dir_source: InstallDirSource,
 }
 
 impl Default for SelfUpdateOptions {
+    /// Defaults with an intentionally invalid sentinel target: callers must
+    /// set a supported [`ReleaseTarget`] (or use [`SelfUpdateOptions::new`])
+    /// instead of silently falling back to some host platform.
     fn default() -> Self {
         Self {
             current_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -333,11 +422,13 @@ impl Default for SelfUpdateOptions {
             install_dir: PathBuf::new(),
             release_base: DEFAULT_RELEASE_BASE.to_owned(),
             latest_url: DEFAULT_LATEST_URL.to_owned(),
-            target: ReleaseTarget::current(None).unwrap_or_else(|_| fallback_release_target()),
+            target: unsupported_sentinel_target(),
             force: false,
             dry_run: false,
             sandboxed: false,
             allow_file_urls: false,
+            sandbox_root: None,
+            install_dir_source: InstallDirSource::UserBin,
         }
     }
 }
@@ -349,6 +440,7 @@ impl SelfUpdateOptions {
         Ok(Self {
             install_dir: install_dir.into(),
             target: ReleaseTarget::current(None)?,
+            install_dir_source: InstallDirSource::ExplicitInstallDir,
             ..Self::default()
         })
     }
@@ -377,6 +469,53 @@ pub struct SelfUpdatePlan {
     pub install_dir: PathBuf,
     /// Destination paths `[install_dir/vget<suffix>, install_dir/vpm<suffix>]`.
     pub binaries: Vec<PathBuf>,
+    /// How `install_dir` was selected.
+    #[serde(default)]
+    pub install_dir_source: InstallDirSource,
+    /// Release download base the plan was resolved against.
+    #[serde(default)]
+    pub release_base: String,
+    /// `latest.txt` URL the plan was resolved against (unused when pinned).
+    #[serde(default)]
+    pub latest_url: String,
+    /// Explicitly pinned tag when the target came from `requested_version`.
+    #[serde(default)]
+    pub pinned_tag: Option<String>,
+}
+
+impl SelfUpdatePlan {
+    /// Returns `true` when the release origin differs from the built-in
+    /// defaults (a non-default mirror), so prompts can label it as such.
+    pub fn is_non_default_origin(&self) -> bool {
+        let base_is_default = self
+            .release_base
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(DEFAULT_RELEASE_BASE.trim_end_matches('/'));
+        let latest_is_default = self
+            .latest_url
+            .trim()
+            .eq_ignore_ascii_case(DEFAULT_LATEST_URL);
+        !base_is_default || (self.pinned_tag.is_none() && !latest_is_default)
+    }
+
+    /// Human-readable release-origin label for prompts and plan output,
+    /// suffixed with `(non-default mirror)` when applicable.
+    pub fn release_origin_label(&self) -> String {
+        let origin = match &self.pinned_tag {
+            Some(tag) => format!(
+                "{} (pinned tag {})",
+                self.release_base.trim_end_matches('/'),
+                tag
+            ),
+            None if !self.latest_url.trim().is_empty() => self.latest_url.trim().to_owned(),
+            None => self.release_base.trim_end_matches('/').to_owned(),
+        };
+        if self.is_non_default_origin() {
+            format!("{origin} (non-default mirror)")
+        } else {
+            origin
+        }
+    }
 }
 
 /// Per-binary result of a successful atomic swap.
@@ -409,6 +548,10 @@ pub struct SelfUpdateReport {
     /// Windows user-`PATH` outcome when applicable (`None` when sandboxed
     /// or on the no-op paths).
     pub windows_path_status: Option<WindowsPathStatus>,
+    /// Retryable warning when a post-commit Windows `PATH` update failed.
+    /// The update itself is already committed; re-running `self update`
+    /// retries the `PATH` change. `None` on success or non-Windows hosts.
+    pub windows_path_warning: Option<String>,
 }
 
 /// Validates and normalizes a release tag.
@@ -558,7 +701,10 @@ fn validate_install_path(path: &Path, label: &str) -> Outcome<()> {
 /// live; (5) the user-scope platform bin root from [`PlatformRoots`]
 /// (honoring `XDG_BIN_HOME`, `~/.local/bin` on Unix, and
 /// `%LOCALAPPDATA%\Programs\bin` on Windows). Empty paths and paths with
-/// control characters are rejected.
+/// control characters are rejected. When the running executable lives in a
+/// Cargo build directory (`target/debug`, `target/release`, or
+/// `target/deps`), step (4) is refused unless an explicit install dir was
+/// given, so a release update never overwrites build artifacts.
 pub fn resolve_self_update_install_dir(
     explicit_install_dir: Option<&Path>,
     env_install_dir: Option<&Path>,
@@ -567,24 +713,51 @@ pub fn resolve_self_update_install_dir(
     bases: &PlatformEnvBases,
     sandbox_root: Option<&Path>,
 ) -> Outcome<PathBuf> {
+    Ok(resolve_self_update_install_dir_with_source(
+        explicit_install_dir,
+        env_install_dir,
+        current_exe,
+        host,
+        bases,
+        sandbox_root,
+    )?
+    .0)
+}
+
+/// Like [`resolve_self_update_install_dir`], also reporting how the
+/// directory was selected (see [`InstallDirSource`]).
+pub fn resolve_self_update_install_dir_with_source(
+    explicit_install_dir: Option<&Path>,
+    env_install_dir: Option<&Path>,
+    current_exe: Option<&Path>,
+    host: TargetOs,
+    bases: &PlatformEnvBases,
+    sandbox_root: Option<&Path>,
+) -> Outcome<(PathBuf, InstallDirSource)> {
     if let Some(root) = sandbox_root {
         validate_install_path(root, "sandbox root")?;
-        return Ok(root.join("user").join("bin"));
+        return Ok((root.join("user").join("bin"), InstallDirSource::Sandbox));
     }
     if let Some(dir) = explicit_install_dir {
         validate_install_path(dir, "install directory")?;
-        return Ok(dir.to_path_buf());
+        return Ok((dir.to_path_buf(), InstallDirSource::ExplicitInstallDir));
     }
     if let Some(dir) = env_install_dir {
         validate_install_path(dir, "install directory")?;
-        return Ok(dir.to_path_buf());
+        return Ok((dir.to_path_buf(), InstallDirSource::EnvInstallDir));
     }
     if let Some(exe) = current_exe
         && let Some(parent) = exe.parent()
         && !parent.as_os_str().is_empty()
     {
         validate_install_path(parent, "current executable directory")?;
-        return Ok(parent.to_path_buf());
+        if is_cargo_build_dir(parent) {
+            return Err(CoreError::Installer(format!(
+                "refusing to self-update in Cargo build directory {}; pass --install-dir (or set VAELGET_INSTALL_DIR) to choose the real install directory",
+                parent.display()
+            )));
+        }
+        return Ok((parent.to_path_buf(), InstallDirSource::CurrentExe));
     }
     let roots = PlatformRoots::resolve(
         InstallScope::User,
@@ -593,7 +766,139 @@ pub fn resolve_self_update_install_dir(
         &PackageId::new("vaelworks/vaelget")?,
         None,
     )?;
-    Ok(roots.get(SafeRoot::Bin).to_path_buf())
+    Ok((
+        roots.get(SafeRoot::Bin).to_path_buf(),
+        InstallDirSource::UserBin,
+    ))
+}
+
+/// Returns `true` when `path` has a `target` component immediately followed
+/// by `debug`, `release`, or `deps` (a Cargo build output directory).
+fn is_cargo_build_dir(path: &Path) -> bool {
+    let parts: Vec<String> = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(segment) => Some(segment.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    parts
+        .windows(2)
+        .any(|pair| pair[0] == "target" && matches!(pair[1].as_str(), "debug" | "release" | "deps"))
+}
+
+/// Lexically absolutizes `path` against the current directory and normalizes
+/// `.`/`..` segments without resolving symlinks. Used during plan
+/// resolution so later steps (notably the Windows user `PATH` update, which
+/// requires an absolute directory) never fail on a relative install dir
+/// after binaries have already been replaced.
+pub fn absolutize_install_path(path: &Path) -> Outcome<PathBuf> {
+    validate_install_path(path, "install directory")?;
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(segment) => out.push(segment),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out = std::env::current_dir()?;
+    }
+    Ok(out)
+}
+
+/// Ensures one child directory under `parent`, refusing symlinks and
+/// non-directories. Missing directories are created; a creation race is
+/// resolved by re-verifying the winner.
+fn ensure_child_dir(parent: &Path, name: &str) -> Outcome<PathBuf> {
+    let path = parent.join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(CoreError::Installer(format!(
+            "refusing symlinked sandbox component: {}",
+            path.display()
+        ))),
+        Ok(metadata) if metadata.is_dir() => Ok(path),
+        Ok(_) => Err(CoreError::Installer(format!(
+            "sandbox component is not a directory: {}",
+            path.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => match fs::create_dir(&path) {
+            Ok(()) => Ok(path),
+            Err(create_error) if create_error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let metadata = fs::symlink_metadata(&path)?;
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(CoreError::Installer(format!(
+                        "refusing symlinked or non-directory sandbox component: {}",
+                        path.display()
+                    )));
+                }
+                Ok(path)
+            }
+            Err(create_error) => Err(create_error.into()),
+        },
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Canonicalizes the `--root` sandbox root (creating it only if absent) and
+/// creates/verifies `user` and `bin` beneath it one component at a time
+/// with no-follow checks, returning the verified `<root>/user/bin`
+/// directory. Any symlinked or non-directory `user`/`bin` component, or a
+/// final path escaping the canonical root, is refused — so a pre-planted
+/// `<root>/user` symlink can never redirect the update outside the
+/// sandbox. Symlinked ancestors *above* the root are resolved by
+/// canonicalization (e.g. macOS `/var` -> `/private/var`).
+pub fn ensure_sandbox_install_dir(sandbox_root: &Path) -> Outcome<PathBuf> {
+    let absolute = absolutize_install_path(sandbox_root)?;
+    // Canonicalize the nearest existing ancestor, then create the missing
+    // tail component-by-component under it with no-follow checks.
+    let mut ancestor = absolute.clone();
+    let mut tail: Vec<PathBuf> = Vec::new();
+    loop {
+        match fs::symlink_metadata(&ancestor) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = ancestor.file_name().map(PathBuf::from) else {
+                    break;
+                };
+                tail.push(name);
+                let Some(parent) = ancestor.parent() else {
+                    break;
+                };
+                if parent.as_os_str().is_empty() {
+                    break;
+                }
+                ancestor = parent.to_path_buf();
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let mut canonical_root = fs::canonicalize(&ancestor)?;
+    for segment in tail.iter().rev() {
+        canonical_root = ensure_child_dir(&canonical_root, &segment.to_string_lossy())?;
+    }
+    let user_dir = ensure_child_dir(&canonical_root, "user")?;
+    let bin_dir = ensure_child_dir(&user_dir, "bin")?;
+    let canonical_bin = fs::canonicalize(&bin_dir)?;
+    let expected = canonical_root.join("user").join("bin");
+    if canonical_bin != expected || !canonical_bin.starts_with(&canonical_root) {
+        return Err(CoreError::Installer(format!(
+            "sandbox install directory {} escapes sandbox root {}",
+            canonical_bin.display(),
+            canonical_root.display()
+        )));
+    }
+    Ok(canonical_bin)
 }
 
 fn validate_release_base(base: &str, allow_file_urls: bool) -> Outcome<String> {
@@ -634,21 +939,22 @@ fn parse_current_version(raw: &str) -> Outcome<semver::Version> {
 /// a bounded (128 B, HTTPS-only unless `allow_file_urls`) `latest.txt`
 /// download into a private temp file.
 pub fn check_self_update(opts: &SelfUpdateOptions) -> Outcome<SelfUpdatePlan> {
+    // Validate the target before any download: an unsupported (or default
+    // sentinel) target must fail closed, never fetch a wrong-platform binary.
+    validate_release_target(&opts.target)?;
+    let install_dir = absolutize_install_path(&opts.install_dir)?;
     let current = parse_current_version(&opts.current_version)?;
     let (target_tag, target_version) = match &opts.requested_version {
         Some(requested) => validate_release_tag(requested)?,
         None => {
-            let temp = tempfile::Builder::new()
-                .prefix("vaelget-latest-")
-                .tempfile()?;
-            download_to_path_bounded(
+            let bytes = download_to_bytes_bounded(
                 &opts.latest_url,
-                temp.path(),
                 opts.allow_file_urls,
                 &[],
                 MAX_LATEST_BYTES,
             )?;
-            let contents = fs::read_to_string(temp.path())?;
+            let contents = String::from_utf8(bytes)
+                .map_err(|_| CoreError::Installer("latest.txt is not valid UTF-8".to_owned()))?;
             validate_release_tag(&contents)?
         }
     };
@@ -664,28 +970,24 @@ pub fn check_self_update(opts: &SelfUpdateOptions) -> Outcome<SelfUpdatePlan> {
     };
     let binaries = MANAGED_SELF_BINARIES
         .iter()
-        .map(|name| {
-            opts.install_dir
-                .join(format!("{name}{}", opts.target.bin_suffix))
-        })
+        .map(|name| install_dir.join(format!("{name}{}", opts.target.bin_suffix)))
         .collect();
     Ok(SelfUpdatePlan {
         current_version: current.to_string(),
         target_version: bare_target,
+        pinned_tag: opts.requested_version.as_ref().map(|_| target_tag.clone()),
         target_tag,
         comparison,
         target_slug: opts.target.slug.clone(),
         asset_name,
         archive_url,
         sums_url,
-        install_dir: opts.install_dir.clone(),
+        install_dir,
         binaries,
+        install_dir_source: opts.install_dir_source,
+        release_base: base,
+        latest_url: opts.latest_url.clone(),
     })
-}
-
-fn sha256_of_file(path: &Path) -> Outcome<String> {
-    let mut file = File::open(path)?;
-    Ok(sha256_reader(&mut file)?)
 }
 
 /// Locates `filename` at the extraction root or one directory below it.
@@ -754,116 +1056,366 @@ fn check_destination(dest: &Path) -> Outcome<bool> {
     }
 }
 
-/// Best-effort removal of stale `.{name}{suffix}.old.*` regular,
-/// non-symlink files left by an interrupted earlier swap.
-fn cleanup_stale_old_backups(install_dir: &Path, bin_suffix: &str) {
-    let Ok(entries) = fs::read_dir(install_dir) else {
-        return;
-    };
-    let prefixes: Vec<String> = MANAGED_SELF_BINARIES
-        .iter()
-        .map(|name| format!(".{name}{bin_suffix}.old."))
-        .collect();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !prefixes
-            .iter()
-            .any(|prefix| name.starts_with(prefix.as_str()))
-        {
-            continue;
+/// One file created by this updater, recorded in the transaction journal.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct JournalEntry {
+    /// Bare file name inside the install directory.
+    name: String,
+    /// `staged` or `backup`.
+    kind: String,
+    /// Managed binary file name this entry belongs to (`vget`/`vpm` + suffix).
+    dest: Option<String>,
+}
+
+/// Transaction journal (`.vaelget-self-update.json`) listing only paths this
+/// updater created. Backups are dropped only after both swaps commit; a
+/// failed rollback keeps its entries so recovery paths are never lost.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SelfUpdateJournal {
+    version: u32,
+    committed: bool,
+    entries: Vec<JournalEntry>,
+}
+
+fn journal_path(install_dir: &Path) -> PathBuf {
+    install_dir.join(SELF_UPDATE_JOURNAL_NAME)
+}
+
+fn plain_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && Path::new(name)
+            .file_name()
+            .is_some_and(|file_name| file_name == name)
+}
+
+fn read_journal(install_dir: &Path) -> Outcome<Option<SelfUpdateJournal>> {
+    let path = journal_path(install_dir);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return Err(CoreError::Installer(format!(
+                "refusing non-regular self-update journal: {}",
+                path.display()
+            )));
         }
-        let path = entry.path();
-        if let Ok(metadata) = fs::symlink_metadata(&path)
-            && metadata.is_file()
-            && !metadata.file_type().is_symlink()
-        {
-            let _ = fs::remove_file(&path);
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let contents = fs::read_to_string(&path)?;
+    let journal: SelfUpdateJournal = serde_json::from_str(&contents).map_err(|error| {
+        CoreError::Installer(format!(
+            "corrupt self-update journal {}: {error}",
+            path.display()
+        ))
+    })?;
+    for entry in &journal.entries {
+        if !plain_file_name(&entry.name) {
+            return Err(CoreError::Installer(format!(
+                "self-update journal entry is not a plain file name: {}",
+                path.display()
+            )));
         }
+    }
+    Ok(Some(journal))
+}
+
+fn write_journal(install_dir: &Path, journal: &SelfUpdateJournal) -> Outcome<()> {
+    let path = journal_path(install_dir);
+    if let Ok(metadata) = fs::symlink_metadata(&path)
+        && (metadata.file_type().is_symlink() || !metadata.is_file())
+    {
+        return Err(CoreError::Installer(format!(
+            "refusing non-regular self-update journal: {}",
+            path.display()
+        )));
+    }
+    let contents = serde_json::to_string_pretty(journal)
+        .map_err(|error| CoreError::Installer(error.to_string()))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn remove_journal_file(install_dir: &Path) {
+    let path = journal_path(install_dir);
+    if let Ok(metadata) = fs::symlink_metadata(&path)
+        && metadata.is_file()
+        && !metadata.file_type().is_symlink()
+    {
+        let _ = fs::remove_file(&path);
     }
 }
 
-fn stage_binary(source: &Path, staged: &Path) -> Outcome<()> {
-    if let Ok(metadata) = fs::symlink_metadata(staged) {
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(CoreError::Installer(format!(
-                "refusing non-regular staging path: {}",
-                staged.display()
-            )));
-        }
-        fs::remove_file(staged)?;
+/// Removes a journal-listed file only after re-verifying it is a regular,
+/// non-symlink file directly inside `install_dir`. Symlinks and
+/// non-regular entries are never unlinked. Returns whether the path is
+/// now absent.
+fn remove_journal_entry(install_dir: &Path, name: &str) -> bool {
+    if !plain_file_name(name) {
+        return false;
     }
-    fs::copy(source, staged)?;
-    #[cfg(unix)]
-    fs::set_permissions(staged, fs::Permissions::from_mode(0o755))?;
-    let file = OpenOptions::new().write(true).open(staged)?;
-    file.sync_all()?;
-    Ok(())
+    let path = install_dir.join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+            let _ = fs::remove_file(&path);
+        }
+        Ok(_) => {}
+        Err(_) => return true,
+    }
+    !path.exists()
+}
+
+/// Deletes journal-listed entries (verified, see [`remove_journal_entry`])
+/// and returns the entries that still survive on disk.
+fn delete_journal_entries(install_dir: &Path, entries: &[JournalEntry]) -> Vec<JournalEntry> {
+    let mut remaining = Vec::new();
+    for entry in entries {
+        if !remove_journal_entry(install_dir, &entry.name) {
+            remaining.push(entry.clone());
+        }
+    }
+    remaining
+}
+
+/// Exclusive self-update lock: created with `create_new` and removed on
+/// drop. A leftover lock (crashed update) fails the next run with a clear
+/// message naming the path instead of waiting forever.
+struct SelfUpdateLock {
+    path: PathBuf,
+    _file: File,
+}
+
+impl Drop for SelfUpdateLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_self_update_lock(install_dir: &Path) -> Outcome<SelfUpdateLock> {
+    let path = install_dir.join(SELF_UPDATE_LOCK_NAME);
+    match OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(file) => Ok(SelfUpdateLock { path, _file: file }),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(CoreError::Installer(format!(
+                "another self-update is already in progress or a stale lock \
+                 remains (lock file: {}); remove the lock file manually if \
+                 no update is running",
+                path.display()
+            )))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 struct ExtractedBinary {
     name: String,
     filename: String,
-    source: PathBuf,
+    bytes: Vec<u8>,
     sha256: String,
 }
 
 struct SwapItem {
     name: String,
     dest: PathBuf,
+    backup: Option<PathBuf>,
     staged: PathBuf,
-    backup: PathBuf,
     sha256: String,
     replaced_existing: bool,
     dest_moved_to_backup: bool,
     swapped: bool,
 }
 
-/// Rolls every partially swapped binary back from its `.old.{pid}` backup
-/// and removes leftover `.new.{pid}` staging files (best effort).
-fn rollback_swap(items: &mut [SwapItem]) {
-    for item in items.iter_mut().rev() {
+/// Stages `bytes` through an exclusively created, unguessable temp file in
+/// the install directory (O_EXCL via `tempfile`), chmodded `0o755` on Unix
+/// through the open handle and synced before it is kept at its staged path.
+/// Never touches a pre-existing path.
+fn stage_binary_bytes(bytes: &[u8], filename: &str, install_dir: &Path) -> Outcome<PathBuf> {
+    let mut temp = tempfile::Builder::new()
+        .prefix(&format!(".{filename}.new."))
+        .tempfile_in(install_dir)?;
+    temp.write_all(bytes)?;
+    temp.flush()?;
+    #[cfg(unix)]
+    temp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o755))?;
+    temp.as_file().sync_all()?;
+    let path = temp
+        .into_temp_path()
+        .keep()
+        .map_err(|error| CoreError::Io(error.error))?;
+    Ok(path)
+}
+
+/// Reserves an unguessable backup path: an exclusively created placeholder
+/// (dropped, freeing the random name) that the caller journals before
+/// renaming the live destination onto it.
+fn reserve_backup_path(filename: &str, install_dir: &Path) -> Outcome<PathBuf> {
+    let temp = tempfile::Builder::new()
+        .prefix(&format!(".{filename}.old."))
+        .tempfile_in(install_dir)?;
+    let path = temp.path().to_owned();
+    drop(temp);
+    Ok(path)
+}
+
+/// Rolls every partially swapped binary back from its journaled backup.
+/// Returns human-readable recovery lines for every step that failed;
+/// empty means rollback fully restored the originals.
+fn rollback_swap(items: &[SwapItem]) -> Vec<String> {
+    let mut failures: Vec<String> = Vec::new();
+    for item in items.iter().rev() {
         if item.swapped {
-            let _ = fs::remove_file(&item.dest);
-            if item.dest_moved_to_backup {
-                let _ = fs::rename(&item.backup, &item.dest);
-                item.dest_moved_to_backup = false;
+            match fs::symlink_metadata(&item.dest) {
+                Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+                    if let Err(error) = fs::remove_file(&item.dest) {
+                        failures.push(format!(
+                            "failed to remove swapped binary {}: {error}",
+                            item.dest.display()
+                        ));
+                    }
+                }
+                Ok(_) => failures.push(format!(
+                    "refusing to remove non-regular swapped destination {}",
+                    item.dest.display()
+                )),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => failures.push(format!(
+                    "failed to inspect swapped destination {}: {error}",
+                    item.dest.display()
+                )),
             }
-            item.swapped = false;
-        } else if item.dest_moved_to_backup {
-            let _ = fs::rename(&item.backup, &item.dest);
-            item.dest_moved_to_backup = false;
+        }
+        if item.dest_moved_to_backup
+            && let Some(backup) = &item.backup
+        {
+            match fs::rename(backup, &item.dest) {
+                Ok(()) => {}
+                Err(error) => failures.push(format!(
+                    "failed to restore backup {} -> {}: {error}; recover manually by moving the backup over the destination",
+                    backup.display(),
+                    item.dest.display()
+                )),
+            }
         }
     }
-    for item in items.iter() {
-        let _ = fs::remove_file(&item.staged);
+    failures
+}
+
+/// Maps a Windows `PATH` attempt to `(status, warning)`. A failure becomes
+/// a retryable warning, never a failed (already committed) update.
+fn windows_path_outcome(
+    result: Outcome<WindowsPathStatus>,
+) -> (Option<WindowsPathStatus>, Option<String>) {
+    match result {
+        Ok(status) => (Some(status), None),
+        Err(error) => (
+            None,
+            Some(format!(
+                "update committed, but adding the install directory to the \
+                 Windows user PATH failed: {error}; re-run `self update` to retry"
+            )),
+        ),
     }
 }
 
-fn windows_path_status_for(opts: &SelfUpdateOptions) -> Outcome<Option<WindowsPathStatus>> {
+fn windows_path_attempt(
+    opts: &SelfUpdateOptions,
+    install_dir: &Path,
+) -> (Option<WindowsPathStatus>, Option<String>) {
     if opts.sandboxed {
-        return Ok(None);
+        (None, None)
+    } else {
+        windows_path_outcome(ensure_windows_user_path(install_dir))
     }
-    // `ensure_windows_user_path` returns `Skipped` on non-Windows hosts and
-    // under `VAELGET_NO_MODIFY_PATH`, so this is a safe unconditional call.
-    Ok(Some(ensure_windows_user_path(&opts.install_dir)?))
 }
 
-/// Performs the self-update described by `opts`.
-///
-/// Returns up-to-date and dry-run reports without downloading the archive.
-/// Otherwise downloads `SHA256SUMS.txt` and the release archive under tight
-/// byte caps, verifies the archive SHA-256 before extraction, extracts with
-/// entry/size budgets and no symlinks, stages both binaries, and swaps them
-/// transactionally with rollback on any rename failure.
-pub fn perform_self_update(opts: &SelfUpdateOptions) -> Outcome<SelfUpdateReport> {
-    let plan = check_self_update(opts)?;
+/// Derives the sandbox root from a `<root>/user/bin` install directory.
+fn sandbox_root_of(install_dir: &Path) -> Option<PathBuf> {
+    let bin = install_dir.file_name()?;
+    let user_dir = install_dir.parent()?;
+    let user = user_dir.file_name()?;
+    if bin == "bin" && user == "user" {
+        user_dir.parent().map(Path::to_path_buf)
+    } else {
+        None
+    }
+}
+
+/// Resolves the effective install directory for a real (non-dry-run)
+/// update. Under `--root` the sandbox is canonicalized and verified first
+/// and every later file operation goes through that verified directory.
+fn effective_install_dir(opts: &SelfUpdateOptions, plan: &SelfUpdatePlan) -> Outcome<PathBuf> {
+    if let Some(root) = &opts.sandbox_root {
+        return ensure_sandbox_install_dir(root);
+    }
+    if opts.sandboxed
+        && let Some(root) = sandbox_root_of(&plan.install_dir)
+    {
+        return ensure_sandbox_install_dir(&root);
+    }
+    absolutize_install_path(&plan.install_dir)
+}
+
+fn plan_with_install_dir(
+    plan: &SelfUpdatePlan,
+    install_dir: &Path,
+    bin_suffix: &str,
+) -> SelfUpdatePlan {
+    let mut plan = plan.clone();
+    plan.install_dir = install_dir.to_path_buf();
+    plan.binaries = MANAGED_SELF_BINARIES
+        .iter()
+        .map(|name| install_dir.join(format!("{name}{bin_suffix}")))
+        .collect();
+    plan
+}
+
+/// Performs the self-update described by `opts` and the previously
+/// confirmed `plan`, downloading from the plan's pinned URLs only. This
+/// function never re-reads `latest.txt`: the tag the user confirmed (or
+/// `-y` approved) is the tag that gets installed.
+pub fn perform_self_update_with_plan(
+    opts: &SelfUpdateOptions,
+    plan: &SelfUpdatePlan,
+) -> Outcome<SelfUpdateReport> {
+    validate_release_target(&opts.target)?;
+    validate_release_tag(&plan.target_tag)?;
+    if plan.target_slug != opts.target.slug {
+        return Err(CoreError::Installer(format!(
+            "self-update plan target '{}' does not match options target '{}'",
+            plan.target_slug, opts.target.slug
+        )));
+    }
+    let current = parse_current_version(&opts.current_version)?;
+    if plan.current_version != current.to_string() {
+        return Err(CoreError::Installer(
+            "self-update plan current version does not match options".to_owned(),
+        ));
+    }
+    let absolute_dir = absolutize_install_path(&plan.install_dir)?;
+    let report_plan = plan_with_install_dir(plan, &absolute_dir, opts.target.bin_suffix);
+
     if plan.comparison == SelfUpdateComparison::UpToDate && !opts.force {
+        // Best-effort Windows PATH repair on the no-op path (Windows only).
+        let (windows_path_status, windows_path_warning) = if cfg!(target_os = "windows") {
+            windows_path_attempt(opts, &absolute_dir)
+        } else {
+            (None, None)
+        };
         return Ok(SelfUpdateReport {
             status: SelfUpdateStatus::UpToDate,
-            plan,
+            plan: report_plan,
             archive_sha256: None,
             updated_binaries: Vec::new(),
-            windows_path_status: None,
+            windows_path_status,
+            windows_path_warning,
         });
     }
     if plan.comparison == SelfUpdateComparison::Downgrade && !opts.force {
@@ -875,12 +1427,28 @@ pub fn perform_self_update(opts: &SelfUpdateOptions) -> Outcome<SelfUpdateReport
     if opts.dry_run {
         return Ok(SelfUpdateReport {
             status: SelfUpdateStatus::DryRun,
-            plan,
+            plan: report_plan,
             archive_sha256: None,
             updated_binaries: Vec::new(),
             windows_path_status: None,
+            windows_path_warning: None,
         });
     }
+
+    // Download bounded into memory and verify/extract the same buffer:
+    // the archive path is never reopened after verification.
+    let sums_bytes =
+        download_to_bytes_bounded(&plan.sums_url, opts.allow_file_urls, &[], MAX_SUMS_BYTES)?;
+    let sums_contents = String::from_utf8(sums_bytes)
+        .map_err(|_| CoreError::Installer("SHA256SUMS.txt is not valid UTF-8".to_owned()))?;
+    let expected_sha = parse_sha256sums(&sums_contents, &plan.asset_name)?;
+    let archive_bytes = download_to_bytes_bounded(
+        &plan.archive_url,
+        opts.allow_file_urls,
+        &[],
+        MAX_ARCHIVE_BYTES,
+    )?;
+    Checksum::sha256(&expected_sha)?.verify_bytes(&archive_bytes)?;
 
     let temp = tempfile::Builder::new()
         .prefix("vaelget-self-update-")
@@ -889,28 +1457,6 @@ pub fn perform_self_update(opts: &SelfUpdateOptions) -> Outcome<SelfUpdateReport
     {
         let _ = fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700));
     }
-    let sums_path = temp.path().join("SHA256SUMS.txt");
-    let archive_path = temp.path().join(&plan.asset_name);
-    download_to_path_bounded(
-        &plan.sums_url,
-        &sums_path,
-        opts.allow_file_urls,
-        &[],
-        MAX_SUMS_BYTES,
-    )?;
-    download_to_path_bounded(
-        &plan.archive_url,
-        &archive_path,
-        opts.allow_file_urls,
-        &[],
-        MAX_ARCHIVE_BYTES,
-    )?;
-
-    let sums_contents = fs::read_to_string(&sums_path)?;
-    let expected_sha = parse_sha256sums(&sums_contents, &plan.asset_name)?;
-    // Verify the exact downloaded bytes before any extraction.
-    Checksum::sha256(&expected_sha)?.verify_file(&archive_path)?;
-
     let extract_dir = temp.path().join("extract");
     fs::create_dir_all(&extract_dir)?;
     let mut budget = ExtractionBudget {
@@ -921,8 +1467,8 @@ pub fn perform_self_update(opts: &SelfUpdateOptions) -> Outcome<SelfUpdateReport
         root: extract_dir.clone(),
         overwrite: false,
     };
-    extract_archive_file_with_options(
-        &archive_path,
+    extract_archive_bytes_with_options(
+        &archive_bytes,
         opts.target.archive_format,
         0,
         &[],
@@ -935,45 +1481,103 @@ pub fn perform_self_update(opts: &SelfUpdateOptions) -> Outcome<SelfUpdateReport
     for name in MANAGED_SELF_BINARIES {
         let filename = format!("{name}{}", opts.target.bin_suffix);
         let source = locate_extracted_binary(&extract_dir, &filename)?;
-        let sha256 = sha256_of_file(&source)?;
+        let bytes = fs::read(&source)?;
+        if bytes.is_empty() {
+            return Err(CoreError::Installer(format!(
+                "release archive binary is empty: {}",
+                source.display()
+            )));
+        }
+        let sha256 = sha256_hex(&bytes);
         extracted.push(ExtractedBinary {
             name: (*name).to_owned(),
             filename,
-            source,
+            bytes,
             sha256,
         });
     }
 
-    fs::create_dir_all(&opts.install_dir)?;
-    for binary in &extracted {
-        check_destination(&opts.install_dir.join(&binary.filename))?;
-    }
-    cleanup_stale_old_backups(&opts.install_dir, opts.target.bin_suffix);
+    // Verified install directory + exclusive lock serialize the swap.
+    let install_dir = effective_install_dir(opts, plan)?;
+    fs::create_dir_all(&install_dir)?;
+    let _lock = acquire_self_update_lock(&install_dir)?;
 
-    let pid = std::process::id();
-    let mut staged_paths: Vec<PathBuf> = Vec::new();
-    for binary in &extracted {
-        let staged = opts
-            .install_dir
-            .join(format!(".{}.new.{pid}", binary.filename));
-        if let Err(error) = stage_binary(&binary.source, &staged) {
-            let _ = fs::remove_file(&staged);
-            for path in &staged_paths {
-                let _ = fs::remove_file(path);
-            }
-            return Err(error);
+    // Prior journal: committed leftovers are cleaned (verified, journal-
+    // listed only); uncommitted backups are carried into the new journal
+    // and never dropped before a commit.
+    let mut journal = SelfUpdateJournal {
+        version: 1,
+        committed: false,
+        entries: Vec::new(),
+    };
+    if let Some(prior) = read_journal(&install_dir)? {
+        if prior.committed {
+            journal.entries = delete_journal_entries(&install_dir, &prior.entries);
+        } else {
+            let staged: Vec<JournalEntry> = prior
+                .entries
+                .iter()
+                .filter(|entry| entry.kind == "staged")
+                .cloned()
+                .collect();
+            let staged_remaining = delete_journal_entries(&install_dir, &staged);
+            journal.entries = prior
+                .entries
+                .into_iter()
+                .filter(|entry| entry.kind != "staged")
+                .collect();
+            journal.entries.extend(staged_remaining);
         }
-        staged_paths.push(staged);
+    }
+    write_journal(&install_dir, &journal)?;
+
+    // Stage both binaries exclusively; journal each staged file as created.
+    let mut staged_paths: Vec<PathBuf> = Vec::new();
+    let mut stage_error: Option<CoreError> = None;
+    for binary in &extracted {
+        match stage_binary_bytes(&binary.bytes, &binary.filename, &install_dir) {
+            Ok(staged) => {
+                if let Some(name) = staged.file_name().and_then(|n| n.to_str()) {
+                    journal.entries.push(JournalEntry {
+                        name: name.to_owned(),
+                        kind: "staged".to_owned(),
+                        dest: Some(binary.filename.clone()),
+                    });
+                    if let Err(error) = write_journal(&install_dir, &journal) {
+                        stage_error = Some(error);
+                        staged_paths.push(staged);
+                        break;
+                    }
+                }
+                staged_paths.push(staged);
+            }
+            Err(error) => {
+                stage_error = Some(error);
+                break;
+            }
+        }
+    }
+    if let Some(error) = stage_error {
+        for path in &staged_paths {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                let _ = remove_journal_entry(&install_dir, name);
+            }
+        }
+        journal.entries.retain(|entry| entry.kind != "staged");
+        if journal.entries.is_empty() {
+            remove_journal_file(&install_dir);
+        } else {
+            let _ = write_journal(&install_dir, &journal);
+        }
+        return Err(error);
     }
 
     let mut items: Vec<SwapItem> = extracted
         .into_iter()
         .enumerate()
         .map(|(index, binary)| SwapItem {
-            dest: opts.install_dir.join(&binary.filename),
-            backup: opts
-                .install_dir
-                .join(format!(".{}.old.{pid}", binary.filename)),
+            dest: install_dir.join(&binary.filename),
+            backup: None,
             staged: staged_paths[index].clone(),
             name: binary.name,
             sha256: binary.sha256,
@@ -984,17 +1588,25 @@ pub fn perform_self_update(opts: &SelfUpdateOptions) -> Outcome<SelfUpdateReport
         .collect();
 
     for index in 0..items.len() {
-        let swap_error: Option<CoreError> = (|| {
+        let swap_result: Outcome<()> = (|| {
             let dest = items[index].dest.clone();
-            let backup = items[index].backup.clone();
             let staged = items[index].staged.clone();
+            let filename = dest
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("vget")
+                .to_owned();
             match check_destination(&dest)? {
                 true => {
-                    if fs::symlink_metadata(&backup).is_ok() {
-                        return Err(CoreError::Installer(format!(
-                            "stale backup already exists: {}",
-                            backup.display()
-                        )));
+                    let backup = reserve_backup_path(&filename, &install_dir)?;
+                    items[index].backup = Some(backup.clone());
+                    if let Some(name) = backup.file_name().and_then(|n| n.to_str()) {
+                        journal.entries.push(JournalEntry {
+                            name: name.to_owned(),
+                            kind: "backup".to_owned(),
+                            dest: Some(filename.clone()),
+                        });
+                        write_journal(&install_dir, &journal)?;
                     }
                     fs::rename(&dest, &backup)?;
                     items[index].replaced_existing = true;
@@ -1007,23 +1619,82 @@ pub fn perform_self_update(opts: &SelfUpdateOptions) -> Outcome<SelfUpdateReport
             fs::rename(&staged, &dest)?;
             items[index].swapped = true;
             Ok(())
-        })()
-        .err();
-        if let Some(error) = swap_error {
-            rollback_swap(&mut items);
-            return Err(error);
+        })();
+        if let Err(error) = swap_result {
+            let rollback_failures = rollback_swap(&items);
+            // Rebuild the journal from entries still on disk (verified
+            // regular files only) so nothing needed for recovery is lost.
+            let mut remaining: Vec<JournalEntry> = Vec::new();
+            for entry in &journal.entries {
+                let path = install_dir.join(&entry.name);
+                if let Ok(metadata) = fs::symlink_metadata(&path)
+                    && metadata.is_file()
+                    && !metadata.file_type().is_symlink()
+                {
+                    remaining.push(entry.clone());
+                }
+            }
+            if rollback_failures.is_empty() {
+                // Rollback restored the originals: staged leftovers are
+                // safe to drop (journal-listed, re-verified).
+                let staged_names: Vec<String> = items
+                    .iter()
+                    .filter_map(|item| {
+                        item.staged
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(str::to_owned)
+                    })
+                    .collect();
+                for name in &staged_names {
+                    let _ = remove_journal_entry(&install_dir, name);
+                }
+                remaining
+                    .retain(|entry| entry.kind != "staged" || !staged_names.contains(&entry.name));
+                remaining.retain(|entry| {
+                    let path = install_dir.join(&entry.name);
+                    matches!(fs::symlink_metadata(&path), Ok(m) if m.is_file() && !m.file_type().is_symlink())
+                });
+            }
+            journal.entries = remaining;
+            journal.committed = false;
+            if journal.entries.is_empty() {
+                remove_journal_file(&install_dir);
+            } else {
+                let _ = write_journal(&install_dir, &journal);
+            }
+            let mut message = format!("self-update swap failed: {error}");
+            if !rollback_failures.is_empty() {
+                message.push_str("\nrollback incomplete; recover manually:");
+                for failure in &rollback_failures {
+                    message.push_str(&format!("\n  {failure}"));
+                }
+                message.push_str(&format!(
+                    "\nrecovery journal kept at {}",
+                    journal_path(&install_dir).display()
+                ));
+            }
+            return Err(CoreError::Installer(message));
         }
+    }
+
+    // Both swaps committed. Mark the journal committed before dropping any
+    // backup, then delete every journal-listed leftover (verified).
+    journal.committed = true;
+    let _ = write_journal(&install_dir, &journal);
+    let remaining = delete_journal_entries(&install_dir, &journal.entries.clone());
+    journal.entries = remaining;
+    if journal.entries.is_empty() {
+        remove_journal_file(&install_dir);
+    } else {
+        let _ = write_journal(&install_dir, &journal);
     }
 
     let mut updated_binaries: Vec<BinaryUpdateResult> = Vec::new();
     for item in &items {
-        let pending_old_cleanup = if item.dest_moved_to_backup {
-            match fs::remove_file(&item.backup) {
-                Ok(()) => None,
-                Err(_) => Some(item.backup.clone()),
-            }
-        } else {
-            None
+        let pending_old_cleanup = match &item.backup {
+            Some(backup) if fs::symlink_metadata(backup).is_ok() => Some(backup.clone()),
+            _ => None,
         };
         updated_binaries.push(BinaryUpdateResult {
             name: item.name.clone(),
@@ -1034,16 +1705,33 @@ pub fn perform_self_update(opts: &SelfUpdateOptions) -> Outcome<SelfUpdateReport
         });
     }
 
-    let windows_path_status = windows_path_status_for(opts)?;
+    // Post-commit PATH update: failure is a retryable warning on an
+    // otherwise successful (committed) update, never an error.
+    let (windows_path_status, windows_path_warning) = windows_path_attempt(opts, &install_dir);
     Ok(SelfUpdateReport {
         status: SelfUpdateStatus::Updated,
-        plan,
+        plan: plan_with_install_dir(plan, &install_dir, opts.target.bin_suffix),
         archive_sha256: Some(expected_sha),
         updated_binaries,
         windows_path_status,
+        windows_path_warning,
     })
 }
 
+/// Performs the self-update described by `opts`, resolving the plan with
+/// [`check_self_update`] first. Prefer
+/// [`perform_self_update_with_plan`] after confirming a plan interactively
+/// so the confirmed tag is the installed tag.
+///
+/// Returns up-to-date and dry-run reports without downloading the archive.
+/// Otherwise downloads `SHA256SUMS.txt` and the release archive into
+/// memory under tight byte caps, verifies the archive SHA-256 over that
+/// buffer, extracts from the same buffer, stages both binaries under an
+/// exclusive lock, and swaps them with journaled rollback on failure.
+pub fn perform_self_update(opts: &SelfUpdateOptions) -> Outcome<SelfUpdateReport> {
+    let plan = check_self_update(opts)?;
+    perform_self_update_with_plan(opts, &plan)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1421,6 +2109,8 @@ mod tests {
             dry_run: false,
             sandboxed: true,
             allow_file_urls,
+            sandbox_root: None,
+            install_dir_source: InstallDirSource::UserBin,
         }
     }
 
@@ -1624,6 +2314,8 @@ mod tests {
             dry_run: false,
             sandboxed: true,
             allow_file_urls: true,
+            sandbox_root: None,
+            install_dir_source: InstallDirSource::ExplicitInstallDir,
         };
 
         // 0.0.0-alpha.0 -> 0.0.0-alpha.1 updates both binaries atomically.
@@ -1784,6 +2476,228 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "archive-gzip", feature = "archive-zip"))]
+    fn release_fixture(
+        tmp: &Path,
+        bare: &str,
+        new_vget: &[u8],
+        new_vpm: &[u8],
+    ) -> (ReleaseTarget, String) {
+        let target = target(TargetOs::Linux, TargetArch::X86_64, Some("glibc"), false);
+        let archive = tar_gz_archive(&[("vget", new_vget), ("vpm", new_vpm)]);
+        let base_dir = tmp.join("releases");
+        write_release(&base_dir, &target, bare, &archive);
+        (target, file_url(&base_dir))
+    }
+
+    #[cfg(all(feature = "archive-gzip", feature = "archive-zip"))]
+    #[cfg(unix)]
+    #[test]
+    fn sandbox_symlinked_user_and_bin_are_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_target, release_base) =
+            release_fixture(tmp.path(), "0.0.0-alpha.1", b"new vget\n", b"new vpm\n");
+
+        // Symlinked <root>/user must refuse and write nothing outside.
+        let root = tmp.path().join("sandbox-userlink");
+        fs::create_dir_all(&root).unwrap();
+        let outside = tmp.path().join("outside-user");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("user")).unwrap();
+        let mut opts = check_opts(release_base.clone(), DEFAULT_LATEST_URL.to_owned(), true);
+        opts.requested_version = Some("0.0.0-alpha.1".to_owned());
+        opts.sandbox_root = Some(root.clone());
+        opts.sandboxed = true;
+        opts.install_dir = root.join("user").join("bin");
+        opts.install_dir_source = InstallDirSource::Sandbox;
+        let err = perform_self_update(&opts).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+
+        // Symlinked <root>/user/bin must refuse and write nothing outside.
+        let root2 = tmp.path().join("sandbox-binlink");
+        fs::create_dir_all(root2.join("user")).unwrap();
+        let outside2 = tmp.path().join("outside-bin");
+        fs::create_dir_all(&outside2).unwrap();
+        std::os::unix::fs::symlink(&outside2, root2.join("user").join("bin")).unwrap();
+        let mut opts2 = opts.clone();
+        opts2.sandbox_root = Some(root2.clone());
+        opts2.install_dir = root2.join("user").join("bin");
+        let err = perform_self_update(&opts2).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(fs::read_dir(&outside2).unwrap().count(), 0);
+    }
+
+    #[cfg(all(feature = "archive-gzip", feature = "archive-zip"))]
+    #[test]
+    fn preexisting_unknown_old_backup_survives_update() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_target, release_base) =
+            release_fixture(tmp.path(), "0.0.0-alpha.1", b"new vget\n", b"new vpm\n");
+        let install_dir = tmp.path().join("bin");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::write(install_dir.join("vget"), b"old vget\n").unwrap();
+        fs::write(install_dir.join("vpm"), b"old vpm\n").unwrap();
+        let cherished = install_dir.join(".vget.old.personal-backup");
+        fs::write(&cherished, b"precious\n").unwrap();
+
+        let mut opts = check_opts(release_base, DEFAULT_LATEST_URL.to_owned(), true);
+        opts.requested_version = Some("0.0.0-alpha.1".to_owned());
+        opts.install_dir = install_dir.clone();
+        let report = perform_self_update(&opts).unwrap();
+        assert_eq!(report.status, SelfUpdateStatus::Updated);
+        assert_eq!(fs::read(&cherished).unwrap(), b"precious\n");
+        assert_eq!(fs::read(install_dir.join("vget")).unwrap(), b"new vget\n");
+    }
+
+    #[cfg(all(feature = "archive-gzip", feature = "archive-zip"))]
+    #[test]
+    fn second_destination_directory_rolls_back_first_binary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_target, release_base) =
+            release_fixture(tmp.path(), "0.0.0-alpha.1", b"new vget\n", b"new vpm\n");
+        let install_dir = tmp.path().join("bin");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::write(install_dir.join("vget"), b"old vget\n").unwrap();
+        // Fault injection: a directory at the second destination makes the
+        // second swap fail after the first binary was already replaced.
+        fs::create_dir(install_dir.join("vpm")).unwrap();
+
+        let mut opts = check_opts(release_base, DEFAULT_LATEST_URL.to_owned(), true);
+        opts.requested_version = Some("0.0.0-alpha.1".to_owned());
+        opts.install_dir = install_dir.clone();
+        assert!(perform_self_update(&opts).is_err());
+        assert_eq!(
+            fs::read(install_dir.join("vget")).unwrap(),
+            b"old vget\n",
+            "first binary must be rolled back"
+        );
+        assert!(install_dir.join("vpm").is_dir());
+        assert!(!install_dir.join(SELF_UPDATE_JOURNAL_NAME).exists());
+        let leftovers: Vec<String> = fs::read_dir(&install_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".new.") || n.contains(".old."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftovers: {leftovers:?}");
+    }
+
+    #[cfg(all(feature = "archive-gzip", feature = "archive-zip"))]
+    #[test]
+    fn pinned_plan_ignores_latest_txt_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (target, release_base) = release_fixture(
+            tmp.path(),
+            "0.0.0-alpha.1",
+            b"alpha1 vget\n",
+            b"alpha1 vpm\n",
+        );
+        let base_dir = tmp.path().join("releases");
+        let latest = base_dir.join("latest.txt");
+        fs::write(&latest, "v0.0.0-alpha.1\n").unwrap();
+        let install_dir = tmp.path().join("bin");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::write(install_dir.join("vget"), b"old vget\n").unwrap();
+        fs::write(install_dir.join("vpm"), b"old vpm\n").unwrap();
+
+        let mut opts = check_opts(release_base.clone(), file_url(&latest), true);
+        opts.install_dir = install_dir.clone();
+        let plan = check_self_update(&opts).unwrap();
+        assert_eq!(plan.target_tag, "v0.0.0-alpha.1");
+
+        // latest.txt moves on (with a valid newer release) after the check.
+        let archive2 = tar_gz_archive(&[("vget", b"alpha2 vget\n"), ("vpm", b"alpha2 vpm\n")]);
+        write_release(&base_dir, &target, "0.0.0-alpha.2", &archive2);
+        fs::write(&latest, "v0.0.0-alpha.2\n").unwrap();
+
+        let report = perform_self_update_with_plan(&opts, &plan).unwrap();
+        assert_eq!(report.status, SelfUpdateStatus::Updated);
+        assert_eq!(report.plan.target_tag, "v0.0.0-alpha.1");
+        assert_eq!(
+            fs::read(install_dir.join("vget")).unwrap(),
+            b"alpha1 vget\n",
+            "pinned plan tag must be installed, not the moved latest.txt"
+        );
+    }
+
+    #[test]
+    fn cargo_build_dir_refused_and_install_dir_source_reported() {
+        let bases = bases_with("/home/test", Some("/xdg/bin"));
+        let err = resolve_self_update_install_dir(
+            None,
+            None,
+            Some(Path::new("/work/proj/target/debug/vget")),
+            TargetOs::Linux,
+            &bases,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Cargo build"), "{err}");
+        // Explicit --install-dir overrides the refusal.
+        let explicit = PathBuf::from("/explicit/bin");
+        let (dir, source) = resolve_self_update_install_dir_with_source(
+            Some(&explicit),
+            None,
+            Some(Path::new("/work/proj/target/debug/vget")),
+            TargetOs::Linux,
+            &bases,
+            None,
+        )
+        .unwrap();
+        assert_eq!(dir, explicit);
+        assert_eq!(source, InstallDirSource::ExplicitInstallDir);
+        assert_eq!(source.label(), "--install-dir");
+        let (dir, source) = resolve_self_update_install_dir_with_source(
+            None,
+            None,
+            Some(Path::new("/live/bin/vget")),
+            TargetOs::Linux,
+            &bases,
+            None,
+        )
+        .unwrap();
+        assert_eq!(dir, PathBuf::from("/live/bin"));
+        assert_eq!(source, InstallDirSource::CurrentExe);
+        assert_eq!(InstallDirSource::Sandbox.label(), "sandbox");
+        assert_eq!(
+            InstallDirSource::EnvInstallDir.label(),
+            "VAELGET_INSTALL_DIR"
+        );
+        assert_eq!(InstallDirSource::UserBin.label(), "user-bin");
+    }
+
+    #[test]
+    fn windows_path_failure_becomes_retryable_warning_not_error() {
+        let (status, warning) =
+            windows_path_outcome(Err(CoreError::Installer("registry boom".to_owned())));
+        assert_eq!(status, None);
+        let warning = warning.unwrap();
+        assert!(warning.contains("committed"), "{warning}");
+        assert!(warning.contains("registry boom"), "{warning}");
+        assert!(warning.contains("retry"), "{warning}");
+
+        let (status, warning) = windows_path_outcome(Ok(WindowsPathStatus::Skipped));
+        assert_eq!(status, Some(WindowsPathStatus::Skipped));
+        assert_eq!(warning, None);
+    }
+
+    #[test]
+    fn relative_install_dir_is_absolutized_in_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let latest = tmp.path().join("latest.txt");
+        fs::write(&latest, "v1.0.0\n").unwrap();
+        let mut opts = check_opts(DEFAULT_RELEASE_BASE.to_owned(), file_url(&latest), true);
+        opts.install_dir = PathBuf::from("relative/bin");
+        let plan = check_self_update(&opts).unwrap();
+        assert!(
+            plan.install_dir.is_absolute(),
+            "{}",
+            plan.install_dir.display()
+        );
+        assert!(plan.install_dir.ends_with("relative/bin"));
+    }
+
     #[test]
     fn options_default_and_new() {
         let opts = SelfUpdateOptions::default();
@@ -1791,12 +2705,25 @@ mod tests {
         assert_eq!(opts.release_base, DEFAULT_RELEASE_BASE);
         assert_eq!(opts.latest_url, DEFAULT_LATEST_URL);
         assert!(!opts.force && !opts.dry_run && !opts.sandboxed && !opts.allow_file_urls);
+        assert_eq!(opts.sandbox_root, None);
+        // Default must not silently fall back to a host platform target:
+        // it carries the unsupported sentinel, rejected before downloads.
+        assert_eq!(opts.target.os, TargetOs::Any);
+        assert!(validate_release_target(&opts.target).is_err());
+        let err = check_self_update(&opts).unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported"),
+            "default target must fail closed: {err}"
+        );
         assert_eq!(MANAGED_SELF_BINARIES, &["vget", "vpm"]);
         if let Ok(current) = ReleaseTarget::current(None) {
-            assert_eq!(opts.target, current);
             let made = SelfUpdateOptions::new("/tmp/bin").unwrap();
             assert_eq!(made.install_dir, PathBuf::from("/tmp/bin"));
             assert_eq!(made.target, current);
+            assert_eq!(
+                made.install_dir_source,
+                InstallDirSource::ExplicitInstallDir
+            );
         }
     }
 }

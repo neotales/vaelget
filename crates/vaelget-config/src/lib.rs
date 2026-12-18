@@ -18,10 +18,11 @@ mod roots;
 pub use diagnostic::{ParseDiagnostic, parse_diagnostic};
 pub use neoenv::*;
 pub use policy::{
-    DemandsPolicy, FeatureFlags, FeedConfig, NetworkPolicy, OFFICIAL_DEFAULT_FEED_NAME,
-    OFFICIAL_DEFAULT_FEED_PUBKEY, OFFICIAL_DEFAULT_FEED_URL, ResolvedFeed, TrustPolicy,
-    TrustedFeedKeyEntry, TrustedKeyEntry, VaelgetConfig, VpmConfig, load_vaelget_config,
-    parse_vaelget_config,
+    DemandsPolicy, FeatureFlags, FeedConfig, HOST_ENV_MODULE, LEGACY_VAEL_ENV_MODULE,
+    NetworkPolicy, OFFICIAL_DEFAULT_FEED_NAME, OFFICIAL_DEFAULT_FEED_PUBKEY,
+    OFFICIAL_DEFAULT_FEED_URL, ResolvedFeed, TrustPolicy, TrustedFeedKeyEntry, TrustedKeyEntry,
+    VaelgetConfig, VpmConfig, canonical_legacy_policy_module, is_legacy_vael_env_module,
+    load_vaelget_config, parse_vaelget_config, warn_legacy_vael_env_once,
 };
 pub use roots::{
     BinDirectories, BinRootOverrides, BinRootPlatform, PlatformEnvBases, PlatformRoots,

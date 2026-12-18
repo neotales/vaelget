@@ -50,7 +50,7 @@ use vaelget_manifest::{
     validate_action_with_demands,
 };
 
-pub use crate::download::download_to_path_bounded;
+pub use crate::download::{download_to_bytes_bounded, download_to_path_bounded};
 pub use crate::dsc::*;
 pub use crate::pipeline::{
     BinaryInstall, CompiledPackage, PackageSource, PrepareOptions, compile_actions,
@@ -59,11 +59,13 @@ pub use crate::pipeline::{
     install_package, plan_package, prepare_binary, prepare_package,
 };
 pub use crate::self_update::{
-    BinaryUpdateResult, DEFAULT_LATEST_URL, DEFAULT_RELEASE_BASE, MANAGED_SELF_BINARIES,
-    MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_LATEST_BYTES, MAX_SUMS_BYTES, MAX_TAG_LEN,
-    ReleaseTarget, SelfUpdateComparison, SelfUpdateOptions, SelfUpdatePlan, SelfUpdateReport,
-    SelfUpdateStatus, check_self_update, parse_sha256sums, perform_self_update,
-    resolve_self_update_install_dir, validate_release_tag,
+    BinaryUpdateResult, DEFAULT_LATEST_URL, DEFAULT_RELEASE_BASE, InstallDirSource,
+    MANAGED_SELF_BINARIES, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_LATEST_BYTES,
+    MAX_SUMS_BYTES, MAX_TAG_LEN, ReleaseTarget, SELF_UPDATE_JOURNAL_NAME, SELF_UPDATE_LOCK_NAME,
+    SelfUpdateComparison, SelfUpdateOptions, SelfUpdatePlan, SelfUpdateReport, SelfUpdateStatus,
+    absolutize_install_path, check_self_update, ensure_sandbox_install_dir, parse_sha256sums,
+    perform_self_update, perform_self_update_with_plan, resolve_self_update_install_dir,
+    resolve_self_update_install_dir_with_source, validate_release_tag, validate_release_target,
 };
 pub use crate::side_by_side::{
     SideBySideInstallReport, activate_version, activate_version_with_project,
