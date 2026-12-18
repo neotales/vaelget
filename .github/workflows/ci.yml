@@ -78,11 +78,17 @@ jobs:
       # Debug binaries, not release: the test gates above already built
       # everything in debug mode, so this is a near no-op instead of a second
       # full compile. Release-mode builds stay covered by release.yml.
+      # Goes through mbx when present so the rustc-wrapper fingerprint
+      # matches what ci.sh built (plain Cargo would rebuild everything).
       - name: Build debug binaries
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked -p vaelget -p vaelget-pm
+          if command -v mbx >/dev/null 2>&1; then
+            mbx build --locked -p vaelget -p vaelget-pm
+          else
+            cargo build --locked -p vaelget -p vaelget-pm
+          fi
 
       - name: Smoke-test debug binaries (Unix)
         if: runner.os != 'Windows'

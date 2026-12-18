@@ -72,8 +72,12 @@ commit SHA:
   requests and all other branches are restore-only, so untrusted code cannot
   poison the cache that `prototypes` builds later reuse. The job keeps
   least-privilege `permissions: contents: read` — the cache needs no extra
-  permission. After setup, `RUSTC_WRAPPER=mbx` routes every Cargo invocation
-  in the job through mbx.
+  permission. `eng/ci.sh` auto-prefixes its compile gates with `mbx` when
+  mbx is on PATH (mbx sets `RUSTC_WRAPPER` itself and refuses a manually
+  set `RUSTC_WRAPPER=mbx`). Exception: mbx `2.2.0` ships no
+  `x86_64-apple-darwin` binary, so the `macos-15-intel` leg cannot run mbx
+  and falls back to the pinned Swatinem/rust-cache on that leg only (never
+  stacked — mbx is absent there).
 - **mold linker (Linux only)** — `MBX_LINKER=mold@3.0.0`: mbx's managed
   linker, downloaded once and SHA-256-verified by mbx. macOS and Windows
   runners keep their system linkers.

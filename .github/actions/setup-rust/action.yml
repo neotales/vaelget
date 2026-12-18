@@ -49,25 +49,39 @@ runs:
     # (`prototypes`) and is restore-only on pull requests and other branches,
     # so untrusted branches cannot poison the cache. `contents: read` is the
     # only permission it needs. Replaces the former Swatinem/rust-cache
-    # target caching; do not stack the two.
+    # target caching; do not stack the two. `eng/ci.sh` auto-prefixes its
+    # Cargo invocations with `mbx` when mbx is on PATH (mbx sets
+    # RUSTC_WRAPPER itself and refuses a manually set `RUSTC_WRAPPER=mbx`).
+    #
+    # Exception: mbx 2.2.0 ships no x86_64-apple-darwin binary, so the
+    # macos-15-intel runner cannot run mbx at all. That one leg falls back
+    # to the pinned rust-cache below (never stacked: mbx is absent there).
     - name: Set up mbx cache
-      if: inputs.cache == 'true'
+      if: inputs.cache == 'true' && !(runner.os == 'macOS' && runner.arch == 'X64')
       uses: jdx/mr-boxington-action@b150db08a5c8bee93ac1dd6a04088a542b425718 # v1.10.1
       with:
         version: ${{ inputs.mbx-version }}
         cache-key-suffix: ${{ inputs.cache-key }}
         save-on-workflow-dispatch: ${{ inputs.mbx-save-on-workflow-dispatch }}
 
-    # Route every Cargo invocation in the job through mbx (the action only
-    # installs it and configures the cache; plain `cargo` otherwise bypasses
-    # the wrapper, the managed linker, and link caching).
-    - name: Route Cargo through mbx
+    - name: Cache Rust artifacts (macos-15-intel fallback, no mbx binary)
+      if: inputs.cache == 'true' && runner.os == 'macOS' && runner.arch == 'X64'
+      uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      with:
+        prefix-key: rust-1.100.0
+        cache-bin: false
+        key: ${{ inputs.cache-key }}
+
+    - name: Verify mbx installation when present
       if: inputs.cache == 'true'
       shell: bash
       run: |
         set -euo pipefail
-        echo "RUSTC_WRAPPER=mbx" >> "${GITHUB_ENV}"
-        mbx --version
+        if command -v mbx >/dev/null 2>&1; then
+          mbx --version
+        else
+          echo "mbx not available on this runner (no x86_64-apple-darwin release binary); using plain Cargo"
+        fi
 
     # Fast linker on Linux runners only: mbx's managed mold, pinned to an
     # exact version and SHA-256-verified by mbx on download. macOS and
