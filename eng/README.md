@@ -46,24 +46,44 @@ How they are used locally — and only locally:
 
 - **mbx**: activated by the `mr_boxington = true` rust tool option in `mise.toml`, so it applies under `mise exec -- …` or an activated mise shell. `RUSTC_WRAPPER` is deliberately **not** set in `.cargo/config.toml`. Inspect it with `mbx stats` / `mbx explain --last`. When mbx is active it replaces the repo `target/` directory with a symlink into its managed store (`~/.cache/mbx/targets/…`); use `du -shL target` (not plain `du -sh target`) to see the real size.
 - **mold**: linked only for `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, and only inside the mise environment, via `CARGO_TARGET_…_LINKER=clang` plus `CARGO_TARGET_…_RUSTFLAGS="-C link-arg=-fuse-ld=mold"` in `mise.toml`'s `[env]` table. It is deliberately **not** set unconditionally in `.cargo/config.toml` (see the comments there): an unconditional config would break machines without `clang`/`mold` and the CI/release cross targets (musl, i686, armv7, macOS, Windows). `clang` is a host prerequisite (e.g. Fedora `/usr/bin/clang`); `mold` comes from mise.
-- **nextest**: `eng/ci.sh` uses `cargo nextest run` for its test gates when `cargo-nextest` is on PATH and falls back to `cargo test` otherwise. Configuration lives in `.config/nextest.toml` (`fail-fast = false`, per-test slow timeout with terminate-after, plus a `ci` profile). Nextest does not run doctests, so `ci.sh` always runs the doctest gates explicitly. The FIFO-based self-update tests carry a narrowly scoped nextest retry in that file — their `/proc/<pid>/fd` poll helper can race under cold-build load. The `cargo test` fallback (the GitHub CI path) has no retries.
+- **nextest**: `eng/ci.sh` uses `cargo nextest run` for its test gates when `cargo-nextest` is on PATH and falls back to `cargo test` otherwise. Configuration lives in `.config/nextest.toml` (`fail-fast = false`, per-test slow timeout with terminate-after, plus a `ci` profile that GitHub CI selects via `NEXTEST_PROFILE=ci`). Nextest does not run doctests, so `ci.sh` always runs the doctest gates explicitly. The FIFO-based self-update tests carry a narrowly scoped nextest retry in that file — their `/proc/<pid>/fd` poll helper can race under cold-build load. The `cargo test` fallback path has no retries.
 - **Disk cleanup**: `./eng/gc.sh` runs `mbx gc` when mbx is available (`--dry-run` supported), otherwise `cargo clean` for this repo's `target/` only, after a confirmation prompt (`-y` skips it). It refuses to run if `CARGO_TARGET_DIR` points outside the repo.
 
-**CI and release builds stay cache-free.** None of the above applies to GitHub workflows: they do not use mise, mbx, mold, or nextest. The `quality` job and the release workflow run `./eng/ci.sh` with plain `cargo test` (the fallback path), and release artifacts are built cold with the default linker. Do not add `RUSTC_WRAPPER`, cache actions, or linker flags to `.github/workflows/` or `.cargo/config.toml` for these jobs.
+**GitHub CI uses mbx/mold/nextest; release builds stay cache-free.** The CI `quality` job (only) routes Cargo through mbx via the pinned `jdx/mr-boxington-action`, uses mbx's managed mold linker on Linux, and installs the pinned `cargo-nextest` — see the CI section below. Release artifacts are still built cold: `release.yml` uses no mise, mbx, cache action, or linker flags, and `.cargo/config.toml` deliberately sets none of these either. Do not add `RUSTC_WRAPPER`, cache actions, or linker flags to `release.yml` or `.cargo/config.toml`.
 
 The workspace `Cargo.toml` dev/test profiles (`debug = "line-tables-only"` for workspace crates, `debug = false` for all packages' dependencies, `test` inheriting `dev`) shrink `target/` without changing `[profile.release]`. `split-debuginfo = "unpacked"` is intentionally not set: Cargo profiles are platform-global, so it would also change macOS/Windows debug layouts on CI runners rather than being a harmless Linux-only default.
 
 ## CI
 
 `.github/workflows/ci.yml` triggers on pushes to any branch, pull requests, and
-manual dispatch. The `quality` job runs `./eng/ci.sh` and builds and smoke-tests
-the `vget` and `vpm` release binaries on six native runners: `ubuntu-24.04`,
-`ubuntu-24.04-arm`, `macos-15-intel`, `macos-15`, `windows-2025`, and
-`windows-11-arm`. The workflow runs `actions/checkout` with
-`submodules: recursive`. The `.github/actions/setup-rust` composite action
-installs the pinned Rust `1.100.0` toolchain and configures caching. CI also
-checks `install.sh` on Unix runners and `install.ps1` on Windows runners (see
-Installers below).
+manual dispatch. The `quality` job runs `./eng/ci.sh` and smoke-tests the
+debug `vget` and `vpm` binaries the test build already produced (release-mode
+builds are covered by `release.yml` on tags, not CI) on six native runners:
+`ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15-intel`, `macos-15`,
+`windows-2025`, and `windows-11-arm`. The workflow runs `actions/checkout`
+with `submodules: recursive`. The `.github/actions/setup-rust` composite
+action installs the pinned Rust `1.100.0` toolchain and then, pinned by full
+commit SHA:
+
+- **mbx build cache** — `jdx/mr-boxington-action` (mbx `2.2.0`) with the
+  GitHub Actions cache backend, replacing the former Swatinem/rust-cache
+  target caching (the two are never stacked). Cache policy: a successful
+  push to `prototypes` (the default branch) restores **and saves**; pull
+  requests and all other branches are restore-only, so untrusted code cannot
+  poison the cache that `prototypes` builds later reuse. The job keeps
+  least-privilege `permissions: contents: read` — the cache needs no extra
+  permission. After setup, `RUSTC_WRAPPER=mbx` routes every Cargo invocation
+  in the job through mbx.
+- **mold linker (Linux only)** — `MBX_LINKER=mold@3.0.0`: mbx's managed
+  linker, downloaded once and SHA-256-verified by mbx. macOS and Windows
+  runners keep their system linkers.
+- **cargo-nextest `0.9.154`** — installed checksum-verified via the pinned
+  `taiki-e/install-action`; `eng/ci.sh` auto-selects nextest when present
+  (doctests still run explicitly) and CI sets `NEXTEST_PROFILE=ci`.
+
+CI also checks `install.sh` on Unix runners and `install.ps1` on Windows
+runners (see Installers below). `release.yml` is **cache-free by design** —
+no mbx, no cache actions, cold builds on tags only (see Release below).
 
 ## Installers
 

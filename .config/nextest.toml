@@ -3,7 +3,8 @@
 # Nextest runs one process per test. It does NOT run doctests — those
 # are covered by explicit `cargo test --doc` gates in `eng/ci.sh`.
 # When cargo-nextest is not installed, `eng/ci.sh` falls back to
-# `cargo test` and this file is simply unused (that is the CI path).
+# `cargo test` and this file is simply unused. GitHub CI installs the
+# pinned nextest and selects the `ci` profile via `NEXTEST_PROFILE=ci`.
 
 [profile.default]
 # Report every failure, not just the first one.

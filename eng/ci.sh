@@ -5,9 +5,10 @@ set -euo pipefail
 # CI executes (`.github/workflows/ci.yml`, `release.yml`).
 #
 # Test gates use `cargo nextest run` when cargo-nextest is on PATH
-# (locally via `mise install` in the repo root) and fall back to
-# `cargo test` otherwise — CI has no nextest, so the fallback path is
-# what CI exercises. Doctests are not run by nextest, so they always
+# (locally via `mise install` in the repo root; in the CI quality job via
+# the pinned installer in `.github/actions/setup-rust`, with
+# `NEXTEST_PROFILE=ci`) and fall back to `cargo test` otherwise.
+# Doctests are not run by nextest, so they always
 # run explicitly via `cargo test --doc` below.
 #
 # Opt-in extras (never part of the default/CI run):

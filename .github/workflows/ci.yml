@@ -16,6 +16,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # cargo-nextest profile from .config/nextest.toml (installed by setup-rust;
+  # eng/ci.sh auto-selects nextest when present).
+  NEXTEST_PROFILE: ci
 
 jobs:
   quality:
@@ -67,31 +70,34 @@ jobs:
           done
           ./eng/ci.sh
 
-      - name: Build release binaries
+      # Debug binaries, not release: the test gates above already built
+      # everything in debug mode, so this is a near no-op instead of a second
+      # full compile. Release-mode builds stay covered by release.yml.
+      - name: Build debug binaries
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked --release -p vaelget -p vaelget-pm
+          cargo build --locked -p vaelget -p vaelget-pm
 
-      - name: Smoke-test release binaries (Unix)
+      - name: Smoke-test debug binaries (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
-          target/release/vget --version
-          target/release/vpm --version
-          target/release/vget validate examples/machine-dsc/vaelenv.yaml --section packages
+          target/debug/vget --version
+          target/debug/vpm --version
+          target/debug/vget validate examples/machine-dsc/vaelenv.yaml --section packages
 
-      - name: Smoke-test release binaries (Windows)
+      - name: Smoke-test debug binaries (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          & target\release\vget.exe --version
+          & target\debug\vget.exe --version
           if ($LASTEXITCODE -ne 0) { throw "vget --version failed" }
-          & target\release\vpm.exe --version
+          & target\debug\vpm.exe --version
           if ($LASTEXITCODE -ne 0) { throw "vpm --version failed" }
-          & target\release\vget.exe validate examples/machine-dsc/vaelenv.yaml --section packages
+          & target\debug\vget.exe validate examples/machine-dsc/vaelenv.yaml --section packages
           if ($LASTEXITCODE -ne 0) { throw "vget validate failed" }
 
       - name: Check installers (Unix)

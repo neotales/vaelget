@@ -1,5 +1,5 @@
 name: Setup Rust
-description: Install the pinned Rust toolchain and optionally cache build artifacts.
+description: Install the pinned Rust toolchain, the mbx build cache, and cargo-nextest.
 
 inputs:
   cache-key:
@@ -10,7 +10,19 @@ inputs:
     required: false
     default: "clippy, rustfmt"
   cache:
-    description: Set to "true" to enable the Rust cache.
+    description: Set to "true" to enable the mbx build cache.
+    required: false
+    default: "true"
+  mbx-version:
+    description: Pinned mr-boxington (mbx) release to install.
+    required: false
+    default: "2.2.0"
+  mbx-save-on-workflow-dispatch:
+    description: Set to "true" to let workflow_dispatch runs save the mbx cache (trusted cache seeding only).
+    required: false
+    default: "false"
+  nextest:
+    description: Set to "true" to install the pinned cargo-nextest.
     required: false
     default: "true"
 
@@ -32,10 +44,46 @@ runs:
         grep -Fq "channel = \"${EXPECTED_TOOLCHAIN}\"" rust-toolchain.toml
         rustc --version | grep -Fq "rustc ${EXPECTED_TOOLCHAIN}"
 
-    - name: Cache Rust artifacts
+    # mr-boxington (mbx) build cache backed by the GitHub Actions cache.
+    # Policy: the action saves after a successful push to the default branch
+    # (`prototypes`) and is restore-only on pull requests and other branches,
+    # so untrusted branches cannot poison the cache. `contents: read` is the
+    # only permission it needs. Replaces the former Swatinem/rust-cache
+    # target caching; do not stack the two.
+    - name: Set up mbx cache
       if: inputs.cache == 'true'
-      uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      uses: jdx/mr-boxington-action@b150db08a5c8bee93ac1dd6a04088a542b425718 # v1.10.1
       with:
-        prefix-key: rust-1.100.0
-        cache-bin: false
-        key: ${{ inputs.cache-key }}
+        version: ${{ inputs.mbx-version }}
+        cache-key-suffix: ${{ inputs.cache-key }}
+        save-on-workflow-dispatch: ${{ inputs.mbx-save-on-workflow-dispatch }}
+
+    # Route every Cargo invocation in the job through mbx (the action only
+    # installs it and configures the cache; plain `cargo` otherwise bypasses
+    # the wrapper, the managed linker, and link caching).
+    - name: Route Cargo through mbx
+      if: inputs.cache == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "RUSTC_WRAPPER=mbx" >> "${GITHUB_ENV}"
+        mbx --version
+
+    # Fast linker on Linux runners only: mbx's managed mold, pinned to an
+    # exact version and SHA-256-verified by mbx on download. macOS and
+    # Windows keep their system linkers.
+    - name: Select mold linker (Linux)
+      if: inputs.cache == 'true' && runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "MBX_LINKER=mold@3.0.0" >> "${GITHUB_ENV}"
+
+    # Pinned, checksum-verified cargo-nextest (the installer verifies the
+    # release SHA-256 by default). `eng/ci.sh` auto-selects nextest when it
+    # is on PATH and still runs the doctest gates explicitly.
+    - name: Install cargo-nextest 0.9.154
+      if: inputs.nextest == 'true'
+      uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+      with:
+        tool: cargo-nextest@0.9.154
