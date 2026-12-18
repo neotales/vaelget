@@ -1934,22 +1934,31 @@ mod tests {
         );
     }
 
-    fn bases_with(home: &str, xdg_bin: Option<&str>) -> PlatformEnvBases {
+    // Fixtures must be absolute on the host running the test:
+    // `Path::is_absolute` is host-dependent (e.g. `/xdg/bin` is rooted but
+    // relative on Windows, so `abs_path_opt` correctly discards it).
+    // Callers build paths under a tempdir; relative inputs still exercise
+    // the relative-path rejection/fallback in `PlatformRoots`.
+    fn bases_with(home: &Path, xdg_bin: Option<&Path>) -> PlatformEnvBases {
         PlatformEnvBases {
-            home: Some(PathBuf::from(home)),
-            xdg_bin_home: xdg_bin.map(PathBuf::from),
-            local_app_data: Some(PathBuf::from("/localappdata")),
+            home: Some(home.to_path_buf()),
+            xdg_bin_home: xdg_bin.map(|path| path.to_path_buf()),
+            local_app_data: Some(home.join("localappdata")),
             ..PlatformEnvBases::default()
         }
     }
 
     #[test]
     fn resolve_install_dir_precedence() {
-        let bases = bases_with("/home/test", Some("/xdg/bin"));
-        let sandbox = PathBuf::from("/sandbox");
-        let explicit = PathBuf::from("/explicit/bin");
-        let env_dir = PathBuf::from("/env/bin");
-        let current_exe = PathBuf::from("/live/bin/vget");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let home = root.join("home").join("test");
+        let xdg_bin = root.join("xdg").join("bin");
+        let bases = bases_with(&home, Some(&xdg_bin));
+        let sandbox = root.join("sandbox");
+        let explicit = root.join("explicit").join("bin");
+        let env_dir = root.join("env").join("bin");
+        let current_exe = root.join("live").join("bin").join("vget");
 
         // --root sandbox beats everything.
         assert_eq!(
@@ -1962,7 +1971,7 @@ mod tests {
                 Some(&sandbox),
             )
             .unwrap(),
-            PathBuf::from("/sandbox/user/bin")
+            sandbox.join("user").join("bin")
         );
         // Explicit beats env, current_exe, and platform.
         assert_eq!(
@@ -2001,7 +2010,7 @@ mod tests {
                 None,
             )
             .unwrap(),
-            PathBuf::from("/live/bin")
+            root.join("live").join("bin")
         );
         // Bare current_exe name has no usable parent: fall through.
         assert_eq!(
@@ -2014,7 +2023,21 @@ mod tests {
                 None,
             )
             .unwrap(),
-            PathBuf::from("/xdg/bin")
+            xdg_bin
+        );
+        // Relative XDG_BIN_HOME is rejected (not absolute on any host):
+        // fall through to the home-based default.
+        assert_eq!(
+            resolve_self_update_install_dir(
+                None,
+                None,
+                None,
+                TargetOs::Linux,
+                &bases_with(&home, Some(Path::new("relative/bin"))),
+                None,
+            )
+            .unwrap(),
+            home.join(".local").join("bin")
         );
         // Platform fallbacks per OS.
         assert_eq!(
@@ -2023,23 +2046,24 @@ mod tests {
                 None,
                 None,
                 TargetOs::Linux,
-                &bases_with("/home/test", None),
+                &bases_with(&home, None),
                 None,
             )
             .unwrap(),
-            PathBuf::from("/home/test/.local/bin")
+            home.join(".local").join("bin")
         );
+        let mac_home = root.join("Users").join("test");
         assert_eq!(
             resolve_self_update_install_dir(
                 None,
                 None,
                 None,
                 TargetOs::Macos,
-                &bases_with("/Users/test", None),
+                &bases_with(&mac_home, None),
                 None,
             )
             .unwrap(),
-            PathBuf::from("/Users/test/.local/bin")
+            mac_home.join(".local").join("bin")
         );
         assert_eq!(
             resolve_self_update_install_dir(
@@ -2047,11 +2071,11 @@ mod tests {
                 None,
                 None,
                 TargetOs::Windows,
-                &bases_with("/home/test", None),
+                &bases_with(&home, None),
                 None,
             )
             .unwrap(),
-            PathBuf::from("/localappdata/Programs/bin")
+            home.join("localappdata").join("Programs").join("bin")
         );
         // Rejects empty/control-character paths.
         assert!(
@@ -2067,7 +2091,7 @@ mod tests {
         );
         assert!(
             resolve_self_update_install_dir(
-                Some(Path::new("/bad\npath")),
+                Some(&root.join("bad\npath")),
                 None,
                 None,
                 TargetOs::Linux,
@@ -2623,11 +2647,22 @@ mod tests {
 
     #[test]
     fn cargo_build_dir_refused_and_install_dir_source_reported() {
-        let bases = bases_with("/home/test", Some("/xdg/bin"));
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let bases = bases_with(
+            &root.join("home").join("test"),
+            Some(&root.join("xdg").join("bin")),
+        );
+        let cargo_exe = root
+            .join("work")
+            .join("proj")
+            .join("target")
+            .join("debug")
+            .join("vget");
         let err = resolve_self_update_install_dir(
             None,
             None,
-            Some(Path::new("/work/proj/target/debug/vget")),
+            Some(&cargo_exe),
             TargetOs::Linux,
             &bases,
             None,
@@ -2635,11 +2670,11 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("Cargo build"), "{err}");
         // Explicit --install-dir overrides the refusal.
-        let explicit = PathBuf::from("/explicit/bin");
+        let explicit = root.join("explicit").join("bin");
         let (dir, source) = resolve_self_update_install_dir_with_source(
             Some(&explicit),
             None,
-            Some(Path::new("/work/proj/target/debug/vget")),
+            Some(&cargo_exe),
             TargetOs::Linux,
             &bases,
             None,
@@ -2651,13 +2686,13 @@ mod tests {
         let (dir, source) = resolve_self_update_install_dir_with_source(
             None,
             None,
-            Some(Path::new("/live/bin/vget")),
+            Some(&root.join("live").join("bin").join("vget")),
             TargetOs::Linux,
             &bases,
             None,
         )
         .unwrap();
-        assert_eq!(dir, PathBuf::from("/live/bin"));
+        assert_eq!(dir, root.join("live").join("bin"));
         assert_eq!(source, InstallDirSource::CurrentExe);
         assert_eq!(InstallDirSource::Sandbox.label(), "sandbox");
         assert_eq!(
