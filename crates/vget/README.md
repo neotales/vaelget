@@ -18,7 +18,7 @@ Package management shortcuts:
 
 - `vget list` / `vget ls` lists installed packages; `-z`/`--compact` prints plain `id|version|scope|pinned` lines (nothing when empty), and `--json` includes `"pinned"`.
 - `vget exec <bin>` has the alias `vget x <bin>`.
-- `vget` has no self-update command: intervening prototype builds exposed `vget self ...`, removed as a breaking prototype change (see "Updating" in the root README). Upgrade the binaries by re-running `install.sh` / `install.ps1` or `cargo install vaelget`; ordinary package upgrades via `vget upgrade` / `vget update <pkg>` are unchanged.
+- `vget` has no self-update command: intervening prototype builds exposed `vget self ...`, removed as a breaking prototype change (see "Updating" in the root README). Upgrade the binaries by identifying the directory of the copies you run and re-running `install.sh` / `install.ps1` with `--install-dir <dir>` / `-InstallDir <dir>` (or `VAELGET_INSTALL_DIR`) for that directory — the scripts default to `XDG_BIN_HOME`/the platform default, do not discover the running executable's directory, and take no `vget --root` — then verify `<dir>/vget --version` by explicit path and re-check `PATH` resolution (`cargo install vaelget` instead installs into Cargo's separate root). Ordinary package upgrades via `vget upgrade` / `vget update <pkg>` are unchanged.
 - `vget pin <id...>` / `vget unpin <id...>` manage update pins; `vget install --pin` pins a singleton install immediately. Pinned packages are skipped by `upgrade --all`, rejected by explicit `upgrade <pkg>` and transitive dependency upgrades unless `--ignore-pin` is passed, marked `[pinned]` by `outdated`, and protected from `autoremove`.
 
 ```sh

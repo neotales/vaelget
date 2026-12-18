@@ -35,7 +35,7 @@ For `winget`, `install`, `upgrade`, and `search` pass `--source <store>` where `
 
 ## Upgrading `vpm`
 
-`vpm` has no self-update command: intervening prototype builds exposed `vpm self ...`, removed as a breaking prototype change (see "Updating" in the root README). Upgrade the `vpm` binary by re-running `install.sh` / `install.ps1` or `cargo install vaelget-pm`; ordinary provider upgrades via `vpm upgrade <pkg>` are unchanged. `vpm` does not depend on `vaelget-installer`, so it stays free of QuickJS/`vpkg`/`script` support.
+`vpm` has no self-update command: intervening prototype builds exposed `vpm self ...`, removed as a breaking prototype change (see "Updating" in the root README). Upgrade the binaries by identifying the directory of the copies you run and re-running `install.sh` / `install.ps1` with `--install-dir <dir>` / `-InstallDir <dir>` (or `VAELGET_INSTALL_DIR`) for that directory — the scripts default to `XDG_BIN_HOME`/the platform default, do not discover the running executable's directory, and take no `vpm --root` — then verify `<dir>/vpm --version` by explicit path and re-check `PATH` resolution (`cargo install vaelget-pm` instead installs into Cargo's separate root). Ordinary provider upgrades via `vpm upgrade <pkg>` are unchanged. `vpm` does not depend on `vaelget-installer`, so it stays free of QuickJS/`vpkg`/`script` support.
 
 ## Doctor (`vpm doctor` / `vpm dr`)
 
