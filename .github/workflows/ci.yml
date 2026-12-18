@@ -52,11 +52,6 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           cache-key: ci-${{ matrix.os }}
-          # TEMP-CI-SPEED-SEED: allow workflow_dispatch runs on this branch to
-          # SAVE the mbx cache so the cold/warm measurement can seed it (the
-          # cache otherwise only saves on push to `prototypes`, the default
-          # branch). Remove this input in the final ci-speed commit.
-          mbx-save-on-workflow-dispatch: "true"
 
       - name: Run quality gates
         shell: bash
