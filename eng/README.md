@@ -12,9 +12,46 @@ Run the same gates CI runs:
 ./eng/ci.sh
 ```
 
-`ci.sh` is the authoritative gate list — read it directly rather than relying on a summary here. It runs `cargo fmt --all -- --check`, workspace and feature-reduced `cargo clippy ... -- -D warnings` variants, feature-reduced test runs, and finally `cargo test --workspace`.
+`ci.sh` is the authoritative gate list — read it directly rather than relying on a summary here. It runs `cargo fmt --all -- --check`, workspace and feature-reduced `cargo clippy ... -- -D warnings` variants, feature-reduced test runs, a workspace test run, and explicit doctest gates (`cargo test --doc` for `vaelget-env`, `vaelget-installer`, and the workspace default-feature build).
 
 Set `CARGO_NET_OFFLINE=true` to pass `--offline` to every Cargo invocation.
+
+Two opt-in extras are available locally (they are not part of the default GitHub CI run):
+
+- `./eng/ci.sh --deps` also runs `cargo machete` (unused-dependency scan) when installed. It exits non-zero when machete reports unused dependencies.
+- `./eng/ci.sh --feature-matrix` also runs `cargo hack --each-feature --no-dev-deps check` for `vaelget-installer`, `vaelget-registry`, `vaelget-core`, and `vaelget-config` when installed.
+
+## Local build tooling (mise)
+
+The repo root `mise.toml` pins the local developer toolchain. Run this once per clone (and after pulling changes to `mise.toml`):
+
+```sh
+mise install
+```
+
+Fresh-machine note: the `cargo:` tools (`cargo-hack`, `cargo-machete`) compile from source with the mold linker flags from `mise.toml`'s `[env]` (below), so mold must be installed before they link. On a brand-new machine, run `mise install mold` first and then `mise install` — or simply re-run `mise install`. Either way the second attempt succeeds.
+
+Pinned tools:
+
+| Tool | Version | Role |
+|---|---|---|
+| `rust` (with `mr_boxington = true`) | `1.100.0` | Makes mise route Cargo builds through mbx inside the mise environment only. |
+| `mr-boxington` (`mbx`) | `2.2.0` | Cross-worktree content-addressed build cache; also powers `eng/gc.sh` (`mbx gc`). |
+| `cargo-nextest` | `0.9.154` | Process-per-test runner used by `eng/ci.sh` when present. |
+| `mold` | `3.0.0` | Fast linker, used via `clang -fuse-ld=mold` (see below). |
+| `cargo:cargo-hack` | `0.6.48` | Feature-matrix checks (`./eng/ci.sh --feature-matrix`). |
+| `cargo:cargo-machete` | `0.10.1` | Unused-dependency scan (`./eng/ci.sh --deps`). |
+
+How they are used locally — and only locally:
+
+- **mbx**: activated by the `mr_boxington = true` rust tool option in `mise.toml`, so it applies under `mise exec -- …` or an activated mise shell. `RUSTC_WRAPPER` is deliberately **not** set in `.cargo/config.toml`. Inspect it with `mbx stats` / `mbx explain --last`. When mbx is active it replaces the repo `target/` directory with a symlink into its managed store (`~/.cache/mbx/targets/…`); use `du -shL target` (not plain `du -sh target`) to see the real size.
+- **mold**: linked only for `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, and only inside the mise environment, via `CARGO_TARGET_…_LINKER=clang` plus `CARGO_TARGET_…_RUSTFLAGS="-C link-arg=-fuse-ld=mold"` in `mise.toml`'s `[env]` table. It is deliberately **not** set unconditionally in `.cargo/config.toml` (see the comments there): an unconditional config would break machines without `clang`/`mold` and the CI/release cross targets (musl, i686, armv7, macOS, Windows). `clang` is a host prerequisite (e.g. Fedora `/usr/bin/clang`); `mold` comes from mise.
+- **nextest**: `eng/ci.sh` uses `cargo nextest run` for its test gates when `cargo-nextest` is on PATH and falls back to `cargo test` otherwise. Configuration lives in `.config/nextest.toml` (`fail-fast = false`, per-test slow timeout with terminate-after, plus a `ci` profile). Nextest does not run doctests, so `ci.sh` always runs the doctest gates explicitly. The FIFO-based self-update tests carry a narrowly scoped nextest retry in that file — their `/proc/<pid>/fd` poll helper can race under cold-build load. The `cargo test` fallback (the GitHub CI path) has no retries.
+- **Disk cleanup**: `./eng/gc.sh` runs `mbx gc` when mbx is available (`--dry-run` supported), otherwise `cargo clean` for this repo's `target/` only, after a confirmation prompt (`-y` skips it). It refuses to run if `CARGO_TARGET_DIR` points outside the repo.
+
+**CI and release builds stay cache-free.** None of the above applies to GitHub workflows: they do not use mise, mbx, mold, or nextest. The `quality` job and the release workflow run `./eng/ci.sh` with plain `cargo test` (the fallback path), and release artifacts are built cold with the default linker. Do not add `RUSTC_WRAPPER`, cache actions, or linker flags to `.github/workflows/` or `.cargo/config.toml` for these jobs.
+
+The workspace `Cargo.toml` dev/test profiles (`debug = "line-tables-only"` for workspace crates, `debug = false` for all packages' dependencies, `test` inheriting `dev`) shrink `target/` without changing `[profile.release]`. `split-debuginfo = "unpacked"` is intentionally not set: Cargo profiles are platform-global, so it would also change macOS/Windows debug layouts on CI runners rather than being a harmless Linux-only default.
 
 ## CI
 

@@ -1,0 +1,26 @@
+# Repo-local Cargo configuration — intentionally (almost) empty.
+#
+# Phase 1 build-speed tooling (mbx cache, mold linker) is enabled ONLY
+# inside the mise project environment, never here:
+#
+# - `RUSTC_WRAPPER` (mbx) must not be set in this file. CI and release
+#   builds stay cache-free (see `standards/ci-cd.md` and `eng/README.md`).
+#   mbx is activated by the `mr_boxington = true` rust tool option in
+#   the repo `mise.toml`, so it applies only under `mise exec` / an
+#   activated mise shell.
+# - The mold linker (`clang -fuse-ld=mold`) for the
+#   `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` targets
+#   is likewise set only via `CARGO_TARGET_*_LINKER` /
+#   `CARGO_TARGET_*_RUSTFLAGS` in `mise.toml`'s `[env]` table. Setting
+#   it unconditionally here would break hosts without mold/clang and
+#   the CI/release cross targets (musl, i686, armv7, macOS, Windows).
+#
+# If mold config ever moves here, it must stay scoped to:
+#
+#   [target.x86_64-unknown-linux-gnu]
+#   linker = "clang"
+#   rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+#
+#   [target.aarch64-unknown-linux-gnu]
+#   linker = "clang"
+#   rustflags = ["-C", "link-arg=-fuse-ld=mold"]

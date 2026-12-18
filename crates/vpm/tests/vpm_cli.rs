@@ -1271,9 +1271,15 @@ fn fifo_serve_once(path: &Path, contents: &str) {
 }
 
 /// Waits until the child has closed its end of the FIFO (its check-time
-/// read finished), so the second writer cannot attach to the first read
-/// stream and append to it. On Linux this polls /proc/<pid>/fd for the
-/// FIFO's pipe inode; elsewhere it falls back to a short delay.
+/// read finished) *and kept it closed*, so the second writer cannot
+/// attach to the first read stream and append to it (which surfaces as
+/// "release version contains control characters"). A single
+/// closed-sighting is not enough: under load the child can close and
+/// reopen the FIFO between two `latest.txt` reads, and a transient
+/// `/proc/<pid>/fd` error also reads as "closed". Require the fd to
+/// stay absent for a stable streak before returning. On Linux this
+/// polls /proc/<pid>/fd for the FIFO's pipe inode; elsewhere it falls
+/// back to a short delay.
 #[cfg(unix)]
 fn wait_until_fifo_released(child: &mut std::process::Child, fifo: &Path) {
     #[cfg(target_os = "linux")]
@@ -1283,7 +1289,11 @@ fn wait_until_fifo_released(child: &mut std::process::Child, fifo: &Path) {
             return;
         };
         let needle = format!("pipe:[{}]", meta.ino());
-        for _ in 0..1000 {
+        // 2000 polls x 5ms = 10s budget; require 20 consecutive absent
+        // sightings (>= 100ms, more under load) before treating the
+        // FIFO as released.
+        let mut absent_streak = 0u32;
+        for _ in 0..2000 {
             if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
                 return;
             }
@@ -1294,8 +1304,13 @@ fn wait_until_fifo_released(child: &mut std::process::Child, fifo: &Path) {
                     })
                 })
                 .unwrap_or(false);
-            if !still_open {
-                return;
+            if still_open {
+                absent_streak = 0;
+            } else {
+                absent_streak += 1;
+                if absent_streak >= 20 {
+                    return;
+                }
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }

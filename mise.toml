@@ -1,0 +1,31 @@
+# Local developer tooling for this repository (Phase 1 of
+# atlas `ideas/rust-tooling-and-build-caches.md`).
+#
+# Run `mise install` in the repo root to install these into the project
+# environment. GitHub CI and release workflows do not use mise at all:
+# they stay cache-free and use the pinned Rust 1.100.0 toolchain directly.
+# See `eng/README.md` ("Local build tooling") for how each tool is used.
+
+[tools]
+# `mr_boxington = true` on the rust tool makes mise route Cargo builds
+# through `mbx` (mr-boxington) inside the mise environment only.
+rust = { version = "1.100.0", mr_boxington = true }
+mr-boxington = "2.2.0"
+cargo-nextest = "0.9.154"
+mold = "3.0.0"
+"cargo:cargo-hack" = "0.6.48"
+"cargo:cargo-machete" = "0.10.1"
+
+[env]
+# Fast linker, opt-in through the mise environment ONLY.
+#
+# `clang -fuse-ld=mold` requires both clang and mold on PATH. mold is
+# provided by the mise tool above; clang is a host prerequisite
+# (e.g. Fedora `/usr/bin/clang`). These are deliberately NOT set in
+# `.cargo/config.toml`: an unconditional linker config there would break
+# machines without mold/clang and the CI/release cross targets.
+# See `.cargo/config.toml` and `eng/README.md`.
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "clang"
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold"
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER = "clang"
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold"

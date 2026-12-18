@@ -1,0 +1,34 @@
+# cargo-nextest configuration: https://nextest.rs/docs/configuration/
+#
+# Nextest runs one process per test. It does NOT run doctests — those
+# are covered by explicit `cargo test --doc` gates in `eng/ci.sh`.
+# When cargo-nextest is not installed, `eng/ci.sh` falls back to
+# `cargo test` and this file is simply unused (that is the CI path).
+
+[profile.default]
+# Report every failure, not just the first one.
+fail-fast = false
+# A test that takes longer than the period is "slow"; terminate it
+# after `terminate-after` periods (2 x 60s) instead of hanging forever.
+slow-timeout = { period = "60s", terminate-after = 2 }
+
+# The self-update FIFO tests (`*_pins_confirmed_tag_*`,
+# `*_never_installs_when_latest_moves_*` in the vget/vpm CLI suites)
+# synchronize through a FIFO plus a /proc/<pid>/fd poll in the test
+# helper. Under cold-build load the poll can return early and the
+# second FIFO writer appends to the first read ("release version
+# contains control characters"). That is a test-harness race, not a
+# product failure, so these two tests — and only these — get bounded
+# retries under nextest. `cargo test` (the CI fallback) is unaffected.
+[[profile.default.overrides]]
+filter = 'test(pins_confirmed_tag)'
+retries = 2
+
+[[profile.default.overrides]]
+filter = 'test(never_installs_when_latest_moves)'
+retries = 2
+
+[profile.ci]
+inherits = "default"
+fail-fast = false
+slow-timeout = { period = "120s", terminate-after = 2 }

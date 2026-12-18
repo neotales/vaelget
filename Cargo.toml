@@ -37,6 +37,27 @@ vaelget-vpkg = { path = "crates/vaelget-vpkg", version = "0.0.0-alpha.0" }
 vaelget-registry = { path = "crates/vaelget-registry", version = "0.0.0-alpha.0" }
 vaelget-ospm = { path = "crates/vaelget-ospm", version = "0.0.0-alpha.0" }
 
+# Local-development profiles: shrink `target/` and speed up dev/test
+# builds. Dependencies get no debuginfo at all; workspace crates keep
+# line tables only (enough for backtraces, a fraction of the size).
+# `test` inherits `dev` explicitly so test builds match.
+# NOTE: `split-debuginfo = "unpacked"` is deliberately not set here —
+# Cargo profiles are platform-global, so it would also change macOS
+# (.dSYM) and Windows (.pdb) layouts on CI runners; it is not a
+# harmless Linux-only default. `release` is intentionally untouched:
+# `.github/workflows/release.yml` depends on its current behavior.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.test]
+inherits = "dev"
+
+[profile.test.package."*"]
+debug = false
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
