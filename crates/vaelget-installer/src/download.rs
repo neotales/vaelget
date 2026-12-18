@@ -113,11 +113,37 @@ fn ring_crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
 
 /// Downloads an `https://` or `file://` URL to `dest_path`, enforcing credential-free HTTPS URLs
 /// and an optional hostname allowlist (`allowed_hosts`) across initial and redirected hops.
+///
+/// This is [`download_to_path_bounded`] with [`MAX_DOWNLOAD_BYTES`]; behavior and
+/// error text are identical to the historical unbounded-by-caller helper.
 pub fn download_to_path_with_hosts(
     url: &str,
     dest_path: &Path,
     allow_file_urls: bool,
     allowed_hosts: &[String],
+) -> Outcome<()> {
+    download_to_path_bounded(
+        url,
+        dest_path,
+        allow_file_urls,
+        allowed_hosts,
+        MAX_DOWNLOAD_BYTES,
+    )
+}
+
+/// Downloads an `https://` or `file://` URL to `dest_path`, refusing to transfer
+/// more than `max_bytes` bytes, enforcing credential-free HTTPS URLs and an
+/// optional hostname allowlist (`allowed_hosts`) across initial and redirected hops.
+///
+/// Callers such as `self_update` use tight caps (128 B for `latest.txt`, 1 MiB
+/// for `SHA256SUMS.txt`, 100 MiB for a release archive) instead of the
+/// [`MAX_DOWNLOAD_BYTES`] ceiling used by [`download_to_path_with_hosts`].
+pub fn download_to_path_bounded(
+    url: &str,
+    dest_path: &Path,
+    allow_file_urls: bool,
+    allowed_hosts: &[String],
+    max_bytes: u64,
 ) -> Outcome<()> {
     if let Some(file_path) = url.strip_prefix("file://") {
         if !allow_file_urls {
@@ -135,12 +161,20 @@ pub fn download_to_path_with_hosts(
         };
         let path = Path::new(file_path);
         let meta = fs::metadata(path)?;
-        if meta.len() > MAX_DOWNLOAD_BYTES {
-            return Err(CoreError::Archive(
-                "local artifact exceeds 512 MiB limit".to_owned(),
-            ));
+        if meta.len() > max_bytes {
+            return Err(CoreError::Archive(format!(
+                "local artifact exceeds {} limit",
+                download_limit_label(max_bytes)
+            )));
         }
         fs::copy(path, dest_path)?;
+        if fs::metadata(dest_path)?.len() > max_bytes {
+            let _ = fs::remove_file(dest_path);
+            return Err(CoreError::Archive(format!(
+                "local artifact exceeds {} limit",
+                download_limit_label(max_bytes)
+            )));
+        }
         return Ok(());
     }
 
@@ -148,7 +182,7 @@ pub fn download_to_path_with_hosts(
 
     #[cfg(not(feature = "network"))]
     {
-        let _ = (url, dest_path);
+        let _ = (url, dest_path, max_bytes);
         Err(CoreError::Unsupported(
             "HTTPS external downloads require the `network` feature on `vaelget-installer`",
         ))
@@ -203,13 +237,17 @@ pub fn download_to_path_with_hosts(
             }
 
             let mut out_file = File::create(dest_path)?;
-            let mut reader = resp.into_body().into_reader().take(MAX_DOWNLOAD_BYTES + 1);
+            let mut reader = resp
+                .into_body()
+                .into_reader()
+                .take(max_bytes.saturating_add(1));
             let copied = io::copy(&mut reader, &mut out_file)?;
-            if copied > MAX_DOWNLOAD_BYTES {
+            if copied > max_bytes {
                 let _ = fs::remove_file(dest_path);
-                return Err(CoreError::Archive(
-                    "download exceeds 512 MiB limit".to_owned(),
-                ));
+                return Err(CoreError::Archive(format!(
+                    "download exceeds {} limit",
+                    download_limit_label(max_bytes)
+                )));
             }
             return Ok(());
         }
@@ -217,6 +255,16 @@ pub fn download_to_path_with_hosts(
         Err(CoreError::Installer(
             "HTTPS redirect loop exceeded limit".to_owned(),
         ))
+    }
+}
+
+/// Formats a byte cap for size-limit error messages, preserving the historical
+/// `512 MiB` wording for the default [`MAX_DOWNLOAD_BYTES`] ceiling.
+fn download_limit_label(max_bytes: u64) -> String {
+    if max_bytes == MAX_DOWNLOAD_BYTES {
+        "512 MiB".to_owned()
+    } else {
+        format!("{max_bytes} bytes")
     }
 }
 

@@ -19,6 +19,7 @@ pub mod pipeline;
 pub mod process_kill;
 pub mod registry;
 pub mod safety;
+pub mod self_update;
 pub mod service;
 pub mod side_by_side;
 pub mod user_path;
@@ -49,12 +50,20 @@ use vaelget_manifest::{
     validate_action_with_demands,
 };
 
+pub use crate::download::download_to_path_bounded;
 pub use crate::dsc::*;
 pub use crate::pipeline::{
     BinaryInstall, CompiledPackage, PackageSource, PrepareOptions, compile_actions,
     compile_actions_with_capabilities, execute_compiled_install,
     execute_compiled_install_with_metadata, inspect_source_manifest, install_binary,
     install_package, plan_package, prepare_binary, prepare_package,
+};
+pub use crate::self_update::{
+    BinaryUpdateResult, DEFAULT_LATEST_URL, DEFAULT_RELEASE_BASE, MANAGED_SELF_BINARIES,
+    MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_LATEST_BYTES, MAX_SUMS_BYTES, MAX_TAG_LEN,
+    ReleaseTarget, SelfUpdateComparison, SelfUpdateOptions, SelfUpdatePlan, SelfUpdateReport,
+    SelfUpdateStatus, check_self_update, parse_sha256sums, perform_self_update,
+    resolve_self_update_install_dir, validate_release_tag,
 };
 pub use crate::side_by_side::{
     SideBySideInstallReport, activate_version, activate_version_with_project,

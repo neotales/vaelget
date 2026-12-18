@@ -444,6 +444,34 @@ export interface VaelManifestConfig {
   install?: InstallSpecConfig;
 }
 
+/**
+ * Project section of a `vaelenv.ts` file evaluated via `"vael:env"`.
+ * Extra tool-specific fields are allowed by the index signature.
+ */
+export interface VaelEnvProjectConfig extends Record<string, unknown | undefined> {
+  id?: string;
+  name?: string;
+  version?: string;
+  description?: string;
+}
+
+/**
+ * Shared multi-tool config object for `vaelenv.ts` files evaluated via
+ * `"vael:env"` (pure pass-through helpers; host sections such as `env`,
+ * `tasks`, and `vault` stay inert for `vget`, which extracts only
+ * `packages`). The index signature allows sibling tools' sections.
+ */
+export interface VaelEnvConfig extends Record<string, unknown | undefined> {
+  project?: VaelEnvProjectConfig;
+  packages?: DesiredPackagesConfig;
+  env?: Record<string, unknown | undefined>;
+  tasks?: Record<string, unknown | undefined>;
+  jobs?: Record<string, unknown | undefined>;
+  hooks?: Record<string, unknown | undefined>;
+  context?: Record<string, unknown | undefined>;
+  vault?: Record<string, unknown | undefined>;
+}
+
 export interface ConfigEvalContext {
   vars: Record<string, string>;
   dirFiles: string[];
@@ -952,6 +980,34 @@ declare module "vaelget:config" {
 declare module "vaelget:vpkg" {
   export * from "vaelget:config";
   export { default } from "vaelget:config";
+}
+
+/**
+ * Canonical shared multi-tool config shim for `vaelenv.ts` files.
+ * Zero-privilege pure pass-through helpers: each returns its input
+ * unchanged so declarative files evaluate inside `vaelget-script` and
+ * only the `packages` section is extracted by `vget`.
+ */
+declare module "vael:env" {
+  export function defineConfig<T extends VaelEnvConfig = VaelEnvConfig>(config: T): T;
+  export function defineProject<T extends VaelEnvProjectConfig = VaelEnvProjectConfig>(project: T): T;
+  export function definePackages(packages: DesiredPackagesConfig): DesiredPackagesConfig;
+  export function defineTask<T extends Record<string, unknown | undefined>>(task: T): T;
+  export function defineJob<T extends Record<string, unknown | undefined>>(job: T): T;
+  export function defineContext<T extends Record<string, unknown | undefined>>(context: T): T;
+  export function defineEnv<T extends Record<string, unknown | undefined>>(env: T): T;
+  export function defineVault<T extends Record<string, unknown | undefined>>(vault: T): T;
+  const _default: {
+    defineConfig: typeof defineConfig;
+    defineProject: typeof defineProject;
+    definePackages: typeof definePackages;
+    defineTask: typeof defineTask;
+    defineJob: typeof defineJob;
+    defineContext: typeof defineContext;
+    defineEnv: typeof defineEnv;
+    defineVault: typeof defineVault;
+  };
+  export default _default;
 }
 
 declare global {
