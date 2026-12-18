@@ -3680,6 +3680,7 @@ dependencies = [
  "vaelget-script",
  "vaelget-state",
  "vaelget-vpkg",
+ "zip",
 ]
 
 [[package]]
@@ -3779,14 +3780,18 @@ name = "vaelget-pm"
 version = "0.0.0-alpha.0"
 dependencies = [
  "clap",
+ "flate2",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
  "terminal_size",
  "vaelget-config",
  "vaelget-core",
+ "vaelget-installer",
  "vaelget-ospm",
  "vaelget-state",
+ "zip",
 ]
 
 [[package]]

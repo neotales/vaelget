@@ -31,6 +31,20 @@ cargo install vaelget      # installs the native package manager: vget
 cargo install vaelget-pm   # installs the OS/language package wrapper: vpm
 ```
 
+### Updating
+
+Either binary updates both `vget` and `vpm` together:
+
+```sh
+vget self update           # or: vpm self update (alias: self upgrade)
+vget self update --dry-run # preview the plan without changing files
+vget self update --version v0.0.0  # install a specific release tag
+vget self check            # compare the running version to the latest release
+vget self info             # version, executable path, release target, install dir
+```
+
+`self update` prompts for confirmation on a terminal; pass `-y` to skip the prompt (required when stdin is not a TTY). `--root <sandbox>` installs only into `<sandbox>/user/bin`. Release source overrides mirror `install.sh`: `--release-base` / `VAELGET_RELEASE_BASE`, `--latest-url` / `VAELGET_LATEST_URL`, `--install-dir` / `VAELGET_INSTALL_DIR`, and `VAELGET_LIBC` (glibc/musl). Downloads are HTTPS-only; `file://` mirrors require `--allow-file-urls` (global on `vget`, on `self check`/`self update` for `vpm`).
+
 Apply packages from a concise YAML profile:
 
 ```yaml

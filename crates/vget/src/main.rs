@@ -26,6 +26,10 @@ use vaelget_core::{
     VerifyingKey, next_delegation_chain, sha256_hex, validate_filename, validate_relative_path,
 };
 use vaelget_installer::download::download_to_path_with_hosts;
+use vaelget_installer::self_update::{
+    ReleaseTarget, SelfUpdateComparison, SelfUpdateOptions, SelfUpdatePlan, SelfUpdateReport,
+    SelfUpdateStatus, check_self_update, perform_self_update, resolve_self_update_install_dir,
+};
 use vaelget_installer::{
     BinaryInstall, CompiledPackage, PackageSource, PrepareOptions, UninstallOptions,
     activate_version_with_project, commit_compiled_side_by_side_with_project,
@@ -607,11 +611,64 @@ enum Commands {
         #[command(subcommand)]
         action: ShellCmd,
     },
+    /// Manage this vget/vpm installation (info, check, update)
+    #[command(name = "self")]
+    SelfCommand {
+        #[command(subcommand)]
+        action: SelfCmd,
+    },
     /// Print shell completion script.
     #[command(hide = true)]
     Completion {
         /// Target shell.
         shell: ShellArg,
+    },
+}
+
+#[derive(Subcommand)]
+enum SelfCmd {
+    /// Show version, executable path, release target, and install directory.
+    Info {
+        /// Directory receiving `vget`/`vpm` (hidden override; also `VAELGET_INSTALL_DIR`).
+        #[arg(long, hide = true, value_name = "DIR")]
+        install_dir: Option<PathBuf>,
+        /// Release download base URL (hidden override; also `VAELGET_RELEASE_BASE`).
+        #[arg(long, hide = true, value_name = "URL")]
+        release_base: Option<String>,
+        /// `latest.txt` URL (hidden override; also `VAELGET_LATEST_URL`).
+        #[arg(long, hide = true, value_name = "URL")]
+        latest_url: Option<String>,
+    },
+    /// Check whether a newer vaelget release is available.
+    Check {
+        /// Release tag/version to compare against (defaults to the latest release).
+        #[arg(long = "version", value_name = "TAG")]
+        version: Option<String>,
+        /// Directory receiving `vget`/`vpm` (hidden override; also `VAELGET_INSTALL_DIR`).
+        #[arg(long, hide = true, value_name = "DIR")]
+        install_dir: Option<PathBuf>,
+        /// Release download base URL (hidden override; also `VAELGET_RELEASE_BASE`).
+        #[arg(long, hide = true, value_name = "URL")]
+        release_base: Option<String>,
+        /// `latest.txt` URL (hidden override; also `VAELGET_LATEST_URL`).
+        #[arg(long, hide = true, value_name = "URL")]
+        latest_url: Option<String>,
+    },
+    /// Update both `vget` and `vpm` to the target release.
+    #[command(visible_alias = "upgrade")]
+    Update {
+        /// Release tag/version to install (defaults to the latest release).
+        #[arg(long = "version", value_name = "TAG")]
+        version: Option<String>,
+        /// Directory receiving `vget`/`vpm` (hidden override; also `VAELGET_INSTALL_DIR`).
+        #[arg(long, hide = true, value_name = "DIR")]
+        install_dir: Option<PathBuf>,
+        /// Release download base URL (hidden override; also `VAELGET_RELEASE_BASE`).
+        #[arg(long, hide = true, value_name = "URL")]
+        release_base: Option<String>,
+        /// `latest.txt` URL (hidden override; also `VAELGET_LATEST_URL`).
+        #[arg(long, hide = true, value_name = "URL")]
+        latest_url: Option<String>,
     },
 }
 
@@ -1402,6 +1459,9 @@ fn report_windows_user_path_notice(capture: Option<WindowsUserPathCapture>, cli:
 }
 
 fn run(cli: Cli) -> Outcome<ExitCode> {
+    if let Commands::SelfCommand { action } = &cli.command {
+        return handle_self(&cli, action).map(|()| ExitCode::SUCCESS);
+    }
     let scope: InstallScope = cli.scope.map(Into::into).unwrap_or_else(|| {
         if cli.project.is_some() {
             InstallScope::Project
@@ -4092,6 +4152,7 @@ fn run_inner(
             }
         },
         Commands::Shell { action } => handle_shell(&cli, &target, action),
+        Commands::SelfCommand { .. } => unreachable!("self is handled by run"),
         Commands::Completion { shell } => {
             println!("{}", completion_text(*shell));
             Ok(())
@@ -7921,19 +7982,374 @@ pub(crate) fn uninstall_options(
     })
 }
 
+/// Returns a non-empty trimmed environment variable, treating blank as unset.
+fn self_env_nonempty(key: &str) -> Outcome<Option<String>> {
+    match std::env::var(key) {
+        Ok(value) if !value.trim().is_empty() => Ok(Some(value.trim().to_owned())),
+        Ok(_) | Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(CoreError::Installer(format!(
+            "invalid {key} environment variable"
+        ))),
+    }
+}
+
+/// Builds [`SelfUpdateOptions`] from CLI flags, environment overrides, and `--root`.
+#[allow(clippy::too_many_arguments)]
+fn build_self_update_options(
+    root: Option<&Path>,
+    install_dir_flag: Option<&Path>,
+    release_base_flag: Option<&str>,
+    latest_url_flag: Option<&str>,
+    requested_version: Option<String>,
+    force: bool,
+    dry_run: bool,
+    allow_file_urls: bool,
+) -> Outcome<SelfUpdateOptions> {
+    let libc = self_env_nonempty("VAELGET_LIBC")?;
+    let target = ReleaseTarget::current(libc.as_deref())?;
+    let env_install_dir = self_env_nonempty("VAELGET_INSTALL_DIR")?;
+    let current_exe = std::env::current_exe().ok();
+    let install_dir = resolve_self_update_install_dir(
+        install_dir_flag,
+        env_install_dir.as_deref().map(Path::new),
+        current_exe.as_deref(),
+        TargetOs::current(),
+        &PlatformEnvBases::from_env(),
+        root,
+    )?;
+    let release_base = match release_base_flag {
+        Some(value) => value.to_owned(),
+        None => self_env_nonempty("VAELGET_RELEASE_BASE")?
+            .unwrap_or_else(|| vaelget_installer::self_update::DEFAULT_RELEASE_BASE.to_owned()),
+    };
+    let latest_url = match latest_url_flag {
+        Some(value) => value.to_owned(),
+        None => self_env_nonempty("VAELGET_LATEST_URL")?
+            .unwrap_or_else(|| vaelget_installer::self_update::DEFAULT_LATEST_URL.to_owned()),
+    };
+    Ok(SelfUpdateOptions {
+        current_version: env!("CARGO_PKG_VERSION").to_owned(),
+        requested_version,
+        install_dir,
+        release_base,
+        latest_url,
+        target,
+        force,
+        dry_run,
+        sandboxed: root.is_some(),
+        allow_file_urls,
+    })
+}
+
+/// Renders the plain, terminal-sanitized lines describing a self-update plan.
+fn self_plan_lines(plan: &SelfUpdatePlan) -> Vec<String> {
+    let safe = ui::sanitize_terminal_text;
+    let mut lines = vec![
+        format!(
+            "version: {} -> {}",
+            safe(&plan.current_version),
+            safe(&plan.target_version)
+        ),
+        format!("target: {}", safe(&plan.target_slug)),
+        format!(
+            "install dir: {}",
+            safe(&plan.install_dir.display().to_string())
+        ),
+    ];
+    for binary in &plan.binaries {
+        lines.push(format!("  {}", safe(&binary.display().to_string())));
+    }
+    lines
+}
+
+/// Prints a self-update JSON document.
+fn print_self_json(value: &serde_json::Value) -> Outcome<()> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value)
+            .map_err(|error| CoreError::Installer(error.to_string()))?
+    );
+    Ok(())
+}
+
+/// Converts a check plan into the `--json` document for `self check`.
+fn self_check_json_value(plan: &SelfUpdatePlan, sandboxed: bool) -> Outcome<serde_json::Value> {
+    let mut value =
+        serde_json::to_value(plan).map_err(|error| CoreError::Installer(error.to_string()))?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "update_available".to_owned(),
+            serde_json::Value::Bool(plan.comparison == SelfUpdateComparison::UpdateAvailable),
+        );
+        object.insert("sandboxed".to_owned(), serde_json::Value::Bool(sandboxed));
+    }
+    Ok(value)
+}
+
+/// Converts an update report into the `--json` document for `self update`.
+fn self_report_json_value(
+    report: &SelfUpdateReport,
+    sandboxed: bool,
+) -> Outcome<serde_json::Value> {
+    let mut value = serde_json::to_value(&report.plan)
+        .map_err(|error| CoreError::Installer(error.to_string()))?;
+    let status = serde_json::to_value(report.status)
+        .map_err(|error| CoreError::Installer(error.to_string()))?;
+    let updated = serde_json::to_value(&report.updated_binaries)
+        .map_err(|error| CoreError::Installer(error.to_string()))?;
+    let windows_path_status = match report.windows_path_status {
+        Some(vaelget_installer::WindowsPathStatus::Added) => serde_json::json!("Added"),
+        Some(vaelget_installer::WindowsPathStatus::AlreadyPresent) => {
+            serde_json::json!("AlreadyPresent")
+        }
+        Some(vaelget_installer::WindowsPathStatus::Skipped) => serde_json::json!("Skipped"),
+        None => serde_json::Value::Null,
+    };
+    if let Some(object) = value.as_object_mut() {
+        object.insert("status".to_owned(), status);
+        object.insert(
+            "archive_sha256".to_owned(),
+            serde_json::to_value(&report.archive_sha256)
+                .map_err(|error| CoreError::Installer(error.to_string()))?,
+        );
+        object.insert("updated_binaries".to_owned(), updated);
+        object.insert("windows_path_status".to_owned(), windows_path_status);
+        object.insert(
+            "update_available".to_owned(),
+            serde_json::Value::Bool(
+                report.plan.comparison == SelfUpdateComparison::UpdateAvailable,
+            ),
+        );
+        object.insert("sandboxed".to_owned(), serde_json::Value::Bool(sandboxed));
+    }
+    Ok(value)
+}
+
+/// Asks for confirmation before mutating, failing closed without `-y` off a TTY.
+fn confirm_self_update(cli: &Cli, plan: &SelfUpdatePlan) -> Outcome<()> {
+    if cli.yes || cli.dry_run {
+        return Ok(());
+    }
+    if !io::stdin().is_terminal() {
+        return Err(CoreError::Installer(
+            "self-update requires confirmation; pass -y to update vget and vpm without prompting"
+                .to_owned(),
+        ));
+    }
+    if cli.json {
+        for line in self_plan_lines(plan) {
+            eprintln!("{line}");
+        }
+    } else {
+        for line in self_plan_lines(plan) {
+            println!("{line}");
+        }
+    }
+    eprint!("Update vget and vpm? [y/N]: ");
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    io::stdin().lock().read_line(&mut answer)?;
+    if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        Ok(())
+    } else {
+        Err(CoreError::Installer(
+            "self-update declined by user".to_owned(),
+        ))
+    }
+}
+
+/// Handles `vget self info|check|update`.
+fn handle_self(cli: &Cli, action: &SelfCmd) -> Outcome<()> {
+    let safe = ui::sanitize_terminal_text;
+    match action {
+        SelfCmd::Info {
+            install_dir,
+            release_base,
+            latest_url,
+        } => {
+            let opts = build_self_update_options(
+                cli.root.as_deref(),
+                install_dir.as_deref(),
+                release_base.as_deref(),
+                latest_url.as_deref(),
+                None,
+                false,
+                false,
+                cli.allow_file_urls,
+            )?;
+            let current_exe = std::env::current_exe().ok();
+            if cli.json {
+                let binaries: Vec<String> = vaelget_installer::self_update::MANAGED_SELF_BINARIES
+                    .iter()
+                    .map(|name| {
+                        opts.install_dir
+                            .join(format!("{name}{}", opts.target.bin_suffix))
+                            .display()
+                            .to_string()
+                    })
+                    .collect();
+                print_self_json(&serde_json::json!({
+                    "version": opts.current_version,
+                    "current_version": opts.current_version,
+                    "current_exe": current_exe.as_ref().map(|p| p.display().to_string()),
+                    "exe": current_exe.as_ref().map(|p| p.display().to_string()),
+                    "target_slug": opts.target.slug,
+                    "slug": opts.target.slug,
+                    "install_dir": opts.install_dir.display().to_string(),
+                    "sandboxed": opts.sandboxed,
+                    "binaries": binaries,
+                }))?;
+            } else {
+                let level = ui::stdout_color(cli.color);
+                println!(
+                    "version: {}",
+                    ui::paint(level, Role::Version, &safe(&opts.current_version), false)
+                );
+                println!(
+                    "exe: {}",
+                    safe(
+                        &current_exe
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default()
+                    )
+                );
+                println!("target: {}", safe(&opts.target.slug));
+                println!(
+                    "install dir: {}",
+                    safe(&opts.install_dir.display().to_string())
+                );
+            }
+            Ok(())
+        }
+        SelfCmd::Check {
+            version,
+            install_dir,
+            release_base,
+            latest_url,
+        } => {
+            let opts = build_self_update_options(
+                cli.root.as_deref(),
+                install_dir.as_deref(),
+                release_base.as_deref(),
+                latest_url.as_deref(),
+                version.clone(),
+                false,
+                false,
+                cli.allow_file_urls,
+            )?;
+            let plan = check_self_update(&opts)?;
+            if cli.json {
+                print_self_json(&self_check_json_value(&plan, opts.sandboxed)?)?;
+            } else {
+                match plan.comparison {
+                    SelfUpdateComparison::UpdateAvailable => {
+                        println!(
+                            "update available: {} -> {} ({})",
+                            safe(&plan.current_version),
+                            safe(&plan.target_version),
+                            safe(&plan.target_slug)
+                        );
+                    }
+                    SelfUpdateComparison::UpToDate => {
+                        println!(
+                            "vget and vpm are up to date ({})",
+                            safe(&plan.current_version)
+                        );
+                    }
+                    SelfUpdateComparison::Downgrade => {
+                        println!(
+                            "downgrade available: {} -> {} ({})",
+                            safe(&plan.current_version),
+                            safe(&plan.target_version),
+                            safe(&plan.target_slug)
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        SelfCmd::Update {
+            version,
+            install_dir,
+            release_base,
+            latest_url,
+        } => {
+            let opts = build_self_update_options(
+                cli.root.as_deref(),
+                install_dir.as_deref(),
+                release_base.as_deref(),
+                latest_url.as_deref(),
+                version.clone(),
+                cli.force,
+                cli.dry_run,
+                cli.allow_file_urls,
+            )?;
+            let plan = check_self_update(&opts)?;
+            let needs_prompt = !opts.dry_run
+                && (plan.comparison == SelfUpdateComparison::UpdateAvailable || opts.force);
+            if needs_prompt {
+                confirm_self_update(cli, &plan)?;
+            }
+            let report = perform_self_update(&opts)?;
+            if cli.json {
+                print_self_json(&self_report_json_value(&report, opts.sandboxed)?)?;
+            } else {
+                let level = ui::stdout_color(cli.color);
+                match report.status {
+                    SelfUpdateStatus::Updated => {
+                        for binary in &report.updated_binaries {
+                            println!(
+                                "{} {}: {} ({})",
+                                ui::paint(level, Role::Success, "updated", true),
+                                safe(&binary.name),
+                                safe(&binary.path.display().to_string()),
+                                safe(&report.plan.target_version)
+                            );
+                        }
+                        if let Some(pending) = report
+                            .updated_binaries
+                            .iter()
+                            .find_map(|binary| binary.pending_old_cleanup.as_ref())
+                        {
+                            println!(
+                                "note: old file will be removed on next run: {}",
+                                safe(&pending.display().to_string())
+                            );
+                        }
+                    }
+                    SelfUpdateStatus::UpToDate => {
+                        println!(
+                            "vget and vpm are up to date ({})",
+                            safe(&report.plan.current_version)
+                        );
+                    }
+                    SelfUpdateStatus::DryRun => {
+                        for line in self_plan_lines(&report.plan) {
+                            println!("{line}");
+                        }
+                        println!("dry run: no changes made");
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 fn completion_text(shell: ShellArg) -> &'static str {
     match shell {
         ShellArg::Bash => {
-            "complete -W \"init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install apply use versions uninstall autoremove outdated upgrade update list ls pin unpin verify which exec x env shell sources source config\" vget"
+            "complete -W \"init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install apply use versions uninstall autoremove outdated upgrade update list ls pin unpin verify which exec x env shell sources source config self\" vget"
         }
         ShellArg::Zsh => {
-            "#compdef vget\n_arguments '1:command:(init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install apply use versions uninstall autoremove outdated upgrade update list ls pin unpin verify which exec x env shell sources source config)'"
+            "#compdef vget\n_arguments '1:command:(init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install apply use versions uninstall autoremove outdated upgrade update list ls pin unpin verify which exec x env shell sources source config self)'"
         }
         ShellArg::Fish => {
-            "complete -c vget -f -a 'init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install apply use versions uninstall autoremove outdated upgrade update list ls pin unpin verify which exec x env shell sources source config'"
+            "complete -c vget -f -a 'init render types keygen sign verify-sig pack pack-bin install-bin demands inspect validate plan install apply use versions uninstall autoremove outdated upgrade update list ls pin unpin verify which exec x env shell sources source config self'"
         }
         ShellArg::Powershell => {
-            "Register-ArgumentCompleter -Native -CommandName vget -ScriptBlock { param($w) 'init','render','types','keygen','sign','verify-sig','pack','pack-bin','install-bin','demands','inspect','validate','plan','install','apply','use','versions','uninstall','autoremove','outdated','upgrade','update','list','ls','pin','unpin','verify','which','exec','x','env','shell','sources','source','config' }"
+            "Register-ArgumentCompleter -Native -CommandName vget -ScriptBlock { param($w) 'init','render','types','keygen','sign','verify-sig','pack','pack-bin','install-bin','demands','inspect','validate','plan','install','apply','use','versions','uninstall','autoremove','outdated','upgrade','update','list','ls','pin','unpin','verify','which','exec','x','env','shell','sources','source','config','self' }"
         }
         ShellArg::Nushell => "export extern \"vget\" [ command: string ]",
     }

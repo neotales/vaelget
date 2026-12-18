@@ -39,6 +39,7 @@ vaelget-vpkg = { workspace = true }
 [dev-dependencies]
 flate2 = "1"
 tar = "0.4"
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
 
 [lints]
 workspace = true

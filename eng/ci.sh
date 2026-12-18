@@ -18,6 +18,7 @@ run_gate() {
 run_gate fmt --all -- --check
 run_gate clippy --workspace --all-targets -- -D warnings
 run_gate clippy -p vaelget-installer --no-default-features --features vpkg --all-targets -- -D warnings
+run_gate clippy -p vaelget-installer --no-default-features --features network,archive-gzip,archive-zip --all-targets -- -D warnings
 run_gate clippy -p vaelget-env --all-targets -- -D warnings
 run_gate clippy -p vaelget-registry --no-default-features --all-targets -- -D warnings
 run_gate clippy -p vaelget-registry --features network --all-targets -- -D warnings

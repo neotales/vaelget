@@ -18,6 +18,7 @@ Package management shortcuts:
 
 - `vget list` / `vget ls` lists installed packages; `-z`/`--compact` prints plain `id|version|scope|pinned` lines (nothing when empty), and `--json` includes `"pinned"`.
 - `vget exec <bin>` has the alias `vget x <bin>`.
+- `vget self info|check|update` (alias `self upgrade`) manages this installation: `info` prints the version, executable path, release target slug, and resolved install directory; `check` compares the running version to the latest release; `update` atomically replaces both `vget` and `vpm` from the verified release archive. `self update` prompts on a TTY unless `-y` is passed (non-TTY without `-y` fails closed), supports `--dry-run`, `--force`, and `--version <tag>`, honours the global `--json`/`--root` flags (`--root` installs into `<root>/user/bin` only), and accepts `file://` release URLs only with the global `--allow-file-urls`. Hidden overrides `--release-base`, `--latest-url`, and `--install-dir` mirror the `VAELGET_RELEASE_BASE`, `VAELGET_LATEST_URL`, `VAELGET_INSTALL_DIR`, and `VAELGET_LIBC` environment variables.
 - `vget pin <id...>` / `vget unpin <id...>` manage update pins; `vget install --pin` pins a singleton install immediately. Pinned packages are skipped by `upgrade --all`, rejected by explicit `upgrade <pkg>` and transitive dependency upgrades unless `--ignore-pin` is passed, marked `[pinned]` by `outdated`, and protected from `autoremove`.
 
 ```sh
