@@ -3657,6 +3657,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "vaelenv"
+version = "0.0.0-alpha.0"
+source = "git+https://github.com/vaelworks/vaelenv.git?rev=424a475cfac4220af3540cfc8b50287231e5e92f#424a475cfac4220af3540cfc8b50287231e5e92f"
+
+[[package]]
 name = "vaelget"
 version = "0.0.0-alpha.0"
 dependencies = [
@@ -3690,6 +3695,7 @@ dependencies = [
  "serde_yaml_ng",
  "tempfile",
  "toml",
+ "vaelenv",
  "vaelget-core",
 ]
 
@@ -3814,6 +3820,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "vaelenv",
  "vaelget-core",
  "vaelget-manifest",
  "vaeljs-lite-core",

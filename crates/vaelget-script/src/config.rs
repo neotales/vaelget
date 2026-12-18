@@ -22,34 +22,6 @@ use crate::{BoundedWriter, ScriptOptions, read_buffer, rewrite_vael_import_speci
 
 const CONFIG_SDK_JS: &str = include_str!("config_sdk.js");
 
-/// Pure, zero-privilege pass-through shim for the canonical `"vael:env"` module
-/// (with `"vael:hearth"` as a temporary compatibility alias).
-///
-/// Returns each declarative helper's input unchanged so real `vaelenv.ts` files
-/// (`import { defineConfig } from "vael:env"`) evaluate inside `vaelget-script`
-/// and host sections such as `env` and `tasks` remain inert.
-const VAEL_ENV_SDK_JS: &str = r#"
-const identity = (value) => value;
-export const defineConfig = identity;
-export const defineProject = identity;
-export const definePackages = identity;
-export const defineTask = identity;
-export const defineJob = identity;
-export const defineContext = identity;
-export const defineEnv = identity;
-export const defineVault = identity;
-export default Object.freeze({
-  defineConfig,
-  defineProject,
-  definePackages,
-  defineTask,
-  defineJob,
-  defineContext,
-  defineEnv,
-  defineVault,
-});
-"#;
-
 /// Ambient TypeScript declarations (`vaelget.d.ts`) for `vpkg.ts`/`vpkg.vts` and `scripts/install.ts`.
 pub const CONFIG_TYPES_DTS: &str = include_str!("vaelget.d.ts");
 
@@ -511,10 +483,20 @@ where
 
     let sdk_config = HostModule::new("vaelget:config").with_esm_wrapper(CONFIG_SDK_JS);
     let sdk_vpkg = HostModule::new("vaelget:vpkg").with_esm_wrapper(CONFIG_SDK_JS);
-    // Canonical shared multi-tool `vaelenv.ts` config helper.
-    let sdk_env = HostModule::new("vael:env").with_esm_wrapper(VAEL_ENV_SDK_JS);
-    // Temporary compatibility alias until `vaelhearth` finishes cutting over.
-    let sdk_hearth = HostModule::new("vael:hearth").with_esm_wrapper(VAEL_ENV_SDK_JS);
+    // Canonical shared multi-tool `vaelenv.ts` config helper: the inert
+    // identity shim from the shared `vaelenv` crate, served verbatim so a
+    // portable file evaluates identically in every host. Loading it
+    // registers nothing; the runners below extract the resulting plain
+    // value under Vaelget's existing precedence (named export beats
+    // default/config for the requested section) and only the selected
+    // section is ingested.
+    let sdk_env = HostModule::new(vaelenv::MODULE_SPECIFIER).with_esm_wrapper(vaelenv::MODULE_JS);
+    // Temporary `vael:hearth` compatibility alias for the same portable
+    // shim content until `vaelhearth` finishes cutting over (`vael:env`
+    // itself is never aliased to Vaelhearth's registering module). In
+    // Vaelget a file importing either specifier has loaded the portable
+    // shim; no provenance is inferred from exported values.
+    let sdk_hearth = HostModule::new("vael:hearth").with_esm_wrapper(vaelenv::MODULE_JS);
 
     let stdout_buf = BoundedWriter::into_arc();
     let stderr_buf = BoundedWriter::into_arc();
@@ -1363,4 +1345,19 @@ fn rename_aliases(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn shared_shim_asset_is_the_inert_identity_module() {
+        assert!(vaelenv::MODULE_JS.contains("const identity = (value) => value;"));
+        assert!(vaelenv::MODULE_JS.contains("export default Object.freeze({"));
+        for forbidden in ["globalThis", "process.", "require("] {
+            assert!(
+                !vaelenv::MODULE_JS.contains(forbidden),
+                "shared shim must stay inert (no {forbidden})"
+            );
+        }
+    }
 }

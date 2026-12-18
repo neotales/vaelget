@@ -21,6 +21,14 @@ serde = { version = "1", features = ["derive"] }
 serde_yaml_ng = "0.10"
 toml = "1.2"
 vaelget-core = { path = "../vaelget-core", version = "0.0.0-alpha.0", default-features = false }
+# Pinned git dependency: vaelenv has no crates.io release yet, so pin
+# the exact rev (package version 0.0.0-alpha.0 at that rev) over HTTPS
+# instead of a local path. Release gate: once vaelenv publishes to
+# crates.io, replace the git pin with a `version` requirement and
+# refresh the lockfile; do not cut a Vaelget release on a git pin
+# without an explicit decision, since git deps are not reproducible
+# from the crates.io index alone.
+vaelenv = { git = "https://github.com/vaelworks/vaelenv.git", rev = "424a475cfac4220af3540cfc8b50287231e5e92f" }
 
 [dev-dependencies]
 tempfile = "3"

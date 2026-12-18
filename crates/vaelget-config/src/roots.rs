@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use vaelenv::{EntryNames, probe_regular_file};
 use vaelget_core::{InstallScope, Outcome, PackageId, SafeRoot, TargetOs, validate_filename};
 
 use super::{invalid, present_string};
@@ -118,6 +119,12 @@ pub fn resolve_bin_root(
 }
 
 /// Precedence-ordered `vaelenv.*` host environment filenames.
+///
+/// This is the Vaelget-owned mirror of the shared portable v1 table
+/// (`vaelenv::EntryNames::PORTABLE_V1`); classification and discovery below
+/// run through that shared table so the ten names and their order have a
+/// single source of truth, and a unit test pins this list to it. The
+/// constant itself stays for existing callers.
 pub const VAELENV_FILENAMES: &[&str] = &[
     "vaelenv.vts",
     ".vaelenv.vts",
@@ -132,22 +139,58 @@ pub const VAELENV_FILENAMES: &[&str] = &[
 ];
 
 /// Returns `true` when `path`'s basename is one of [`VAELENV_FILENAMES`].
+///
+/// Matching is by exact basename through the shared portable table, never
+/// by suffix: `other.toml` and `vaelenv.json` do not classify.
 pub fn is_vaelenv_filename(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| VAELENV_FILENAMES.contains(&name))
+    EntryNames::PORTABLE_V1.classify(path).is_some()
+}
+
+/// Probe for [`discover_vaelenv_file`]: a candidate is eligible only when
+/// it is a non-symlink regular file (Vaelget's link policy).
+///
+/// Deliberately preserves Vaelget's legacy error handling: a failed probe
+/// (missing file, permission error, ...) makes the candidate ineligible
+/// and the search continues, instead of stopping with the shared crate's
+/// `DiscoveryError`. Propagating probe errors is a release-noted cutover
+/// decision (see the `vaelenv` host-adapter contract), not part of this
+/// local adapter, so it is kept explicit here rather than silent.
+fn probe_vaelenv_candidate(path: &Path) -> std::io::Result<bool> {
+    Ok(probe_regular_file(path).unwrap_or(false))
 }
 
 /// Walks `start` and its ancestors, returning the first existing regular file
-/// matching [`VAELENV_FILENAMES`] in precedence order.
+/// matching [`VAELENV_FILENAMES`] in precedence order: the nearest directory
+/// wins, then table order within that directory.
+///
+/// Symlink leaves are skipped (see [`probe_vaelenv_candidate`]); symlinked
+/// ancestor directories are traversed lexically as before. Discovery finds
+/// a candidate only; loading still verifies the exact bytes read.
+///
+/// Absolute starts go through the shared crate's `find_up`. Relative
+/// starts keep Vaelget's legacy lexical behaviour, which the shared
+/// search cannot express (it requires absolute directories): lexical
+/// ancestors of `start` are walked relative to the process working
+/// directory, probing the shared portable table in order, and hits are
+/// returned as relative paths exactly as joined (for example
+/// `project/vaelenv.toml` from `project/subdir`, or `vaelenv.toml` from
+/// the empty ancestor). Both branches share table order and probe.
 pub fn discover_vaelenv_file(start: &Path) -> Option<PathBuf> {
+    if start.is_absolute() {
+        return EntryNames::PORTABLE_V1
+            .find_up(start, probe_vaelenv_candidate)
+            .ok()
+            .flatten()
+            .map(|entry| entry.path);
+    }
+    // Host-adapter relative search (see doc comment): same nearest-first
+    // lexical ancestor walk and shared table/probe as the absolute path,
+    // without canonicalizing or consulting anything beyond the relative
+    // candidates themselves.
     for dir in start.ancestors() {
-        for name in VAELENV_FILENAMES {
-            let candidate = dir.join(name);
-            if let Ok(meta) = std::fs::symlink_metadata(&candidate)
-                && !meta.file_type().is_symlink()
-                && meta.is_file()
-            {
+        for spec in EntryNames::PORTABLE_V1.entries() {
+            let candidate = dir.join(spec.basename());
+            if probe_vaelenv_candidate(&candidate).unwrap_or(false) {
                 return Some(candidate);
             }
         }
@@ -173,24 +216,14 @@ pub fn discover_project_root(cwd: &Path, explicit: Option<&Path>) -> Outcome<Pat
         });
     }
     for dir in cwd.ancestors() {
-        if [
-            ".vael",
-            "vaelenv.vts",
-            ".vaelenv.vts",
-            "vaelenv.ts",
-            ".vaelenv.ts",
-            "vaelenv.toml",
-            ".vaelenv.toml",
-            "vaelenv.yaml",
-            ".vaelenv.yaml",
-            "vaelenv.yml",
-            ".vaelenv.yml",
-            "vget.toml",
-            ".git",
-        ]
-        .iter()
-        .any(|name| dir.join(name).exists())
-        {
+        // Marker presence uses `exists()` (any file type, links followed),
+        // unlike `discover_vaelenv_file`'s regular-file probe; that
+        // distinction is pre-existing project-discovery behaviour.
+        let has_marker = [".vael", "vget.toml", ".git"]
+            .iter()
+            .any(|name| dir.join(name).exists())
+            || VAELENV_FILENAMES.iter().any(|name| dir.join(name).exists());
+        if has_marker {
             return Ok(dir.to_path_buf());
         }
     }
@@ -1175,5 +1208,124 @@ impl PlatformRoots {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vaelenv_filenames_mirror_shared_portable_v1_table() {
+        let shared_basenames: Vec<&str> = EntryNames::PORTABLE_V1
+            .entries()
+            .iter()
+            .map(vaelenv::EntrySpec::basename)
+            .collect();
+        assert_eq!(shared_basenames, VAELENV_FILENAMES);
+        assert_eq!(EntryNames::PORTABLE_V1.len(), 10);
+    }
+
+    #[test]
+    fn is_vaelenv_filename_matches_by_exact_basename_only() {
+        for name in VAELENV_FILENAMES {
+            assert!(
+                is_vaelenv_filename(Path::new("/project").join(name).as_path()),
+                "{name} must classify"
+            );
+            assert!(
+                is_vaelenv_filename(Path::new(name)),
+                "bare {name} must classify by basename"
+            );
+        }
+        for non_match in [
+            "other.toml",
+            "vaelenv.json",
+            "vaelenv.ts.bak",
+            ".vaelenv",
+            "xvaelenv.ts",
+            "vaelenv.mts",
+        ] {
+            assert!(
+                !is_vaelenv_filename(Path::new("/project").join(non_match).as_path()),
+                "{non_match} must not classify"
+            );
+        }
+    }
+
+    /// Lexical relative path from `base` to `target` (both absolute),
+    /// using `..` components for the non-common tail. Lets the relative
+    /// discovery tests run against a temporary tree without mutating
+    /// the process working directory.
+    fn relative_from(base: &Path, target: &Path) -> PathBuf {
+        use std::path::Component;
+
+        let base_components: Vec<Component<'_>> = base.components().collect();
+        let target_components: Vec<Component<'_>> = target.components().collect();
+        let common = base_components
+            .iter()
+            .zip(&target_components)
+            .take_while(|(left, right)| left == right)
+            .count();
+        let mut relative = PathBuf::new();
+        for _ in common..base_components.len() {
+            relative.push("..");
+        }
+        for component in &target_components[common..] {
+            relative.push(component.as_os_str());
+        }
+        if relative.as_os_str().is_empty() {
+            relative.push(".");
+        }
+        relative
+    }
+
+    #[test]
+    fn discover_vaelenv_file_relative_hit_from_nested_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let subdir = project.join("subdir");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::write(project.join("vaelenv.toml"), "").unwrap();
+
+        // Legacy contract: a relative start finds the parent's file and
+        // returns it as a relative path, exactly as joined.
+        let cwd = std::env::current_dir().unwrap();
+        let rel_subdir = relative_from(&cwd, &std::fs::canonicalize(&subdir).unwrap());
+        let expected = rel_subdir.parent().unwrap().join("vaelenv.toml");
+        assert_eq!(discover_vaelenv_file(&rel_subdir), Some(expected));
+    }
+
+    #[test]
+    fn discover_vaelenv_file_relative_hit_in_start_dir_uses_table_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("vaelenv.yml"), "").unwrap();
+        std::fs::write(project.join(".vaelenv.vts"), "").unwrap();
+
+        let cwd = std::env::current_dir().unwrap();
+        let rel_project = relative_from(&cwd, &std::fs::canonicalize(&project).unwrap());
+        assert_eq!(
+            discover_vaelenv_file(&rel_project),
+            Some(rel_project.join(".vaelenv.vts"))
+        );
+    }
+
+    #[test]
+    fn discover_vaelenv_file_relative_miss_returns_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let empty = temp.path().join("empty");
+        let subdir = empty.join("subdir");
+        std::fs::create_dir_all(&subdir).unwrap();
+
+        let cwd = std::env::current_dir().unwrap();
+        let rel_subdir = relative_from(&cwd, &std::fs::canonicalize(&subdir).unwrap());
+        assert_eq!(discover_vaelenv_file(&rel_subdir), None);
+        // A wholly missing relative start is also a miss, not an error.
+        assert_eq!(
+            discover_vaelenv_file(Path::new("definitely-missing/subdir")),
+            None
+        );
     }
 }
