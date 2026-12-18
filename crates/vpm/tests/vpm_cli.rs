@@ -1025,6 +1025,7 @@ impl SelfFixture {
         cmd.output().unwrap()
     }
 
+    #[cfg(unix)]
     fn add_release(&self, bare_version: &str, vget_bytes: &[u8], vpm_bytes: &[u8]) {
         let target = vaelget_installer::self_update::ReleaseTarget::current(None).unwrap();
         let asset = target.asset_name(bare_version);
