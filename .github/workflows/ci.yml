@@ -60,6 +60,11 @@ jobs:
 
       - name: Run quality gates
         shell: bash
+        # mbx sends GITHUB_TOKEN with its GitHub API/download requests
+        # (e.g. fetching the pinned mold release); without it the
+        # unauthenticated API rate limit fails the build.
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           unset CARGO_NET_OFFLINE
@@ -82,6 +87,8 @@ jobs:
       # matches what ci.sh built (plain Cargo would rebuild everything).
       - name: Build debug binaries
         shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           if command -v mbx >/dev/null 2>&1; then

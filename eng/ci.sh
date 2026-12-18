@@ -54,15 +54,19 @@ for arg in "$@"; do
   esac
 done
 
-offline_flag=()
+# Single-token flag kept as a string, expanded unquoted on purpose:
+# "${array[@]}" of an empty array is an unbound-variable error under
+# `set -u` on the bash 3.2 shipped on macOS runners.
+offline_flag=""
 if [[ "${CARGO_NET_OFFLINE:-false}" == "true" ]]; then
-  offline_flag=(--offline)
+  offline_flag="--offline"
 fi
 
 # Plain-Cargo gates (fmt does not compile; machete scans manifests).
 run_gate() {
   printf '\n==> cargo %s\n' "$*"
-  cargo "${offline_flag[@]}" "$@"
+  # shellcheck disable=SC2086 # offline_flag is empty or a single token
+  cargo ${offline_flag} "$@"
 }
 
 have_mbx=false
@@ -78,10 +82,12 @@ run_build_gate() {
   shift
   if [[ "$have_mbx" == true ]]; then
     printf '\n==> mbx %s %s\n' "$subcommand" "$*"
-    mbx "$subcommand" "${offline_flag[@]}" "$@"
+    # shellcheck disable=SC2086 # offline_flag is empty or a single token
+    mbx "$subcommand" ${offline_flag} "$@"
   else
     printf '\n==> cargo %s %s\n' "$subcommand" "$*"
-    cargo "$subcommand" "${offline_flag[@]}" "$@"
+    # shellcheck disable=SC2086 # offline_flag is empty or a single token
+    cargo "$subcommand" ${offline_flag} "$@"
   fi
 }
 
@@ -96,10 +102,12 @@ run_test_gate() {
   if [[ "$have_nextest" == true ]]; then
     if [[ "$have_mbx" == true ]]; then
       printf '\n==> mbx nextest run %s\n' "$*"
-      mbx nextest run "${offline_flag[@]}" "$@"
+      # shellcheck disable=SC2086 # offline_flag is empty or a single token
+      mbx nextest run ${offline_flag} "$@"
     else
       printf '\n==> cargo nextest run %s\n' "$*"
-      cargo nextest run "${offline_flag[@]}" "$@"
+      # shellcheck disable=SC2086 # offline_flag is empty or a single token
+      cargo nextest run ${offline_flag} "$@"
     fi
   else
     run_build_gate test "$@"
