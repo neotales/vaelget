@@ -132,9 +132,8 @@ pub fn download_to_path_with_hosts(
 /// more than `max_bytes` bytes, enforcing credential-free HTTPS URLs and an
 /// optional hostname allowlist (`allowed_hosts`) across initial and redirected hops.
 ///
-/// Callers such as `self_update` use tight caps (128 B for `latest.txt`, 1 MiB
-/// for `SHA256SUMS.txt`, 100 MiB for a release archive) instead of the
-/// [`MAX_DOWNLOAD_BYTES`] ceiling used by [`download_to_path_with_hosts`].
+/// Callers that need a tighter cap than [`MAX_DOWNLOAD_BYTES`] (the ceiling
+/// used by [`download_to_path_with_hosts`]) pass their own limit here.
 pub fn download_to_path_bounded(
     url: &str,
     dest_path: &Path,
@@ -156,8 +155,8 @@ pub fn download_to_path_bounded(
 /// Downloads an `https://` or `file://` URL into memory, refusing to transfer
 /// more than `max_bytes` bytes, with the same HTTPS/redirect/file policy as
 /// [`download_to_path_bounded`]. Callers that must verify a digest over the
-/// exact bytes they later consume (self-update) use this entry point so the
-/// verified buffer is the buffer that gets extracted.
+/// exact bytes they later consume use this entry point so the verified
+/// buffer is the buffer that gets extracted.
 pub fn download_to_bytes_bounded(
     url: &str,
     allow_file_urls: bool,

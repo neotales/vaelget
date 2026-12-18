@@ -33,9 +33,9 @@ winget_store = "msstore" # default is "winget"; "*" or "all" omits --source
 
 For `winget`, `install`, `upgrade`, and `search` pass `--source <store>` where `<store>` defaults to `winget` (not `msstore`). Override with `VPM_WINGET_STORE` (highest precedence), `[vpm].winget_store`, or leave unset for `winget`. `uninstall`, `list`, and `source update` do not filter by source so packages from any source remain manageable. Invalid store values (leading `-`, whitespace, control characters, or characters outside `[A-Za-z0-9._-*]`) and invalid drivers fail closed.
 
-## Self-update (`vpm self`)
+## Upgrading `vpm`
 
-`vpm self info|check|update` (alias `self upgrade`) is identical to `vget self` and updates both `vget` and `vpm` together from the verified release archive: `info` prints the version, executable path, release target slug, and resolved install directory; `check` compares the running version to the latest release; `update` prompts on a TTY unless `-y` is passed (non-TTY without `-y` fails closed) and supports `--dry-run`, `--force`, and `--version <tag>`. The global `--json` and `--root` flags apply (`--root` installs into `<root>/user/bin` only, never the host `PATH`). Hidden overrides `--release-base`, `--latest-url`, and `--install-dir` mirror the `VAELGET_RELEASE_BASE`, `VAELGET_LATEST_URL`, `VAELGET_INSTALL_DIR`, and `VAELGET_LIBC` environment variables; `file://` release URLs require the hidden `self check --allow-file-urls` / `self update --allow-file-urls` flags (HTTPS-only otherwise). `vpm` depends on `vaelget-installer` with only the `network`, `archive-gzip`, and `archive-zip` features, so it stays free of QuickJS/`vpkg`/`script` support.
+`vpm` has no self-update command: intervening prototype builds exposed `vpm self ...`, removed as a breaking prototype change (see "Updating" in the root README). Upgrade the `vpm` binary by re-running `install.sh` / `install.ps1` or `cargo install vaelget-pm`; ordinary provider upgrades via `vpm upgrade <pkg>` are unchanged. `vpm` does not depend on `vaelget-installer`, so it stays free of QuickJS/`vpkg`/`script` support.
 
 ## Doctor (`vpm doctor` / `vpm dr`)
 

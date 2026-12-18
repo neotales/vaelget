@@ -2,6 +2,12 @@
 
 All notable changes to Vaelget are documented here. This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Removed
+
+- Removed embedded self-update from `vget`, `vpm`, and `vaelget-installer`: the `vget self` / `vpm self` commands (`info`, `check`, `update`, alias `self upgrade`), their shell-completion entries, and the `vaelget_installer::self_update` module and root re-exports are gone. This is a breaking change for intervening prototype builds that shipped them (the tagged `0.0.0-alpha.0` source does not contain them); a release carrying this removal needs a new version number. Ordinary package upgrades (`vget upgrade` / `vget update`, `vpm upgrade`) are unchanged, and the binaries are upgraded by re-running `install.sh` / `install.ps1` or `cargo install vaelget` / `cargo install vaelget-pm` — see "Updating" in the README, including recovery for a `.vaelget-self-update.json` journal left by an interrupted intervening-build self-update.
+
 ## [0.0.0-alpha.0] - 2026-12-16
 
 ### Added

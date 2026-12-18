@@ -3,8 +3,8 @@
 use std::fs;
 #[cfg(windows)]
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::PathBuf;
+use std::process::Command;
 
 use tempfile::tempdir;
 
@@ -914,528 +914,92 @@ fn vpm_completion_commands_are_hidden_but_all_aliases_work() {
     }
 }
 
-// ---- `vpm self` offline integration tests against a fake `file://` release ----
+// ---- No embedded self-update: the `self` command is gone, provider upgrades stay ----
 
-const SELF_FAKE_VERSION: &str = "0.0.0-alpha.99";
-const SELF_FAKE_VGET: &[u8] = b"fake-vget-binary\n";
-const SELF_FAKE_VPM: &[u8] = b"fake-vpm-binary\n";
+#[test]
+fn self_subcommand_is_not_advertised_or_accepted() {
+    let help = Command::new(vpm_bin()).args(["--help"]).output().unwrap();
+    assert!(help.status.success());
+    let help_out = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        !help_out.lines().any(|line| {
+            let line = line.trim_start();
+            line == "self" || line.starts_with("self ")
+        }),
+        "{help_out}"
+    );
+    assert!(help_out.contains("upgrade"), "{help_out}");
 
-fn self_file_url(path: &Path) -> String {
-    format!("file://{}", path.display().to_string().replace('\\', "/"))
-}
-
-#[cfg(not(windows))]
-fn self_archive_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
-    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
-    {
-        let mut builder = tar::Builder::new(&mut gz);
-        for (name, bytes) in files {
-            let mut header = tar::Header::new_gnu();
-            header.set_path(name).unwrap();
-            header.set_size(u64::try_from(bytes.len()).unwrap());
-            header.set_mode(0o755);
-            header.set_cksum();
-            builder.append_data(&mut header, name, *bytes).unwrap();
-        }
-        builder.finish().unwrap();
-    }
-    gz.finish().unwrap()
-}
-
-#[cfg(windows)]
-fn self_archive_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    for (name, bytes) in files {
-        zw.start_file(
-            *name,
-            zip::write::SimpleFileOptions::default().unix_permissions(0o755),
-        )
-        .unwrap();
-        zw.write_all(bytes).unwrap();
-    }
-    zw.finish().unwrap().into_inner()
-}
-
-struct SelfFixture {
-    tmp: tempfile::TempDir,
-    release_base: String,
-    latest_url: String,
-    install_dir: PathBuf,
-    suffix: &'static str,
-}
-
-impl SelfFixture {
-    fn new() -> Self {
-        let tmp = tempdir().unwrap();
-        let target = vaelget_installer::self_update::ReleaseTarget::current(None).unwrap();
-        let asset = target.asset_name(SELF_FAKE_VERSION);
-        let vget_name = format!("vget{}", target.bin_suffix);
-        let vpm_name = format!("vpm{}", target.bin_suffix);
-        let archive = self_archive_bytes(&[
-            (vget_name.as_str(), SELF_FAKE_VGET),
-            (vpm_name.as_str(), SELF_FAKE_VPM),
-        ]);
-        let release_dir = tmp
-            .path()
-            .join("release")
-            .join(format!("v{SELF_FAKE_VERSION}"));
-        fs::create_dir_all(&release_dir).unwrap();
-        fs::write(release_dir.join(&asset), &archive).unwrap();
-        fs::write(
-            release_dir.join("SHA256SUMS.txt"),
-            format!("{}  {asset}\n", vaelget_core::sha256_hex(&archive)),
-        )
-        .unwrap();
-        let base_dir = tmp.path().join("release");
-        fs::write(
-            base_dir.join("latest.txt"),
-            format!("v{SELF_FAKE_VERSION}\n"),
-        )
-        .unwrap();
-        Self {
-            suffix: target.bin_suffix,
-            release_base: self_file_url(&base_dir),
-            latest_url: self_file_url(&base_dir.join("latest.txt")),
-            install_dir: tmp.path().join("bin"),
-            tmp,
-        }
+    for args in [
+        vec!["self"],
+        vec!["self", "info"],
+        vec!["self", "check"],
+        vec!["self", "update"],
+        vec!["self", "upgrade"],
+    ] {
+        let out = Command::new(vpm_bin()).args(&args).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "{args:?} must be rejected: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unrecognized subcommand 'self'"),
+            "{args:?}: {stderr}"
+        );
     }
 
-    fn bin(&self, name: &str) -> PathBuf {
-        self.install_dir.join(format!("{name}{}", self.suffix))
-    }
-
-    fn seed_old(&self) {
-        fs::create_dir_all(&self.install_dir).unwrap();
-        fs::write(self.bin("vget"), b"old-vget\n").unwrap();
-        fs::write(self.bin("vpm"), b"old-vpm\n").unwrap();
-    }
-
-    fn run(&self, args: &[&str]) -> std::process::Output {
-        let mut cmd = Command::new(vpm_bin());
-        cmd.stdin(Stdio::null())
-            .env("VAELGET_NO_MODIFY_PATH", "1")
-            .env_remove("VAELGET_RELEASE_BASE")
-            .env_remove("VAELGET_LATEST_URL")
-            .env_remove("VAELGET_INSTALL_DIR")
-            .env_remove("VAELGET_LIBC")
-            .args(args);
-        cmd.output().unwrap()
-    }
-
-    #[cfg(unix)]
-    fn add_release(&self, bare_version: &str, vget_bytes: &[u8], vpm_bytes: &[u8]) {
-        let target = vaelget_installer::self_update::ReleaseTarget::current(None).unwrap();
-        let asset = target.asset_name(bare_version);
-        let vget_name = format!("vget{}", target.bin_suffix);
-        let vpm_name = format!("vpm{}", target.bin_suffix);
-        let archive = self_archive_bytes(&[
-            (vget_name.as_str(), vget_bytes),
-            (vpm_name.as_str(), vpm_bytes),
-        ]);
-        let release_dir = self
-            .tmp
-            .path()
-            .join("release")
-            .join(format!("v{bare_version}"));
-        fs::create_dir_all(&release_dir).unwrap();
-        fs::write(release_dir.join(&asset), &archive).unwrap();
-        fs::write(
-            release_dir.join("SHA256SUMS.txt"),
-            format!("{}  {asset}\n", vaelget_core::sha256_hex(&archive)),
-        )
-        .unwrap();
-    }
-
-    fn ok(&self, args: &[&str]) -> std::process::Output {
-        let out = self.run(args);
+    for shell in ["bash", "zsh", "fish", "pwsh"] {
+        let out = Command::new(vpm_bin())
+            .args(["completion", shell])
+            .output()
+            .unwrap();
         assert!(
             out.status.success(),
-            "{args:?}: {}\n{}",
-            String::from_utf8_lossy(&out.stdout),
+            "{shell}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        out
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let tokens: Vec<&str> = stdout
+            .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_')
+            .filter(|token| !token.is_empty())
+            .collect();
+        assert!(
+            !tokens.contains(&"self"),
+            "{shell} completion advertises self: {stdout}"
+        );
+        assert!(tokens.contains(&"upgrade"), "{shell}: {stdout}");
+        assert!(tokens.contains(&"doctor"), "{shell}: {stdout}");
     }
 }
 
 #[test]
-fn self_info_and_check_json_report_version_slug_and_update_available() {
-    let f = SelfFixture::new();
-    let target = vaelget_installer::self_update::ReleaseTarget::current(None).unwrap();
-    let inst = f.install_dir.to_str().unwrap();
-
-    let info = f.ok(&["--json", "self", "info", "--install-dir", inst]);
-    let info_json: serde_json::Value = serde_json::from_slice(&info.stdout).unwrap();
-    assert_eq!(
-        info_json["version"],
-        env!("CARGO_PKG_VERSION"),
-        "{info_json}"
-    );
-    assert_eq!(info_json["target_slug"], target.slug, "{info_json}");
-    assert!(
-        info_json["current_exe"]
-            .as_str()
-            .is_some_and(|p| !p.is_empty())
-    );
-    assert_eq!(info_json["install_dir"], inst);
-
-    let check = f.ok(&[
-        "--json",
-        "self",
-        "check",
-        "--allow-file-urls",
-        "--release-base",
-        &f.release_base,
-        "--latest-url",
-        &f.latest_url,
-        "--install-dir",
-        inst,
-    ]);
-    let check_json: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
-    assert_eq!(check_json["update_available"], true, "{check_json}");
-    assert_eq!(check_json["comparison"], "UpdateAvailable", "{check_json}");
-    assert_eq!(
-        check_json["target_version"], SELF_FAKE_VERSION,
-        "{check_json}"
-    );
-    assert_eq!(check_json["target_slug"], target.slug, "{check_json}");
-}
-
-#[test]
-fn self_update_dry_run_leaves_dir_and_update_replaces_both_binaries() {
-    let f = SelfFixture::new();
-    f.seed_old();
-    let inst = f.install_dir.to_str().unwrap();
-
-    let dry = f.ok(&[
-        "self",
-        "upgrade",
-        "--dry-run",
-        "--allow-file-urls",
-        "--release-base",
-        &f.release_base,
-        "--latest-url",
-        &f.latest_url,
-        "--install-dir",
-        inst,
-    ]);
-    assert!(
-        String::from_utf8_lossy(&dry.stdout).contains("dry run"),
-        "{}",
-        String::from_utf8_lossy(&dry.stdout)
-    );
-    assert_eq!(fs::read(f.bin("vget")).unwrap(), b"old-vget\n");
-    assert_eq!(fs::read(f.bin("vpm")).unwrap(), b"old-vpm\n");
-
-    let updated = f.ok(&[
-        "-y",
-        "self",
-        "update",
-        "--allow-file-urls",
-        "--release-base",
-        &f.release_base,
-        "--latest-url",
-        &f.latest_url,
-        "--install-dir",
-        inst,
-    ]);
-    let stdout = String::from_utf8_lossy(&updated.stdout);
-    assert!(stdout.contains(SELF_FAKE_VERSION), "{stdout}");
-    assert!(stdout.contains("vget"), "{stdout}");
-    assert!(stdout.contains("vpm"), "{stdout}");
-    assert_eq!(fs::read(f.bin("vget")).unwrap(), SELF_FAKE_VGET);
-    assert_eq!(fs::read(f.bin("vpm")).unwrap(), SELF_FAKE_VPM);
-}
-
-#[test]
-fn self_update_up_to_date_with_equal_version() {
-    let f = SelfFixture::new();
-    f.seed_old();
-    let inst = f.install_dir.to_str().unwrap();
-    let version = format!("v{}", env!("CARGO_PKG_VERSION"));
-    let out = f.ok(&[
-        "-y",
-        "self",
-        "update",
-        "--allow-file-urls",
-        "--version",
-        &version,
-        "--release-base",
-        &f.release_base,
-        "--latest-url",
-        &f.latest_url,
-        "--install-dir",
-        inst,
-    ]);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains(&format!(
-            "vget and vpm are up to date ({})",
-            env!("CARGO_PKG_VERSION")
-        )),
-        "{stdout}"
-    );
-    assert_eq!(fs::read(f.bin("vget")).unwrap(), b"old-vget\n");
-    assert_eq!(fs::read(f.bin("vpm")).unwrap(), b"old-vpm\n");
-}
-
-#[test]
-fn self_update_without_yes_fails_closed_on_non_tty() {
-    let f = SelfFixture::new();
-    f.seed_old();
-    let inst = f.install_dir.to_str().unwrap();
-    let out = f.run(&[
-        "self",
-        "update",
-        "--allow-file-urls",
-        "--release-base",
-        &f.release_base,
-        "--latest-url",
-        &f.latest_url,
-        "--install-dir",
-        inst,
-    ]);
-    assert!(!out.status.success(), "non-TTY update without -y must fail");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("-y"), "{stderr}");
-    assert_eq!(fs::read(f.bin("vget")).unwrap(), b"old-vget\n");
-    assert_eq!(fs::read(f.bin("vpm")).unwrap(), b"old-vpm\n");
-}
-
-#[test]
-fn self_update_rejects_http_release_base() {
-    let f = SelfFixture::new();
-    let inst = f.install_dir.to_str().unwrap();
-    let out = f.run(&[
-        "-y",
-        "self",
-        "update",
-        "--allow-file-urls",
-        "--release-base",
-        "http://example.invalid/releases",
-        "--latest-url",
-        &f.latest_url,
-        "--install-dir",
-        inst,
-    ]);
-    assert!(
-        !out.status.success(),
-        "http:// release base must be rejected"
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("HTTPS"), "{stderr}");
-}
-
-#[test]
-fn self_update_root_sandbox_writes_only_under_root_user_bin() {
-    let f = SelfFixture::new();
-    let sandbox = f.tmp.path().join("sandbox");
-    let sandbox_str = sandbox.to_str().unwrap();
-    let out = f.ok(&[
-        "--root",
-        sandbox_str,
-        "-y",
-        "self",
-        "update",
-        "--allow-file-urls",
-        "--release-base",
-        &f.release_base,
-        "--latest-url",
-        &f.latest_url,
-    ]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let expected_vget = sandbox.join("user/bin").join(format!("vget{}", f.suffix));
-    let expected_vpm = sandbox.join("user/bin").join(format!("vpm{}", f.suffix));
-    assert_eq!(fs::read(&expected_vget).unwrap(), SELF_FAKE_VGET);
-    assert_eq!(fs::read(&expected_vpm).unwrap(), SELF_FAKE_VPM);
-    assert!(
-        !f.install_dir.exists(),
-        "sandbox must not touch the host bin dir"
-    );
-}
-
-/// Serves `contents` to the first reader of the FIFO at `path` (blocks
-/// until the child opens it for the check-time `latest.txt` read).
-#[cfg(unix)]
-fn fifo_serve_once(path: &Path, contents: &str) {
-    use std::io::Write as _;
-    let mut writer = fs::OpenOptions::new().write(true).open(path).unwrap();
-    writer.write_all(contents.as_bytes()).unwrap();
-    writer.flush().unwrap();
-}
-
-/// Waits until the child has closed its end of the FIFO (its check-time
-/// read finished) *and kept it closed*, so the second writer cannot
-/// attach to the first read stream and append to it (which surfaces as
-/// "release version contains control characters"). A single
-/// closed-sighting is not enough: under load the child can close and
-/// reopen the FIFO between two `latest.txt` reads, and a transient
-/// `/proc/<pid>/fd` error also reads as "closed". Require the fd to
-/// stay absent for a stable streak before returning. On Linux this
-/// polls /proc/<pid>/fd for the FIFO's pipe inode; elsewhere it falls
-/// back to a short delay.
-#[cfg(unix)]
-fn wait_until_fifo_released(child: &mut std::process::Child, fifo: &Path) {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let Ok(meta) = fs::metadata(fifo) else {
-            return;
-        };
-        let needle = format!("pipe:[{}]", meta.ino());
-        // 2000 polls x 5ms = 10s budget; require 20 consecutive absent
-        // sightings (>= 100ms, more under load) before treating the
-        // FIFO as released.
-        let mut absent_streak = 0u32;
-        for _ in 0..2000 {
-            if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-                return;
-            }
-            let still_open = fs::read_dir(format!("/proc/{}/fd", child.id()))
-                .map(|entries| {
-                    entries.flatten().any(|e| {
-                        fs::read_link(e.path()).is_ok_and(|t| t.to_string_lossy() == needle)
-                    })
-                })
-                .unwrap_or(false);
-            if still_open {
-                absent_streak = 0;
-            } else {
-                absent_streak += 1;
-                if absent_streak >= 20 {
-                    return;
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (child, fifo);
-        std::thread::sleep(std::time::Duration::from_millis(300));
-    }
-}
-
-#[cfg(unix)]
-fn make_latest_fifo(tmp: &Path) -> PathBuf {
-    let fifo = tmp.join("latest.fifo");
-    let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
-    assert!(status.success(), "mkfifo failed");
-    fifo
-}
-
-#[cfg(unix)]
-#[test]
-fn self_update_pins_confirmed_tag_when_latest_txt_changes() {
-    let f = SelfFixture::new();
-    f.add_release("0.0.0-alpha.100", b"second-vget\n", b"second-vpm\n");
-    f.seed_old();
-    let inst = f.install_dir.to_str().unwrap();
-    let fifo = make_latest_fifo(f.tmp.path());
-    let fifo_url = self_file_url(&fifo);
-
-    let mut child = Command::new(vpm_bin())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("VAELGET_NO_MODIFY_PATH", "1")
-        .env_remove("VAELGET_RELEASE_BASE")
-        .env_remove("VAELGET_INSTALL_DIR")
-        .args([
-            "-y",
-            "self",
-            "update",
-            "--allow-file-urls",
-            "--release-base",
-            &f.release_base,
-            "--latest-url",
-            &fifo_url,
-            "--install-dir",
-            inst,
-        ])
-        .spawn()
+fn ordinary_provider_upgrade_dry_run_still_works_after_self_removal() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("vpm-root");
+    // Ordinary provider upgrade planning (never executed: `--dry-run`) is
+    // untouched by the removal and still honours `--root` and `--json`.
+    let out = Command::new(vpm_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["-D", "chocolatey", "upgrade", "curl", "--dry-run", "--json"])
+        .output()
         .unwrap();
-
-    // First read (the check) sees alpha.99; a second reader would see
-    // alpha.100. The performer must never become that second reader.
-    fifo_serve_once(&fifo, &format!("v{SELF_FAKE_VERSION}\n"));
-    wait_until_fifo_released(&mut child, &fifo);
-    let fifo2 = fifo.clone();
-    std::thread::spawn(move || {
-        fifo_serve_once(&fifo2, "v0.0.0-alpha.100\n");
-    });
-
-    let out = child.wait_with_output().unwrap();
     assert!(
         out.status.success(),
-        "{}",
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(
-        fs::read(f.bin("vget")).unwrap(),
-        SELF_FAKE_VGET,
-        "pinned (checked) tag must be installed, not the moved latest.txt"
-    );
-    assert_eq!(fs::read(f.bin("vpm")).unwrap(), SELF_FAKE_VPM);
-}
-
-#[cfg(unix)]
-#[test]
-fn self_update_without_yes_never_installs_when_latest_moves_after_check() {
-    let f = SelfFixture::new();
-    f.seed_old();
-    let inst = f.install_dir.to_str().unwrap();
-    let fifo = make_latest_fifo(f.tmp.path());
-    let fifo_url = self_file_url(&fifo);
-
-    let mut child = Command::new(vpm_bin())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("VAELGET_NO_MODIFY_PATH", "1")
-        .env_remove("VAELGET_RELEASE_BASE")
-        .env_remove("VAELGET_INSTALL_DIR")
-        .args([
-            "self",
-            "update",
-            "--allow-file-urls",
-            "--release-base",
-            &f.release_base,
-            "--latest-url",
-            &fifo_url,
-            "--install-dir",
-            inst,
-        ])
-        .spawn()
-        .unwrap();
-
-    // First read (the check) says up-to-date; a second read would find a
-    // newer release. Without `-y` nothing may be installed either way.
-    fifo_serve_once(&fifo, &format!("v{}\n", env!("CARGO_PKG_VERSION")));
-    wait_until_fifo_released(&mut child, &fifo);
-    let fifo2 = fifo.clone();
-    std::thread::spawn(move || {
-        fifo_serve_once(&fifo2, &format!("v{SELF_FAKE_VERSION}\n"));
-    });
-
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&out.stdout).contains("up to date"),
-        "{}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-    assert_eq!(fs::read(f.bin("vget")).unwrap(), b"old-vget\n");
-    assert_eq!(fs::read(f.bin("vpm")).unwrap(), b"old-vpm\n");
+    let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(plan["program"], "choco", "{plan}");
+    let args: Vec<&str> = plan["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+    assert!(args.contains(&"upgrade"), "{plan}");
+    assert!(args.contains(&"curl"), "{plan}");
 }

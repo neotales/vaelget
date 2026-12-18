@@ -23,15 +23,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 vaelget-config = { workspace = true }
 vaelget-core = { workspace = true }
-vaelget-installer = { workspace = true, default-features = false, features = ["network", "archive-gzip", "archive-zip"] }
 vaelget-ospm = { workspace = true }
 vaelget-state = { workspace = true }
 
 [dev-dependencies]
-flate2 = "1"
-tar = "0.4"
 tempfile = "3"
-zip = { version = "9.9", default-features = false, features = ["deflate"] }
 
 [lints]
 workspace = true

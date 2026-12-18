@@ -33,17 +33,16 @@ cargo install vaelget-pm   # installs the OS/language package wrapper: vpm
 
 ### Updating
 
-Either binary updates both `vget` and `vpm` together:
+Neither binary updates itself. Intervening prototype builds temporarily shipped `vget self info|check|update` / `vpm self info|check|update` (alias `self upgrade`) plus the `vaelget_installer::self_update` Rust module, and this change removes all of them: it is a **breaking prototype removal** for any script or embedder built against those intervening builds (the tagged `v0.0.0-alpha.0` source does not contain them, and a build carrying this removal must be released under a new version rather than reusing `0.0.0-alpha.0`). Ordinary package upgrades are unaffected: `vget upgrade` / `vget update <pkg>` and `vpm upgrade <pkg>` still upgrade packages as before.
+
+To upgrade the `vget` and `vpm` binaries themselves, re-run a bootstrap installer from the Prebuilt binaries section above. The scripts download the release archive over HTTPS, verify it against `SHA256SUMS.txt` before extraction, and replace both binaries in the install directory (`VAELGET_INSTALL_DIR` / `-InstallDir`, `XDG_BIN_HOME`, or the platform default), honouring `VAELGET_VERSION` to pin a specific release tag instead of the latest. Building from source is the other available path:
 
 ```sh
-vget self update           # or: vpm self update (alias: self upgrade)
-vget self update --dry-run # preview the plan without changing files
-vget self update --version v0.0.0  # install a specific release tag
-vget self check            # compare the running version to the latest release
-vget self info             # version, executable path, release target, install dir
+cargo install vaelget      # installs the native package manager: vget
+cargo install vaelget-pm   # installs the OS/language package wrapper: vpm
 ```
 
-`self update` prompts for confirmation on a terminal; pass `-y` to skip the prompt (required when stdin is not a TTY). `--root <sandbox>` installs only into `<sandbox>/user/bin`. Release source overrides mirror `install.sh`: `--release-base` / `VAELGET_RELEASE_BASE`, `--latest-url` / `VAELGET_LATEST_URL`, `--install-dir` / `VAELGET_INSTALL_DIR`, and `VAELGET_LIBC` (glibc/musl). Downloads are HTTPS-only; `file://` mirrors require `--allow-file-urls` (global on `vget` and honored on `self check`/`self update` in both binaries). `--force` on `self update` allows reinstalling the same version and downgrading. Release archives are verified against `SHA256SUMS.txt` from the same HTTPS release origin; releases are not publisher-signed yet (signed checksums are a documented follow-up), so the release origin is the trust anchor.
+If an intervening build was interrupted mid-self-update, its install directory may still hold `.vaelget-self-update.json` (the transaction journal), `.vaelget-self-update.lock`, and journal-listed `.vget.*.old.*` / `.vpm.*.old.*` backups or `.new.` staging files; the removed updater is the only code that read that journal. Do not blindly delete it first: the journal records each backup's destination and whether the swap committed, so when a destination binary is missing or will not run, moving the journal-listed backup back over its destination restores the previous binary. When both binaries run (`vget --version` and `vpm --version` succeed) and no intervening-build process is still running, reinstall a known-good pair with a bootstrap script above, verify both versions, and only then remove the stale journal-listed staging/backup files and lock.
 
 Apply packages from a concise YAML profile:
 
